@@ -9831,6 +9831,1074 @@ $remote_script"
   printf "${lime}[POWER]${reset} %s\n" "$message"
 }
 # ==== Fleet HAProxy Edge ====
+_ONECLICK_PROXY_ADDON_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+_fleet_proxy_manage_error() { printf '${red}[PROXY]: %s${reset}\n' "$*" >&2; }
+_fleet_proxy_manage_usage() {
+  cat <<'HELP'
+One-Click HAProxy management (add-on; does not replace provisioning)
+  --proxy --catalog                 List discovered management IDs on all hosts
+  --proxy --show ID                 Inspect one managed route
+  --proxy --remove ID [--yes]       Remove one managed route
+  --proxy --edit ID --target VM     Change backend VM (registered on same host)
+  --proxy --edit ID --source PORT   Change backend application port
+  --proxy --edit ID --website FQDN  Rename an HTTP/S website route
+  --proxy --enable ID               Re-enable a disabled route
+  --proxy --disable ID              Disable a route
+  --proxy --health [ID]             Check service and backend TCP reachability
+  --proxy --reconcile               Report VM NAT IP drift on all hypervisors
+  --proxy --reconcile --apply [--yes]  Repair *only* safe same-host NAT IP drift
+  --proxy --stats [ID]              Read runtime stats if HAProxy socket exists
+  --proxy --logs ID [--lines N]     Backend-matching HAProxy logs (best effort)
+  --proxy --allow-ip ID --cidr 192.0.2.0/24[,198.51.100.2/32]
+  --proxy --allow-ip ID --clear [--yes]  Remove the manager's restriction
+
+ID format: hypervisor/http/domain.tld | hypervisor/https/domain.tld | hypervisor/tcp/8822
+Pass --yes on scripts for irreversible/traffic-affecting operations or confirm interactively.
+No change is made to original provisioning, firewall or existing rollback functions.
+HELP
+}
+_fleet_proxy_manage_confirm() {
+  local prompt="$1" yes="$2" reply
+  [[ "$yes" == 1 ]] && return 0
+  if [[ ! -t 0 ]]; then
+    _fleet_proxy_manage_error 'confirmation required; run interactively or pass --yes'
+    return 1
+  fi
+  printf '[PROXY] %s\n' "$prompt" >&2
+  read -r -p 'Type YES to proceed: ' reply
+  [[ "$reply" == YES ]] || { _fleet_proxy_manage_error 'operation cancelled'; return 1; }
+}
+_fleet_proxy_manage_node() {
+  local node="$1" payload="$2" inventory_file="$3" key="$4"
+  local ip output b64 rc
+  if ! declare -F oneclick_proxy_remote >/dev/null 2>&1; then
+    _fleet_proxy_manage_error 'oneclick_proxy_remote function is not loaded'
+    return 1
+  fi
+  if [[ ! "$node" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    _fleet_proxy_manage_error "invalid node: $node"
+    return 1
+  fi
+  ip=$(ansible-inventory -i "$inventory_file" --host "$node" 2>/dev/null \
+    | jq -r '.ansible_host // empty' 2>/dev/null)
+  if [[ ! "$ip" =~ ^[A-Za-z0-9:.%-]+$ ]]; then
+    _fleet_proxy_manage_error "cannot resolve host '$node' from fleet inventory"
+    return 1
+  fi
+  b64=$(printf '%s' "$payload" | base64 | tr -d '\n') || return 1
+  if output=$(
+    set -o pipefail
+    {
+      declare -f oneclick_proxy_remote
+      printf '\noneclick_proxy_remote "$1"\n'
+    } | ssh \
+      -o BatchMode=yes \
+      -o ConnectTimeout=8 \
+      -o ServerAliveInterval=6 \
+      -o ServerAliveCountMax=2 \
+      -o StrictHostKeyChecking=accept-new \
+      -i "$key" "oneclick@${ip}" \
+      "sudo -n bash -s -- '$b64'"
+  ); then
+    :
+  else
+    rc=$?
+    if jq -e '.ok == false' >/dev/null 2>&1 <<< "$output"; then
+      _fleet_proxy_manage_error "$node: $(jq -r '.error // "remote command failed"' <<< "$output")"
+    else
+      _fleet_proxy_manage_error "$node: remote execution failed (exit $rc; check SSH, sudo, and remote function prerequisites)"
+      [[ -z "$output" ]] || printf '[PROXY] Remote stdout: %.400s\n' "$output" >&2
+    fi
+    return 1
+  fi
+  if ! jq -e '.ok == true' >/dev/null 2>&1 <<< "$output"; then
+    _fleet_proxy_manage_error "$node: invalid or failed JSON response: ${output:0:400}"
+    return 1
+  fi
+  printf '%s\n' "$output"
+}
+_fleet_proxy_manage_print() {
+  local action="$1" node="$2" result="$3"
+  case "$action" in
+    catalog)
+      jq -r --arg n "$node" '.routes[]? | [.id, (if .enabled then "ENABLED" else "DISABLED" end), .vm, (.ip+":"+(.port|tostring)), .backend_name] | @tsv' <<< "$result"
+      ;;
+    show)
+      jq -r '.route | "ID: \(.id)\nType: \(.type|ascii_upcase)\nDomain: \(.domain)\nPublic port: \(.public_port)\nVM: \(.vm)\nBackend: \(.ip):\(.port)\nHAProxy object: \(.backend_name)\nEnabled: \(.enabled)\nAllowed CIDRs: \(if (.allowed|length)>0 then (.allowed|join(", ")) else "unrestricted" end)"' <<< "$result"
+      jq -r '"HAProxy service: \(.haproxy_service)"' <<< "$result"
+      ;;
+    health)
+      jq -r '.checks[]? | "\(.id) | \(.status) | haproxy=\(.haproxy_service) | backend_tcp=\(.backend_tcp)\(if .haproxy_backend_state then " | check="+(.haproxy_backend_state|join(",")) else "" end)"' <<< "$result"
+      ;;
+    stats)
+      jq -r '.stats[]? | "ID: \(.id)\n\(if .stats==null then "  No accessible HAProxy runtime socket (no live counters available)." elif (.stats|length)==0 then "  HAProxy socket reachable, but no object counters returned." else (.stats[] | "  \(.svname): \(.status), current=\(.scur), sessions=\(.stot), in=\(.bin)B, out=\(.bout)B, errors=\(.eresp), requests=\(.req_tot)") end)"' <<< "$result"
+      ;;
+    logs)
+      jq -r '"Backend: \(.id)",(.logs[]? | "[\(.source)] \(.line)")' <<< "$result"
+      ;;
+    reconcile)
+      jq -r '.differences[]? | "\(.id): \(.action)\(if .new then " \(.old) -> \(.new)" else " | \(.reason)" end)"' <<< "$result"
+      jq -r 'if (.differences|length)==0 then "No registry drift detected on this hypervisor." else "Applied changes: \(.applied)" end' <<< "$result"
+      ;;
+    *)
+      jq -r '"Result: \(.action) | changed=\(.changed) | previous=\(.previous_id)",(.routes[]?.id | "  Route: \(.)")' <<< "$result"
+      ;;
+  esac
+}
+oneclick_proxy_remote() {
+  exec python3 - "$1" <<'ONECLICK_PROXY_PY_94351'
+#!/usr/bin/env python3
+import base64
+import csv
+import fcntl
+import io
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+
+CFG = Path('/etc/haproxy/haproxy.cfg')
+LOCK = Path('/run/lock/oneclick-proxy-manager.lock')
+HEAD = re.compile(r'^(global|defaults|frontend|backend|listen|resolvers|peers|userlist|mailers|cache|program|ring|crt-store)\b(?:\s+(\S+))?', re.I)
+WEB_RULE = re.compile(r'^(\s*)use_backend\s+(oneclick_(http|https)_[A-Za-z0-9_]+)\s+if\s+\{\s+(hdr\(host\)|req\.ssl_sni)\s+-i\s+([A-Za-z0-9.-]+)\s+\}\s*$')
+TCP_NAME = re.compile(r'^tcp_stream_[A-Za-z0-9_]+_([0-9]+)$')
+SERVER = re.compile(r'^(\s*)server\s+(\S+)\s+(\S+)(.*)$')
+BIND = re.compile(r'^\s*bind\s+\*:(\d+)\s*$')
+DISABLED_RULE = '# ONECLICK-MANAGER-DISABLED '
+DISABLED_START = '# ONECLICK-MANAGER-DISABLED-BEGIN '
+DISABLED_LINE = '# ONECLICK-MANAGER-DISABLED-LINE '
+DISABLED_END = '# ONECLICK-MANAGER-DISABLED-END '
+RESTRICTION = '# ONECLICK-MANAGER-ALLOW-IP '
+MANAGED_RESTRICT = re.compile(r'^\s*(?:http-request deny deny_status 403|tcp-request content reject|tcp-request connection reject)\s+if\b')
+
+class ProxyError(Exception):
+    pass
+
+def run(*args, check=False):
+    p = subprocess.run(args, text=True, capture_output=True, timeout=25)
+    if check and p.returncode:
+        raise ProxyError(f"{args[0]} failed: {(p.stderr or p.stdout).strip()[:400]}")
+    return p
+
+def strict_name(s):
+    if not isinstance(s, str) or not re.fullmatch(r'[A-Za-z0-9._-]{1,128}', s):
+        raise ProxyError('invalid VM or hypervisor name')
+    return s
+
+def valid_host(s):
+    if not isinstance(s,str) or len(s)>253 or not re.fullmatch(r'[A-Za-z0-9.-]+',s) or '..' in s or s.startswith(('-', '.')) or s.endswith(('-', '.')):
+        raise ProxyError('invalid DNS hostname')
+    return s.lower()
+
+def valid_port(v):
+    try:
+        if not re.fullmatch(r'[0-9]{1,5}', str(v)) or not 1 <= int(v) <= 65535:
+            raise ValueError()
+        return int(v)
+    except (ValueError, TypeError):
+        raise ProxyError('invalid TCP port')
+
+def valid_ip(value):
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        raise ProxyError('backend IP address is invalid')
+
+def cidrs(items):
+    if not isinstance(items,list) or not items or len(items)>32:
+        raise ProxyError('provide between 1 and 32 CIDRs')
+    result=[]
+    for item in items:
+        try:
+            net = str(ipaddress.ip_network(item, strict=False))
+        except ValueError:
+            raise ProxyError(f'invalid client CIDR: {item!r}')
+        if net not in result:
+            result.append(net)
+    return result
+
+class Section:
+    def __init__(self, kind, name, lines):
+        self.kind, self.name, self.lines = kind, name, list(lines)
+
+    def clone(self):
+        return Section(self.kind,self.name,self.lines[:])
+
+class Configuration:
+    def __init__(self, content):
+        self.trailing_newline = content.endswith('\n')
+        self.parts = []
+        initial = []
+        current = None
+        for line in content.splitlines():
+            m = HEAD.match(line)
+            if m:
+                if current:
+                    self.parts.append(current)
+                elif initial:
+                    self.parts.append(Section('preamble','',initial))
+                current=Section(m.group(1).lower(),m.group(2) or '',[line])
+            else:
+                if current:
+                    current.lines.append(line)
+                else:
+                    initial.append(line)
+        if current:
+            self.parts.append(current)
+        elif initial:
+            self.parts.append(Section('preamble','',initial))
+
+    def dump(self):
+        result='\n'.join(line for part in self.parts for line in part.lines)
+        return result+'\n' if self.trailing_newline or result else result
+
+    def section(self, kind, name):
+        found=[s for s in self.parts if s.kind==kind and s.name==name]
+        if len(found)>1:
+            raise ProxyError(f'ambiguous duplicate HAProxy section {kind} {name}')
+        return found[0] if found else None
+
+    def routes(self, node):
+        routes=[]
+        for section in self.parts:
+            if section.kind=='frontend' and section.name in ('http_front','https_front'):
+                for index, raw in enumerate(section.lines[1:],1):
+                    disabled=False
+                    raw_match=raw
+                    indent=re.match(r'^\s*',raw).group(0)
+                    if raw.strip().startswith(DISABLED_RULE):
+                        raw_match=indent+raw.strip()[len(DISABLED_RULE):]
+                        disabled=True
+                    m=WEB_RULE.match(raw_match)
+                    if not m:
+                        continue
+                    backend,proto,kind,domain=m.group(2),m.group(3),m.group(4),m.group(5)
+                    if (section.name,kind,proto) not in (('http_front','hdr(host)','http'), ('https_front','req.ssl_sni','https')):
+                        continue
+                    b=self.section('backend',backend)
+                    if not b:
+                        raise ProxyError(f'web route {domain} references missing backend {backend}')
+                    vm,ip,port=self.backend_server(b)
+                    r={'id':f'{node}/{proto}/{domain.lower()}','node':node,'type':proto,'domain':domain,
+                       'public_port':80 if proto=='http' else 443,'frontend':section,'rule_index':index,
+                       'backend':b,'section':b,'backend_name':backend,'vm':vm,'ip':ip,'port':port,
+                       'enabled':not disabled, 'allowed':self.allow_list(section,backend)}
+                    routes.append(r)
+            if section.kind=='listen' and TCP_NAME.match(section.name):
+                r=self.parse_tcp(node,section,False)
+                routes.append(r)
+            if section.kind in ('preamble','global','defaults','frontend','backend','listen','resolvers','peers','userlist','mailers','cache','program','ring','crt-store'):
+                for i,line in enumerate(section.lines):
+                    if line.startswith(DISABLED_START):
+                        name=line[len(DISABLED_START):].strip()
+                        if not TCP_NAME.fullmatch(name):
+                            continue
+                        end=DISABLED_END+name
+                        try:
+                            last=section.lines.index(end,i+1)
+                        except ValueError:
+                            raise ProxyError(f'disabled route {name} has no end marker')
+                        body=[]
+                        for entry in section.lines[i+1:last]:
+                            if not entry.startswith(DISABLED_LINE):
+                                raise ProxyError(f'disabled route {name} contains unmarked lines')
+                            body.append(entry[len(DISABLED_LINE):])
+                        if not body or body[0].strip()!=f'listen {name}':
+                            raise ProxyError(f'invalid disabled route {name}')
+                        temp=Section('listen',name,body)
+                        r=self.parse_tcp(node,temp,True)
+                        r['container']=section
+                        r['start_index']=i
+                        r['end_index']=last
+                        routes.append(r)
+        ids=[r['id'] for r in routes]
+        if len(ids)!=len(set(ids)):
+            raise ProxyError('ambiguous duplicate route identifiers; manual inspection required')
+        return routes
+
+    def backend_server(self,section):
+        found=[]
+        for index,line in enumerate(section.lines):
+            m=SERVER.match(line)
+            if m:
+                address=m.group(3)
+                x=re.fullmatch(r'(\[[0-9a-fA-F:.]+\]|[0-9.]+):([0-9]+)',address)
+                if not x:
+                    raise ProxyError(f'unsupported backend endpoint in {section.name}')
+                vm=strict_name(m.group(2))
+                ip=valid_ip(x.group(1).strip('[]'))
+                port=valid_port(x.group(2))
+                found.append((vm,ip,port))
+        if len(found)!=1:
+            raise ProxyError(f'One-Click backend {section.name} must have exactly one server; found {len(found)}')
+        return found[0]
+
+    def parse_tcp(self,node,section,disabled):
+        suffix=TCP_NAME.fullmatch(section.name)
+        port=valid_port(suffix.group(1))
+        binds=[int(x.group(1)) for line in section.lines if (x:=BIND.match(line))]
+        if binds!=[port]:
+            raise ProxyError(f'TCP stream {section.name} does not have the expected exclusive bind *:{port}')
+        vm,ip,src_port=self.backend_server(section)
+        return {'id':f'{node}/tcp/{port}','node':node,'type':'tcp','domain':'-',
+                'public_port':port,'frontend':section,'backend':section,'section':section,
+                'backend_name':section.name,'vm':vm,'ip':ip,'port':src_port,
+                'enabled':not disabled,'allowed':self.allow_list(section,section.name)}
+
+    def allow_list(self,sec,backend):
+        result=[]
+        for line in sec.lines:
+            x=line.strip()
+            if x.startswith(RESTRICTION+backend+' '):
+                result=x[len(RESTRICTION+backend+' '):].split()
+        return result
+
+    def modify_server(self, section, vm, ip, port):
+        indices=[i for i,line in enumerate(section.lines) if SERVER.match(line)]
+        if len(indices)!=1:
+            raise ProxyError('unsafe to edit multi-server or manually altered backend')
+        m=SERVER.match(section.lines[indices[0]])
+        endpoint=f'{"["+ip+"]" if ":" in ip else ip}:{port}'
+        section.lines[indices[0]]=f'{m.group(1)}server {vm} {endpoint}{m.group(4)}'
+
+    def remove_route(self,r):
+        if r['type']!='tcp':
+            references=0
+            for sec in self.parts:
+                if sec.kind=='frontend':
+                    references+=sum(1 for line in sec.lines if re.search(r'\b(?:use_backend|default_backend)\s+'+re.escape(r['backend_name'])+r'\b',line))
+            if references!=1:
+                raise ProxyError('backend has multiple references; unsafe to remove automatically')
+        if r['type']=='tcp':
+            if r['enabled']:
+                self.parts.remove(r['section'])
+            else:
+                self.remove_disabled_tcp(r)
+        else:
+            sec=r['frontend']
+            sec.lines.pop(r['rule_index'])
+            self.drop_restriction(sec,r['backend_name'])
+            self.parts.remove(r['backend'])
+
+    def drop_restriction(self,sec,name):
+        token=RESTRICTION+name+' '
+        indices=[i for i,l in enumerate(sec.lines) if l.strip().startswith(token)]
+        for i in reversed(indices):
+            if i+1>=len(sec.lines) or not sec.lines[i+1].lstrip().startswith(('http-request deny deny_status 403 if ', 'tcp-request content reject if ', 'tcp-request connection reject if ',DISABLED_RULE)):
+                raise ProxyError('restriction line was manually altered; refusing to remove')
+            sec.lines[i:i+2]=[]
+
+    def remove_disabled_tcp(self,r):
+        c=r['container']
+        c.lines[r['start_index']:r['end_index']+1]=[]
+
+    def disable(self,r):
+        if not r['enabled']:
+            return False
+        if r['type']=='tcp':
+            s=r['section']
+            at=self.parts.index(s)
+            data=[DISABLED_START+s.name]+[DISABLED_LINE+x for x in s.lines]+[DISABLED_END+s.name]
+            if at==0:
+                self.parts[at]=Section('preamble','',data)
+            else:
+                self.parts[at-1].lines.extend(data)
+                self.parts.pop(at)
+        else:
+            frontend=r['frontend']
+            idx=r['rule_index']
+            raw=frontend.lines[idx]
+            frontend.lines[idx]=re.match(r'^\s*',raw).group(0)+DISABLED_RULE+raw.strip()
+            self.toggle_restriction(frontend,r['backend_name'],True)
+        return True
+
+    def enable(self,r):
+        if r['enabled']:
+            return False
+        if r['type']=='tcp':
+            c=r['container']
+            idx=r['start_index']
+            newlines=[line[len(DISABLED_LINE):] for line in c.lines[idx+1:r['end_index']]]
+            c.lines[idx:r['end_index']+1]=[]
+            self.parts.insert(self.parts.index(c)+1,Section('listen',r['backend_name'],newlines))
+        else:
+            s=r['frontend']
+            raw=s.lines[r['rule_index']]
+            s.lines[r['rule_index']]=re.match(r'^\s*',raw).group(0)+raw.strip()[len(DISABLED_RULE):]
+            self.toggle_restriction(s,r['backend_name'],False)
+        return True
+
+    def toggle_restriction(self,sec,name,disable):
+        for i,l in enumerate(sec.lines):
+            if l.strip().startswith(RESTRICTION+name+' '):
+                if i+1>=len(sec.lines):
+                    raise ProxyError('managed access rule missing')
+                raw=sec.lines[i+1]
+                indent=re.match(r'^\s*',raw).group(0)
+                if disable and not raw.strip().startswith(DISABLED_RULE):
+                    sec.lines[i+1]=indent+DISABLED_RULE+raw.strip()
+                elif not disable and raw.strip().startswith(DISABLED_RULE):
+                    sec.lines[i+1]=indent+raw.strip()[len(DISABLED_RULE):]
+
+    def restrict(self,r,allowed):
+        if r['type']=='tcp' and not r['enabled']:
+            raise ProxyError('enable the TCP proxy before changing its access list')
+        section=r['frontend']
+        name=r['backend_name']
+        self.drop_restriction(section,name)
+        if not allowed:
+            return
+        expr='{ src '+' '.join(allowed)+' }'
+        if r['type']=='http':
+            rule=f'    http-request deny deny_status 403 if {{ hdr(host) -i {r["domain"]} }} !{expr}'
+            insertion=r['rule_index']
+        elif r['type']=='https':
+            rule=f'    tcp-request content reject if {{ req.ssl_sni -i {r["domain"]} }} !{expr}'
+            insertion=next((i for i,l in enumerate(section.lines) if 'tcp-request content accept' in l),r['rule_index'])
+        else:
+            rule=f'    tcp-request connection reject if !{expr}'
+            insertion=1
+        if not r['enabled']:
+            rule='    '+DISABLED_RULE+rule.strip()
+        section.lines[insertion:insertion]=['    '+RESTRICTION+name+' '+' '.join(allowed),rule]
+
+    def edit(self,r,data):
+        if r['type']=='tcp' and not r['enabled']:
+            raise ProxyError('enable the TCP route before editing its backend')
+        typ=r['type']
+        destvm=data.get('target',r['vm'])
+        strict_name(destvm)
+        destip=valid_ip(data.get('ip',r['ip']))
+        destport=valid_port(data.get('source',r['port']))
+        if typ=='tcp':
+            if data.get('website'):
+                raise ProxyError('--website only applies to web proxies')
+            public=valid_port(data.get('port',r['public_port']))
+            if public!=r['public_port']:
+                raise ProxyError('public port changes require firewall coordination; remove and re-provision instead')
+            self.modify_server(r['section'],destvm,destip,destport)
+        else:
+            if data.get('port'):
+                raise ProxyError('web frontend port is fixed by the existing provisioning engine')
+            host=valid_host(data.get('website',r['domain']))
+            self.modify_server(r['backend'],destvm,destip,destport)
+            if host!=r['domain'].lower():
+                old_name=r['backend_name']
+                safe_vm=re.sub(r'[^A-Za-z0-9_]','_',destvm)
+                safe_site=re.sub(r'[^A-Za-z0-9_]','_',host)
+                new_name=f'oneclick_{typ}_{safe_vm}_{safe_site}'
+                if self.section('backend',new_name) and new_name!=old_name:
+                    raise ProxyError('a backend with the new managed name already exists')
+                sec=r['frontend']
+                line=sec.lines[r['rule_index']]
+                sec.lines[r['rule_index']]=line.replace(old_name,new_name).replace(r['domain'],host)
+                sec_restr=[(i,l) for i,l in enumerate(sec.lines) if l.strip().startswith(RESTRICTION+old_name+' ')]
+                for i,line in sec_restr:
+                    sec.lines[i]=line.replace(RESTRICTION+old_name+' ',RESTRICTION+new_name+' ')
+                    if i+1<len(sec.lines):
+                        sec.lines[i+1]=sec.lines[i+1].replace(r['domain'],host)
+                r['backend'].name=new_name
+                r['backend'].lines[0]=f'backend {new_name}'
+            else:
+                if destvm!=r['vm']:
+                    safe_vm=re.sub(r'[^A-Za-z0-9_]','_',destvm)
+                    safe_site=re.sub(r'[^A-Za-z0-9_]','_',host)
+                    new_name=f'oneclick_{typ}_{safe_vm}_{safe_site}'
+                    if self.section('backend',new_name) and new_name!=r['backend_name']:
+                        raise ProxyError('a backend with the new managed name already exists')
+                    s=r['frontend']
+                    s.lines[r['rule_index']]=s.lines[r['rule_index']].replace(r['backend_name'],new_name)
+                    for i,l in enumerate(s.lines):
+                        if l.strip().startswith(RESTRICTION+r['backend_name']+' '):
+                            s.lines[i]=l.replace(RESTRICTION+r['backend_name']+' ',RESTRICTION+new_name+' ')
+                    r['backend'].name=new_name
+                    r['backend'].lines[0]=f'backend {new_name}'
+
+    def bind_collision(self):
+        return None
+
+
+def as_json(route):
+    return {k:route[k] for k in ('id','node','type','domain','public_port','backend_name','vm','ip','port','enabled','allowed')}
+
+def runtime_stats(config, name):
+    sockets=[]
+    for s in config.parts:
+        if s.kind=='global':
+            for line in s.lines:
+                m=re.match(r'^\s*stats socket\s+(/\S+)',line)
+                if m:
+                    sockets.append(m.group(1))
+    for candidate in ('/run/haproxy/admin.sock','/var/run/haproxy/admin.sock','/run/haproxy.sock'):
+        if candidate not in sockets:
+            sockets.append(candidate)
+    for path in sockets:
+        if not os.path.exists(path):
+            continue
+        try:
+            sock=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+            sock.settimeout(3)
+            sock.connect(path)
+            sock.sendall(b'show stat\n')
+            sock.shutdown(socket.SHUT_WR)
+            chunks=[]
+            total=0
+            while True:
+                data=sock.recv(65536)
+                if not data: break
+                total+=len(data)
+                if total>5_000_000: raise ProxyError('runtime stats response too large')
+                chunks.append(data)
+            sock.close()
+            contents=b''.join(chunks).decode('utf8','replace')
+            rows=list(csv.DictReader(io.StringIO(contents)))
+            if rows and rows[0].get('# pxname') is not None:
+                for row in rows: row['pxname']=row.pop('# pxname')
+            return [{k:row.get(k,'') for k in ('pxname','svname','status','scur','stot','bin','bout','eresp','req_tot','check_status')}
+                    for row in rows if row.get('pxname')==name]
+        except (OSError,ValueError,ProxyError):
+            continue
+    return None
+
+def health(route, conf, active):
+    r=as_json(route)
+    r['haproxy_service']=active
+    if not route['enabled']:
+        r['backend_tcp']='disabled'
+        r['status']='DISABLED'
+        return r
+    if active!='active':
+        r['backend_tcp']='not checked'
+        r['status']='SERVICE_DOWN'
+        return r
+    try:
+        with socket.create_connection((route['ip'],route['port']),timeout=2.5):
+            r['backend_tcp']='reachable'
+    except OSError as e:
+        r['backend_tcp']='unreachable'
+        r['diagnostic']=str(e)[:160]
+    stats=runtime_stats(conf,route['backend_name'])
+    if stats:
+        checks=[x['status'] for x in stats if x['svname'] not in ('FRONTEND','BACKEND')]
+        r['haproxy_backend_state']=checks
+    r['status']='BACKEND_TCP_OK' if r['backend_tcp']=='reachable' else 'BACKEND_TCP_FAILED'
+    r['meaning']='TCP connectivity from hypervisor; not public routing or HTTP/TLS application validation'
+    return r
+
+def log_lines(name,limit):
+    limit=min(max(int(limit),1),200)
+    entries=[]
+    sources=[]
+    if shutil.which('journalctl'):
+        p=run('journalctl','-u','haproxy','--no-pager','-o','short-iso','-n',str(min(2000,max(limit*25,200))))
+        if p.returncode==0:
+            sources.append(('journalctl',p.stdout.splitlines()))
+    logfile=Path('/var/log/haproxy.log')
+    if logfile.is_file():
+        try:
+            with logfile.open('rb') as stream:
+                stream.seek(0,os.SEEK_END)
+                size=stream.tell()
+                stream.seek(max(0,size-2_000_000))
+                content=stream.read().decode('utf8','replace')
+            sources.append(('haproxy.log',content.splitlines()))
+        except OSError:
+            pass
+    for label,lines in sources:
+        for line in lines:
+            if name in line:
+                entries.append({'source':label,'line':line[:800]})
+    return entries[-limit:]
+
+def save_transaction(old, new):
+    if new==old: return False
+    statdata=CFG.stat()
+    fd,tmp=tempfile.mkstemp(prefix='.oneclick-proxy-',dir=str(CFG.parent))
+    try:
+        with os.fdopen(fd,'w',encoding='utf8',newline='\n') as stream:
+            stream.write(new)
+            stream.flush()
+            os.fsync(stream.fileno())
+        shutil.copymode(CFG,tmp)
+        os.chown(tmp,statdata.st_uid,statdata.st_gid)
+        try:
+            for key in os.listxattr(CFG):
+                os.setxattr(tmp,key,os.getxattr(CFG,key))
+        except OSError:
+            pass
+        checked=run('haproxy','-c','-f',tmp)
+        if checked.returncode!=0:
+            raise ProxyError('proposed config FAILED validation: '+(checked.stderr or checked.stdout).strip()[-900:])
+        if CFG.read_text(encoding='utf8')!=old:
+            raise ProxyError('HAProxy configuration changed concurrently; no changes applied')
+        os.replace(tmp,CFG)
+        tmp=None
+        try:
+            reload=run('systemctl','reload','haproxy')
+            reload_ok=(reload.returncode==0)
+        except (OSError,subprocess.TimeoutExpired):
+            reload_ok=False
+        if not reload_ok:
+            fd,rest=tempfile.mkstemp(prefix='.oneclick-proxy-restore-',dir=str(CFG.parent))
+            with os.fdopen(fd,'w') as stream:
+                stream.write(old)
+            shutil.copymode(CFG,rest)
+            os.chown(rest,statdata.st_uid,statdata.st_gid)
+            try:
+                for key in os.listxattr(CFG):
+                    os.setxattr(rest,key,os.getxattr(CFG,key))
+            except OSError:
+                pass
+            os.replace(rest,CFG)
+            try:
+                reload_old=run('systemctl','reload','haproxy')
+                recovery_ok=(reload_old.returncode==0)
+            except (OSError,subprocess.TimeoutExpired):
+                recovery_ok=False
+            raise ProxyError('reload failed; original file restored'+(' but recovery reload failed' if not recovery_ok else ''))
+        return True
+    finally:
+        if tmp and os.path.exists(tmp): os.unlink(tmp)
+
+def route_for(conf,node,identifier):
+    matches=[r for r in conf.routes(node) if r['id']==identifier]
+    if len(matches)!=1:
+        raise ProxyError(f'proxy ID not found on this hypervisor: {identifier}')
+    return matches[0]
+
+def inventory_lookup(data,node,vm):
+    objects=data.get('vms',[])
+    matching=[x for x in objects if x.get('name')==vm]
+    if len(matching)!=1:
+        raise ProxyError(f'VM {vm} is missing or duplicated in the controller registry')
+    record=matching[0]
+    if record.get('host')!=node:
+        raise ProxyError(f'VM {vm} belongs to {record.get("host")}, not {node}; cross-host migration is not automatic')
+    return valid_ip(record.get('nat_ip',''))
+
+def handler(data):
+    node=strict_name(data['node'])
+    action=data['action']
+    ident=data.get('id')
+    if ident is not None:
+        if not isinstance(ident,str) or len(ident)>400 or ident.split('/')[0]!=node:
+            raise ProxyError('invalid proxy identifier')
+    if not CFG.is_file():
+        raise ProxyError('HAProxy configuration not found')
+    write=action in ('remove','edit','enable','disable','allow-ip') or (action=='reconcile' and data.get('apply'))
+    with LOCK.open('a+') as lockfd:
+        fcntl.flock(lockfd,fcntl.LOCK_EX if write else fcntl.LOCK_SH)
+        original=CFG.read_text(encoding='utf8')
+        conf=Configuration(original)
+        routes=conf.routes(node)
+        if action=='catalog':
+            return {'routes':[as_json(r) for r in routes]}
+        if action=='show':
+            return {'route':as_json(route_for(conf,node,ident)),'haproxy_service':run('systemctl','is-active','haproxy').stdout.strip()}
+        if action=='health':
+            active=run('systemctl','is-active','haproxy').stdout.strip()
+            selected=[route_for(conf,node,ident)] if ident else routes
+            return {'checks':[health(r,conf,active) for r in selected]}
+        if action=='stats':
+            selected=[route_for(conf,node,ident)] if ident else routes
+            result=[]
+            for r in selected:
+                result.append({'id':r['id'],'backend_name':r['backend_name'],'stats':runtime_stats(conf,r['backend_name'])})
+            return {'stats':result,'note':'Counters are from HAProxy runtime socket and may reset on reload. None means no accessible local socket.'}
+        if action=='logs':
+            r=route_for(conf,node,ident)
+            return {'id':r['id'],'logs':log_lines(r['backend_name'],data.get('lines',50)),
+                    'note':'Only backend-name-matching entries from available logs; empty does not mean there was no traffic.'}
+        if action=='reconcile':
+            diffs=[]
+            for r in routes:
+                try:
+                    newip=inventory_lookup(data,node,r['vm'])
+                except ProxyError as e:
+                    diffs.append({'id':r['id'],'action':'manual-review','reason':str(e)})
+                    continue
+                if newip!=r['ip']:
+                    if r['type']=='tcp' and not r['enabled']:
+                        diffs.append({'id':r['id'],'action':'manual-review','reason':'enable disabled TCP route before updating its backend IP'})
+                        continue
+                    diffs.append({'id':r['id'],'action':'update-ip','old':r['ip'],'new':newip})
+                    if data.get('apply'):
+                        conf.modify_server(r['backend'],r['vm'],newip,r['port'])
+            changed=save_transaction(original,conf.dump()) if data.get('apply') else False
+            return {'differences':diffs,'applied':changed,'note':'Only existing same-host backend NAT IP updates are automatic.'}
+        r=route_for(conf,node,ident)
+        if action=='remove':
+            conf.remove_route(r)
+        elif action=='disable':
+            conf.disable(r)
+        elif action=='enable':
+            conf.enable(r)
+        elif action=='edit':
+            payload=data.get('changes',{})
+            if not payload:
+                raise ProxyError('no requested changes')
+            vm=payload.get('target',r['vm'])
+            payload['ip']=inventory_lookup(data,node,vm)
+            conf.edit(r,payload)
+        elif action=='allow-ip':
+            conf.restrict(r,[] if data.get('clear') else cidrs(data.get('cidrs')))
+        else:
+            raise ProxyError('unsupported command')
+        updated=Configuration(conf.dump())
+        updated.routes(node)
+        changed=save_transaction(original,conf.dump())
+        return {'changed':changed,'action':action,'previous_id':ident,
+                'routes':[as_json(x) for x in updated.routes(node)]}
+
+if __name__=='__main__':
+    try:
+        if os.geteuid()!=0:
+            raise ProxyError('remote manager requires sudo root')
+        data=json.loads(base64.b64decode(sys.argv[1],validate=True))
+        output=handler(data)
+        print(json.dumps({'ok':True,**output},separators=(',',':')))
+    except (ProxyError, KeyError, ValueError, OSError, subprocess.TimeoutExpired, IndexError) as e:
+        print(json.dumps({'ok':False,'error':str(e)[:1200]}))
+        sys.exit(1)
+ONECLICK_PROXY_PY_94351
+}
+fleet_proxy_manage() {
+  local command="${1:-}" id='' target='' source_port='' website='' public_port=''
+  local cidr_input='' clear=0 lines=50 yes=0 apply=0
+  local controller_env="/etc/one-click/fleet/controller.env"
+  local inventory_file="/etc/one-click/fleet/inventory.yml"
+  local inventory_json="/etc/one-click/virtualization/inventory.json"
+  local key="/etc/one-click/fleet/keys/id_ed25519"
+  local node payload vms result fails=0 total=0 flag
+  local -a nodes=() allcidrs=()
+  shift || true
+  case "$command" in
+    --catalog)   command=catalog                      ;;
+    --show)      command=show                         ;;
+    --remove)    command=remove                       ;;
+    --edit)      command=edit                         ;;
+    --enable)    command=enable                       ;;
+    --disable)   command=disable                      ;;
+    --health)    command=health                       ;;
+    --reconcile) command=reconcile                    ;;
+    --stats)     command=stats                        ;;
+    --logs)      command=logs                         ;;
+    --allow-ip)  command=allow-ip                     ;;
+    --help|-h|'') _fleet_proxy_manage_usage; return 0 ;;
+    *) _fleet_proxy_manage_error "unknown command: $command"; _fleet_proxy_manage_usage; return 2 ;;
+  esac
+  if [[ "${1:-}" != --* && -n "${1:-}" ]]; then id="$1"; shift; fi
+  while (( $# )); do
+    flag="$1"; shift
+    case "$flag" in
+      --target|--source|--website|--port|--cidr|--lines)
+        if (( $#==0 )) || [[ "$1" == --* ]]; then _fleet_proxy_manage_error "missing value for $flag"; return 2; fi
+        case "$flag" in
+          --target) target="$1";; --source) source_port="$1";; --website) website="$1";;
+          --port) public_port="$1";; --cidr) cidr_input="$1";; --lines) lines="$1"    ;;
+        esac
+        shift ;;
+      --clear) clear=1;; --apply) apply=1;; --yes) yes=1                 ;;
+      *) _fleet_proxy_manage_error "unrecognised option $flag"; return 2 ;;
+    esac
+  done
+  if [[ ! -r "$controller_env" || ! -r "$inventory_file" || ! -r "$inventory_json" ]]; then
+    _fleet_proxy_manage_error 'controller config, fleet inventory or VM registry missing'; return 1
+  fi
+  for flag in jq ansible-inventory ssh base64 python3; do
+    command -v "$flag" >/dev/null 2>&1 || { _fleet_proxy_manage_error "missing dependency: $flag"; return 1; }
+  done
+  . "$controller_env"
+  [[ -n "${CONTROLLER_IP:-}" && "${sys_ip:-}" == "$CONTROLLER_IP" ]] || {
+    _fleet_proxy_manage_error 'proxy management can only run from the fleet Controller'; return 1;
+  }
+  [[ -r "$key" ]] || key='/home/oneclick/.ssh/id_ed25519'
+  [[ -r "$key" ]] || { _fleet_proxy_manage_error 'fleet SSH identity unavailable'; return 1; }
+  jq -e 'type=="array"' "$inventory_json" >/dev/null 2>&1 || {
+    _fleet_proxy_manage_error 'virtualization inventory is not a JSON array'; return 1;
+  }
+  vms=$(jq -c '[.[] | {name, host, nat_ip}]' "$inventory_json") || return 1
+  case "$command" in
+    catalog|reconcile)
+      [[ -z "$id" ]] || { _fleet_proxy_manage_error "unexpected ID: $id"; return 2; }
+      mapfile -t nodes < <({ [[ -n "${CONTROLLER_NAME:-}" ]] && printf '%s\n' "$CONTROLLER_NAME"; jq -r '.[] | .host // empty' "$inventory_json"; } | LC_ALL=C sort -u)
+      ;;
+    health|stats)
+      if [[ -n "$id" ]]; then nodes=("${id%%/*}");
+      else mapfile -t nodes < <({ [[ -n "${CONTROLLER_NAME:-}" ]] && printf '%s\n' "$CONTROLLER_NAME"; jq -r '.[] | .host // empty' "$inventory_json"; } | LC_ALL=C sort -u); fi ;;
+    *)
+      [[ -n "$id" && "$id" == */*/* ]] || { _fleet_proxy_manage_error "expected proxy ID: hypervisor/http|https|tcp/value"; return 2; }
+      nodes=("${id%%/*}") ;;
+  esac
+  (( ${#nodes[@]} )) || { _fleet_proxy_manage_error 'no registered hypervisors'; return 1; }
+  case "$command" in
+    show|logs|remove|enable|disable|edit|allow-ip)
+      [[ -n "$id" ]] || { _fleet_proxy_manage_error "$command requires an ID"; return 2; } ;;
+  esac
+  if [[ "$command" != edit && ( -n "$target" || -n "$source_port" || -n "$website" || -n "$public_port" ) ]]; then
+    _fleet_proxy_manage_error 'edit options are only valid with --edit'; return 2
+  fi
+  if [[ "$command" != allow-ip && ( -n "$cidr_input" || "$clear" == 1 ) ]]; then
+    _fleet_proxy_manage_error 'CIDR options require --allow-ip'; return 2
+  fi
+  if [[ "$command" != logs && "$lines" != 50 ]]; then
+    _fleet_proxy_manage_error '--lines is only valid with --logs'; return 2
+  fi
+  if [[ ! "$lines" =~ ^[0-9]{1,3}$ ]] || (( 10#$lines < 1 || 10#$lines > 200 )); then
+    _fleet_proxy_manage_error '--lines must be 1..200'; return 2
+  fi
+  if [[ "$command" != reconcile && "$apply" == 1 ]]; then
+    _fleet_proxy_manage_error '--apply only applies to --reconcile'; return 2
+  fi
+  if [[ "$command" == allow-ip ]]; then
+    if (( clear )) && [[ -n "$cidr_input" ]]; then
+      _fleet_proxy_manage_error 'choose either --cidr or --clear'; return 2
+    fi
+    if (( !clear )) && [[ -z "$cidr_input" ]]; then
+      _fleet_proxy_manage_error 'provide --cidr or --clear'; return 2
+    fi
+    IFS=, read -r -a allcidrs <<< "$cidr_input"
+  fi
+  case "$command" in
+    remove|disable) _fleet_proxy_manage_confirm "$command $id will change live proxy traffic." "$yes" || return 1                                               ;;
+    allow-ip)  if (( clear )); then _fleet_proxy_manage_confirm "remove access restriction from $id?" "$yes" || return 1; fi                                    ;;
+    reconcile) if (( apply )); then _fleet_proxy_manage_confirm 'Apply verified NAT IP changes to all reachable registered hypervisors?' "$yes" || return 1; fi ;;
+  esac
+  for node in "${nodes[@]}"; do
+    if [[ ! "$node" =~ ^[A-Za-z0-9._-]+$ ]]; then
+      _fleet_proxy_manage_error "invalid host alias $node"; ((fails+=1)); continue
+    fi
+    if [[ "$node" != "${CONTROLLER_NAME:-}" ]] && ! jq -e --arg n "$node" 'any(.[]; .host==$n)' "$inventory_json" >/dev/null; then
+      _fleet_proxy_manage_error "$node is not a registered hypervisor"; ((fails+=1)); continue
+    fi
+    payload=$(jq -nc --arg action "$command" --arg node "$node" --arg id "$id" \
+      --arg target "$target" --arg source "$source_port" --arg website "$website" --arg port "$public_port" \
+      --argjson vms "$vms" --argjson cidrs "$(printf '%s\n' "${allcidrs[@]}" | jq -Rs 'split("\n") | map(select(length>0))')" \
+      --argjson clear "$clear" --argjson apply "$apply" --argjson lines "$lines" '
+      {action:$action,node:$node,vms:$vms,clear:($clear==1),apply:($apply==1),lines:$lines,
+      cidrs:$cidrs,changes:({} + (if $target!="" then {target:$target} else {} end)
+              + (if $source!="" then {source:$source} else {} end)
+              + (if $website!="" then {website:$website} else {} end)
+              + (if $port!="" then {port:$port} else {} end))}
+      + (if $id!="" then {id:$id} else {} end)') || return 1
+    printf '\n[PROXY] Hypervisor: %s\n' "$node"
+    if result=$(_fleet_proxy_manage_node "$node" "$payload" "$inventory_file" "$key"); then
+      _fleet_proxy_manage_print "$command" "$node" "$result"
+      ((total+=1))
+    else
+      ((fails+=1))
+    fi
+  done
+  printf '\n[PROXY] %s: %d host(s) queried, %d failed\n' "$command" "$total" "$fails"
+  (( fails == 0 && total > 0 ))
+}
+fleet_proxy_list() {
+  local inventory_json="/etc/one-click/virtualization/inventory.json"
+  local inventory_file="/etc/one-click/fleet/inventory.yml"
+  local controller_env="/etc/one-click/fleet/controller.env"
+  local private_key="/etc/one-click/fleet/keys/id_ed25519"
+  local node target_ip response status kind domain public_port vm backend_ip backend_port public_entry backend_entry
+  local reachable=0 failed=0 routes=0 line
+  local -a target_hosts=()
+  if [[ ! -r "$controller_env" ]]; then
+    error "Proxy discovery requires the fleet controller configuration ($controller_env)."
+    return 1
+  fi
+  . "$controller_env"
+  if [[ -z "${CONTROLLER_IP:-}" || "${sys_ip:-}" != "$CONTROLLER_IP" ]]; then
+    error "Security Violation: Proxy discovery can only be initiated from the Controller."
+    return 1
+  fi
+  if [[ ! -r "$inventory_json" || ! -r "$inventory_file" ]]; then
+    error "Fleet inventory missing: cannot enumerate registered hypervisors."
+    return 1
+  fi
+  if ! jq -e 'type == "array"' "$inventory_json" >/dev/null 2>&1; then
+    error "Invalid virtualization inventory JSON."
+    return 1
+  fi
+  for line in jq ansible-inventory ssh awk sort; do
+    if ! command -v "$line" >/dev/null 2>&1; then
+      error "Proxy discovery requires '$line'."
+      return 1
+    fi
+  done
+  if [[ ! -f "$private_key" ]]; then
+    private_key="/home/oneclick/.ssh/id_ed25519"
+  fi
+  if [[ ! -r "$private_key" ]]; then
+    error "Fleet SSH identity is unavailable."
+    return 1
+  fi
+  mapfile -t target_hosts < <(
+    {
+      [[ -n "${CONTROLLER_NAME:-}" ]] && printf '%s\n' "$CONTROLLER_NAME"
+      jq -r '.[] | .host // empty | select(type == "string" and length > 0)' "$inventory_json"
+    } | LC_ALL=C sort -u
+  )
+  if (( ${#target_hosts[@]} == 0 )); then
+    error "No registered hypervisor hosts found in the virtualization inventory."
+    return 1
+  fi
+  printf '\n[PROXY] Registered fleet proxy mappings (read-only discovery)\n'
+  printf '%-18s %-7s %-36s %-22s %-25s %-9s\n' \
+    'HYPERVISOR' 'TYPE' 'PUBLIC ENTRY' 'TARGET VM' 'BACKEND' 'SERVICE'
+  printf '%s\n' '────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────'
+  for node in "${target_hosts[@]}"; do
+    if [[ ! "$node" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+      printf '[PROXY] WARNING: invalid hypervisor name in inventory: %s\n' "$node" >&2
+      ((failed+=1))
+      continue
+    fi
+    target_ip=$(ansible-inventory -i "$inventory_file" --host "$node" 2>/dev/null \
+      | jq -r '.ansible_host // empty' 2>/dev/null)
+    if [[ -z "$target_ip" || ! "$target_ip" =~ ^[0-9a-zA-Z:.%-]+$ ]]; then
+      printf '[PROXY] WARNING: unable to resolve registered hypervisor %s\n' "$node" >&2
+      ((failed+=1))
+      continue
+    fi
+    if ! response=$(ssh -i "$private_key" \
+      -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new \
+      "oneclick@${target_ip}" 'sudo -n bash -s' 2>/dev/null <<'REMOTE_ONECLICK_PROXY_SCAN'
+set -euo pipefail
+cfg=/etc/haproxy/haproxy.cfg
+[[ -r "$cfg" ]] || { echo 'HAProxy configuration not found/readable' >&2; exit 3; }
+state=$(systemctl is-active haproxy 2>/dev/null || true)
+printf 'STATUS\t%s\n' "${state:-unknown}"
+
+awk '
+function port_from_bind(value, n, part, ports, i) {
+    n = split(value, parts, ",")
+    for (i=1; i<=n; i++) {
+        part = parts[i]
+        sub(/^.*:/, "", part)
+        sub(/[^0-9].*$/, "", part)
+        if (part ~ /^[0-9]+$/) {
+            if (ports != "") ports = ports ","
+            ports = ports part
+        }
+    }
+    return ports
+}
+function append_port(name, port) {
+    if (port == "") return
+    if (binds[name] == "") binds[name] = port
+    else binds[name] = binds[name] "," port
+}
+function record_server(name, vm, endpoint, key, number, port, ip) {
+    number = ++counts[name]
+    key = name SUBSEP number
+    server_vm[key] = vm
+    port = endpoint
+    sub(/^.*:/, "", port)
+    ip = endpoint
+    sub(/:[^:]*$/, "", ip)
+    gsub(/^\[|\]$/, "", ip)
+    server_ip[key] = ip
+    server_port[key] = port
+}
+/^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+{
+    if ($1 ~ /^(global|defaults|frontend|backend|listen|resolvers|peers|userlist|mailers|cache|program|ring|crt-store)$/) {
+        section = $1
+        name = $2
+        if (section == "listen" && name ~ /^tcp_stream_/) {
+            tcp_count++
+            tcp_name[tcp_count] = name
+        }
+        next
+    }
+    if (section == "frontend") {
+        if ($1 == "bind" && $2 != "") append_port(name, port_from_bind($2))
+        else if ($1 == "use_backend" && $2 ~ /^oneclick_(http|https)_/) {
+            route_count++
+            route_backend[route_count] = $2
+            route_frontend[route_count] = name
+            route_protocol[route_count] = ($2 ~ /^oneclick_https_/) ? "HTTPS" : "HTTP"
+            domain = "(unknown host rule)"
+            for (i=3; i<NF; i++) {
+                if ($i == "-i") {
+                    domain = $(i+1)
+                    gsub(/[{}]/, "", domain)
+                    break
+                }
+            }
+            route_domain[route_count] = domain
+        }
+    } else if ((section == "backend" && name ~ /^oneclick_(http|https)_/) ||
+               (section == "listen" && name ~ /^tcp_stream_/)) {
+        if ($1 == "bind" && $2 != "") append_port(name, port_from_bind($2))
+        else if ($1 == "server" && NF >= 3) record_server(name, $2, $3)
+    }
+}
+END {
+    for (i=1; i<=route_count; i++) {
+        backend = route_backend[i]
+        frontend = route_frontend[i]
+        n = counts[backend]
+        if (n == 0) {
+            printf "ROUTE\t%s\t%s\t%s\t%s\t%s\t%s\n", route_protocol[i], route_domain[i], (binds[frontend] ? binds[frontend] : "-"), "(missing backend)", "-", "-"
+            continue
+        }
+        for (j=1; j<=n; j++) {
+            key = backend SUBSEP j
+            printf "ROUTE\t%s\t%s\t%s\t%s\t%s\t%s\n", route_protocol[i], route_domain[i], (binds[frontend] ? binds[frontend] : "-"), server_vm[key], server_ip[key], server_port[key]
+        }
+    }
+    for (i=1; i<=tcp_count; i++) {
+        name = tcp_name[i]
+        n = counts[name]
+        if (n == 0) {
+            printf "ROUTE\tTCP\t-\t%s\t%s\t%s\t%s\n", (binds[name] ? binds[name] : "-"), "(missing backend)", "-", "-"
+            continue
+        }
+        for (j=1; j<=n; j++) {
+            key = name SUBSEP j
+            printf "ROUTE\tTCP\t-\t%s\t%s\t%s\t%s\n", (binds[name] ? binds[name] : "-"), server_vm[key], server_ip[key], server_port[key]
+        }
+    }
+}
+' "$cfg"
+REMOTE_ONECLICK_PROXY_SCAN
+    ); then
+      printf '[PROXY] WARNING: could not inspect HAProxy on %s (%s); results incomplete\n' "$node" "$target_ip" >&2
+      ((failed+=1))
+      continue
+    fi
+    ((reachable+=1))
+    status='unknown'
+    while IFS=$'\t' read -r line kind domain public_port vm backend_ip backend_port; do
+      if [[ "$line" == 'STATUS' ]]; then
+        status="$kind"
+        continue
+      fi
+      [[ "$line" == 'ROUTE' ]] || continue
+      if [[ "$kind" == 'TCP' ]]; then
+        public_entry="*:${public_port}"
+      else
+        public_entry="${domain}:${public_port}"
+      fi
+      backend_entry="${backend_ip}:${backend_port}"
+      printf '%-18.18s %-7.7s %-36.36s %-22.22s %-25.25s %-9.9s\n' \
+        "$node" "$kind" "$public_entry" "$vm" "$backend_entry" "$status"
+      ((routes+=1))
+    done <<< "$response"
+  done
+
+  if (( routes == 0 )); then
+    printf '[PROXY] No One-Click-managed proxy routes found on reachable hosts.\n'
+  fi
+  printf '[PROXY] %d route(s), %d host(s) inspected, %d host(s) unavailable.\n' \
+    "$routes" "$reachable" "$failed"
+  (( failed == 0 && reachable > 0 ))
+}
 fleet_proxy_provision() {
   target_vm="$1"
   website="${2:-}"
@@ -19265,7 +20333,6 @@ live_netdata_view() (
   fragment="$base/session.conf";backup="$base/vhost.backup";edited="$base/vhost.edited"
   _netdata_cleanup() {
     if ((integrated));then
-      # Remove only our marker, preserving any later edits to the site.
       if awk '/^[ \t]*# ONECLICK NETDATA INCLUDE BEGIN$/{skip=1;next} /^[ \t]*# ONECLICK NETDATA INCLUDE END$/{skip=0;next} !skip{print}' "$conf" > "$edited" &&
          cp --attributes-only --preserve=mode,ownership "$conf" "$edited" && mv -f "$edited" "$conf";then
         _netdata_web_check "$backend" "$apachectl" && _netdata_web_reload "$service" || true
