@@ -278,14 +278,30 @@ if [[ "$#" -eq 0 || "${1:-}" == "-h" || "${1:-}" == "--help" || "${1:-}" == "hel
     "  --proxy                 The proxy engine configures HAProxy instances running at the hypervisor layer to safely bridge" \
     "                          public internet requests into your isolated, non-routable WireGuard NAT private fleet." \
     "$(tput smul)$(tput bold)Core Commands$(tput sgr0)$(tput rmul)" \
+	"    -l|--list              Show a list of all active proxied routes." \
     "    -t|--target            The name of the source NAT virtual machine." \
     "    -w|--website           The Fully Qualified Domain Name (FQDN) assigned to handle traffic." \
     "    -c|--proto             Traffic schema protocol constraint." \
     "    -s|--source            The actual application port listening inside the destination VM." \
     "    -p|--port              The public port opened up on the hypervisor edge to receive traffic." \
+	"    --show <id>	        Inspect existing route" \
+    "    --remove <id>	        Remove selected route" \
+    "    --edit <id>        	Edit VM, backend port or website" \
+    "    --enable/disable <id>	Control individual routes" \
+    "    --health	            Check HAProxy and backend TCP connectivity" \
+    "    --reconcile	        Detect stale NAT IP mappings and optionally repair" \
+    "    --stats	            Read live HAProxy counters when available" \
+    "    --logs <id>	        Retrieve attributable HAProxy logs" \
+    "    --allow-ip	            Add or remove client IP restrictions" \
+	"    --catalog              List the entire cataalog for proxied peers and their IDs." \
+	"$(tput smul)$(tput bold)Finding Your Proxy ID$(tput sgr0)$(tput rmul)" \
+    "    Run: one-click --proxy --catalog" \
+    "    The first column lists all proxy IDs across your hypervisors." \
+    "    Format: <hypervisor>/<tcp|http|https>/<port|domain>" \
     "$(tput smul)$(tput bold)Example$(tput sgr0)$(tput rmul)" \
     "  Port:  one-click --proxy --target <vm name> --source 22 --port 8822" \
     "  Web: one-click --proxy --target analytics-vm --website dashboard.internal.net --proto http" \
+	"  one-click --proxy list" \
 	 "────────────────────────────────────────────────────────────────────────────" \
     "  --vnc|--console             Provides secure, direct out-of-band access to target VMs across your hypervisor fleet." \
     "                              Dynamically bridges interactive text and graphical sessions directly to libvirt/virsh," \
@@ -1346,6 +1362,24 @@ if [[ "$1" == "--db-admin" ]]; then
 fi
 # ==== Fleet Proxy ====
 if [[ "$1" == "--proxy" ]]; then
+  if [[ "$2" == "--list" || "$2" == "-l" ]]; then
+    fleet_proxy_list
+	exit 0
+  fi
+  if [[ "$2" == "help" ]]; then
+    _fleet_proxy_manage_usage
+	exit 0
+  fi
+  case "${2:-}" in
+    --catalog|--show|--remove|--edit|--enable|--disable|--health|--reconcile|--stats|--logs|--allow-ip)
+      if ! declare -F fleet_proxy_manage >/dev/null 2>&1; then
+        printf '${red}[PROXY] Management add-on is not loaded; existing provisioning was not invoked.${reset}\n' >&2
+        exit 1
+      fi
+      fleet_proxy_manage "$2" "${@:3}"
+      exit $?
+      ;;
+  esac
   shift
   target_vm=""
   website=""
@@ -1536,7 +1570,6 @@ if [[ "$1" == "--vps" ]]; then
         snap_action="$2"
         shift 2 ;;
       create|delete|restore)
-        # Retain the positional form used by the existing Fleet menu.
         if [[ -n "$snap_action" && "$snap_action" != "$1" ]]; then
           error "Conflicting VPS actions: $snap_action and $1"
           exit 1
@@ -1859,7 +1892,6 @@ if [[ "$1" == "--vps" ]]; then
         for i in {1..5}; do printf '.'; sleep 0.2; done
         echo
         if [[ -n "$import_state" ]]; then
-          # One-Click migration create handoff v5
           [[ -f "$import_state" ]] && jq empty "$import_state" >/dev/null 2>&1 || {
             error "Migration import state is missing or invalid: $import_state"
             exit 1
@@ -2006,10 +2038,6 @@ __     ___      _        _____             _
                                      |___/
 EOF
       if [[ -n "$import_state" ]]; then
-        # ROOT CAUSE:
-        # fleet_vps_provision() exits the shell on the Linux success path.
-        # Isolate it so CREATE survives long enough to write the migration
-        # handoff and terminate its own TMUX session cleanly.
         if ( fleet_vps_provision "$vps_name" "$target_host" "$network_mode" "$base_image_name" "$disk_size" "$raw_password" "$vps_ram" "$vps_cpu" "$public_ip" ); then
           :
         else
@@ -2017,27 +2045,22 @@ EOF
           error "VPS provisioning failed (status $provision_rc)."
           exit "$provision_rc"
         fi
-
         vps_ledger="/etc/one-click/virtualization/inventory.json"
         [[ -s "$vps_ledger" ]] && jq empty "$vps_ledger" >/dev/null 2>&1 || {
           error "Provisioning returned but the VPS inventory is missing or invalid."
           exit 1
         }
-
         matching_count="$(jq --arg name "$vps_name" --arg host "$target_host"           '[.[] | select(.name == $name and .host == $host)] | length' "$vps_ledger")"
         [[ "$matching_count" == "1" ]] || {
           error "Expected one VPS record for '$vps_name' on '$target_host'; found ${matching_count:-0}."
           exit 1
         }
-
         fleet_ip="$(jq -r --arg name "$vps_name" --arg host "$target_host"           '.[] | select(.name == $name and .host == $host) | .cluster_private_ip // empty' "$vps_ledger")"
         fleet_port=22
-
         [[ "$fleet_ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || {
           error "Provisioned VPS has no valid cluster_private_ip: ${fleet_ip:-missing}."
           exit 1
         }
-
         jq \
           --arg host "$fleet_ip" \
           --argjson port "$fleet_port" \
@@ -2051,22 +2074,16 @@ EOF
            .destination.management_port=$port |
            .destination.target_host=$target' \
           "$import_state" > "${import_state}.tmp" || exit 1
-
         mv -f "${import_state}.tmp" "$import_state" || exit 1
         chmod 600 "$import_state"
         sync
-
         migration_create_guard=0
         trap - EXIT
-
         success "Replacement VPS ready at ${fleet_ip}:${fleet_port}."
         info "Returning control to the migration importer."
-
         ( sleep 0.5 && tmux kill-session -t "$session" 2>/dev/null || true ) &
         exit 0
       fi
-
-      # Ordinary VPS create is unchanged.
       if ! fleet_vps_provision "$vps_name" "$target_host" "$network_mode" "$base_image_name" "$disk_size" "$raw_password" "$vps_ram" "$vps_cpu" "$public_ip"; then
         error "VPS provisioning failed."
         exit 1
