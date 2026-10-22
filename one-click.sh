@@ -293,7 +293,7 @@ if [[ "$#" -eq 0 || "${1:-}" == "-h" || "${1:-}" == "--help" || "${1:-}" == "hel
     "    --stats	            Read live HAProxy counters when available" \
     "    --logs <id>	        Retrieve attributable HAProxy logs" \
     "    --allow-ip	            Add or remove client IP restrictions" \
-	"    --catalog              List the entire cataalog for proxied peers and their IDs." \
+	"    --catalog              List the entire catalog for proxied peers and their IDs." \
 	"$(tput smul)$(tput bold)Finding Your Proxy ID$(tput sgr0)$(tput rmul)" \
     "    Run: one-click --proxy --catalog" \
     "    The first column lists all proxy IDs across your hypervisors." \
@@ -301,7 +301,7 @@ if [[ "$#" -eq 0 || "${1:-}" == "-h" || "${1:-}" == "--help" || "${1:-}" == "hel
     "$(tput smul)$(tput bold)Example$(tput sgr0)$(tput rmul)" \
     "  Port:  one-click --proxy --target <vm name> --source 22 --port 8822" \
     "  Web: one-click --proxy --target analytics-vm --website dashboard.internal.net --proto http" \
-	"  one-click --proxy list" \
+	"  one-click --proxy --list" \
 	 "────────────────────────────────────────────────────────────────────────────" \
     "  --vnc|--console             Provides secure, direct out-of-band access to target VMs across your hypervisor fleet." \
     "                              Dynamically bridges interactive text and graphical sessions directly to libvirt/virsh," \
@@ -348,7 +348,7 @@ recovery_config="${recovery_base}/structure.conf"
 secret_key="${base}/.backup_secret.key"
 nic=$(ip route show default | awk '{print $5}')
 if [[ -z "$nic" ]]; then
-  nic=$(awk '{print $5}' <(ip -6 r s default) &> /dev/null)
+  nic=$(awk '{print $5}' <(ip -6 r s default))
 fi
 nic=$(echo "$nic" | tr -d '\r' | head -n 1 | xargs)
 if ip link show br0 &> /dev/null; then
@@ -890,7 +890,7 @@ show_web_menu() {
       5) one-click --db-admin  ;;
       6) one-click --php       ;;
       7) one-click --ssl       ;;
-      8) break                 ;;
+      0) break                 ;;
       *) echo "Invalid option" ;;
     esac
   done
