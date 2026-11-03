@@ -10,7 +10,7 @@
 # grub + initramfs need *************************** reinstall OS' over network #
 # reinitalization after a migration.| *https://github.com/bin456789/reinstall* #
 # ======================= # ======================== # ======================= #
-# === Build: Jan 2026 === # === Updated: Oct 2026 == # == Version#: 1.0.0 ==== #
+# === Build: Jan 2026 === # === Updated: Nov 2026 == # == Version#: 1.0.0 ==== #
 # ====== One-Click ====== ## ==== NodeJS ==== ## ==== DNS ==== # ==== SSL ==== #
 # ==== WordPress ==== # ==== PHP ==== ## ==== NexCloud ==== # ==== Static ==== #
 . /etc/os-release
@@ -18,13 +18,13 @@ web_dependency_bootstrap() {
   local mode_arg="${1:-}"
   local major_ver
   . /etc/os-release
-  case "${pkg_mgr:-}" in
+  case "${pkg_mgr:-$(basename $(command -v apt || command -v dnf))}" in
     apt|apt-get)
       dig_pkg="dnsutils"
       if ! "$pkg_mgr" -y install \
         php php-cli php-fpm php-curl php-gd php-mbstring php-xml php-zip php-mysql \
         git "$dig_pkg" bzip2 >/dev/null 2>&1; then
-        error "Failed to install required web-hosting dependencies with $pkg_mgr."
+        echo "$(tput setaf 1)Failed to install required web-hosting dependencies with ${pkg_mgr:-$(basename $(command -v apt || command -v dnf))}.$(tput sgr 0)"
         return 1
       fi
       ;;
@@ -32,21 +32,21 @@ web_dependency_bootstrap() {
       dig_pkg="bind-utils"
       major_ver="${VERSION_ID%%.*}"
       if [[ ! -f /etc/one-click/.deps_wordpress && "${pkg_mgr}" == "dnf" ]]; then
-        "$pkg_mgr" install -y epel-release >/dev/null 2>&1 || true
-        "$pkg_mgr" install -y \
+        "${pkg_mgr:-$(basename $(command -v apt || command -v dnf))}" install -y epel-release >/dev/null 2>&1 || true
+        "${pkg_mgr:-$(basename $(command -v apt || command -v dnf))}" install -y \
           "https://rpms.remirepo.net/enterprise/remi-release-${major_ver}.rpm" \
           >/dev/null 2>&1 || true
       fi
-      if ! "$pkg_mgr" -y install \
+      if ! "${pkg_mgr:-$(basename $(command -v apt || command -v dnf))}" -y install \
         php php-cli php-fpm php-curl php-gd php-mbstring php-xml php-zip php-mysqlnd php-process \
         git "$dig_pkg" bzip2 >/dev/null 2>&1; then
-        error "Failed to install required web-hosting dependencies with $pkg_mgr."
+        echo "$(tput setaf 1)Failed to install required web-hosting dependencies with ${pkg_mgr:-$(basename $(command -v apt || command -v dnf))}.$(tput sgr 0)"
         return 1
       fi
       touch /etc/one-click/.deps_wordpress
       ;;
     *)
-      error "Unsupported package manager '${pkg_mgr:-unknown}' for the web-hosting module."
+      echo "Unsupported package manager '${pkg_mgr:-$(basename $(command -v apt || command -v dnf))}' for the web-hosting module."
       return 1
       ;;
   esac
@@ -3038,7 +3038,7 @@ wp_plugin_manager() {
           error "No plugins found."
           continue
         fi
-        echo -e "\e[34m╔════╦══════════════════════════════════════════════════╦════════════╗\e[0m"
+        echo -e "\e[34m╔════╦═════════════════════════════════════════════════╦════════════╗\e[0m"
         echo -e "\e[34m║ ${magenta}ID${blue} ║${yellow} Plugin${blue}                                           ║ ${yellow}Status${blue}     ║\e[0m"
         echo -e "\e[34m╠════╬══════════════════════════════════════════════════╬════════════╣\e[0m"
         i=1
@@ -6195,7 +6195,7 @@ monitor_web_logs() {
     "/var/log/one-click/${domain}/httpd/access.log" "/var/log/one-click/${domain}/httpd/error.log"
   )
   for f in "${paths[@]}"; do
-    [[ -f "$f" ]] && log_files+=("$f")
+    [[ -f "$f" ]] && log_files+=("$f") || { [[ ! -f /var/log/one-click/default/nginx/ ]] && mkdir -p /var/log/one-click/default/nginx/; touch "/var/log/one-click/default/nginx/access.log" &> /dev/null; log_files+=("/var/log/one-click/default/nginx/access.log"); }
   done
   [[ ${#log_files[@]} -eq 0 ]] && { error "No log files found."; return 1; }
   if [[ -f "$stats_file" ]]; then
