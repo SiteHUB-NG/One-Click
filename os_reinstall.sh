@@ -10,7 +10,7 @@
 # grub + initramfs need *************************** reinstall OS' over network #
 # reinitalization after a migration.| *https://github.com/bin456789/reinstall* #
 # ========================== #================================================ #
-# === Build: Jan 2026 === # === Updated: Feb 2026 == # === Version#: 1.2.5 === #
+# === Build: Jan 2026 === # === Updated: Dec 2026 == # === Version#: 1.0.0 === #
 # ====== One-Click ====== #
 # ==== reinstall OS selection ====
 trap 'on_error $?' ERR
@@ -25,15 +25,16 @@ on_error() {
 get_os() {
   header_notice "$os_title" "$os_reinstall" "3" "1"
   # ==== Download reinstall script that will be used. ====
-  if ! curl -O -s "$reinstall"; then
-    warn "Primary reinstall script location unavailable. Trying fallback"
-    if ! curl -O -s "$reinstall_secondary"; then
-      die "Failed to download critical dependancy"
-    else
-      reinstall="$reinstall_secondary"
+  local url
+  for url in "$reinstall" "$reinstall_secondary"; do
+    if curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 90 -o "$installer_path" "$url" &&
+       grep -Eq '^#!.*(bash|/sh|env sh)$' "$installer_path" && bash -n "$installer_path"; then
+      return 0
     fi
-  fi
-  chmod +x $(basename "$reinstall")
+    warn "Could not load a usable installer from $url"
+  done
+  error "Failed to download the reinstall script."
+  return 1
 }
 os_menu() {
   # ==== List all images presented by reinstall ====
@@ -44,58 +45,47 @@ os_menu() {
     "Designed to automate the deployment of various Linux distributions and Windows versions on a target server." \
     "This module functions as a wrapper for the underlying reinstall.sh script, providing a user-friendly \"One-Click\" experience for server imaging."
     info " " "${ul}Available Images${ul_reset}"
-  mapfile -t avail_images < <(
-    bash $(basename "$reinstall") |
-    sed -E '
-      /^$/d
-      s/^[^a-zA-Z]* ([[:alpha:]]+(\.xyz)?)($|[ \t]+.*)/\1/
-      s/Usage:  .\/reinstall.sh |\||[0-9]//g
-      /Options:/,$d
-    ' |
-    awk '{ printf "%d_%s\n", NR, $0 }'
-  )
-  printf '%s\n' "${avail_images[@]}" | sed 's/_/ /g' \
-    | sed -E "
-        s/^[0-9]+/${yellow}[${green}ONE-CLICK${yellow}]${reset}[&]./;
-        \$ {
-          p;
-          s/([^]]*\].{6})([^]]*[0-9]+).*/echo \1\$((\2+1))]. Exit/e;
-        }
-      " \
-    | column -t
-  
-  # ==== Compare arrays ====
-  mapfile -t images < <(
-    bash $(basename "$reinstall") |
-    sed -E '
-      /^$/d
-      s/^[^a-zA-Z]* ([[:alpha:]]+(\.xyz)?)($|[ \t]+.*)/\1/
-      s/Usage:  .\/reinstall.sh |\||[0-9]//g
-      /Options:/,$d
-    '
-  )
+  local help name versions
+  help=$(bash "$installer_path" --help) || [[ $? == 1 ]] || return 1
+  images=()
+  while read -r name versions; do
+    case "$name" in
+      anolis|opencloudos|rocky|oracle|almalinux|centos|fnos|nixos|fedora|debian|alpine|opensuse|openeuler|ubuntu|windows|redhat|netboot.xyz|kali|arch|gentoo|aosc) ;;
+      *) continue ;;
+    esac
+    [[ ${os_versions[$name]+present} ]] && continue
+    images+=("$name")
+    case "$name" in
+      windows) os_versions[$name]="2012 2016 2019 2022 2025" ;;
+      redhat) os_versions[$name]="" ;;
+      *) os_versions[$name]=${versions//|/ } ;;
+    esac
+  done < <(awk '/^Usage:/ {sub(/^.*reinstall[.]sh[[:space:]]+/, ""); active=1} /Options:/ {exit} active {print tolower($1), $2}' <<< "$help")
+  (( ${#images[@]} )) || { error "Installer returned no supported images."; return 1; }
+  local n=0
+  for name in "${images[@]}"; do printf '%d. %s\n' "$((++n))" "$name"; done
+  printf '%d. Exit\n' "$((n+1))"
   # ==== Build OS Selection Logic ====
   os_select() {
     local os_choice
     while true; do
-      read -rp "${cyan}[USER]${reset} Please select a number for the flavour you would like to install: " os_choice
+      read -rp "${cyan}[USER]${reset} Please select a number for the flavour you would like to install: " os_choice || return 1
       # ==== Must be a number ====
       if [[ ! "$os_choice" =~ ^[0-9]+$ ]]; then
         error "Invalid input. Please enter a number."
         sleep 2
         continue
       fi
-      if (( os_choice < 1 || os_choice > $((${#images[@]} + 1)) )); then
+      if (( 10#$os_choice < 1 || 10#$os_choice > $((${#images[@]} + 1)) )); then
         warn "Selection out of range. Please choose between 1 and ${#images[@]}."
         sleep 2
         continue
       fi
       # ==== Initial OS Mapping ====
-      if [[ "$os_choice" -eq "$((${#images[@]} + 1))" ]]; then
+      if [[ "$((10#$os_choice))" -eq "$((${#images[@]} + 1))" ]]; then
         ( sleep 0.5 && tmux kill-session -t "one-click" ) & exit 0 
       fi
-      os_full="${avail_images[os_choice-1]}"
-      os="${os_full#*_}"
+      os="${images[10#$os_choice-1]}"
       [[ -n "$os" ]] || continue
       break
     done
@@ -107,96 +97,22 @@ os_menu() {
 # ==== One-Click OS Reinstall ====
 map_image() {
   # ==== Define OS versions For Image Mapping ====
-  declare -A os_versions=(
-    [anolis]="7 8 23"
-    [opencloudos]="8 9 23"
-    [rocky]="8 9 10"
-    [oracle]="8 9 10"
-    [almalinux]="8 9 10"
-    [centos]="9 10"
-    [fnos]="1"
-    [nixos]="25.11"
-    [fedora]="42 43"
-    [debian]="9 10 11 12 13"
-    [alpine]="3.20 3.21 3.22 3.23"
-    [openSUSE]="15.6 16.0 tumbleweed"
-    [openeuler]="20.03 22.03 24.03 25.09"
-    [ubuntu]="16.04 18.04 20.04 22.04 24.04 25.10"
-    [windows]="2012 2016 2019 2022 2025"
-    [redhat]="7 8 9"
-    [netboot.xyz]=
-    [kali]=
-    [arch]=
-    [gentoo]=
-    [aosc]=
-  )
-  os="${os,,}"
-  [[ -n "${os_versions[$os]+_}" ]] || {
-    error "Unknown OS: $os"
-    return 1
-  }
-  # ==== Version check ====
-  if [[ "$os" == "redhat" ]]; then
-    read -rp "${cyan}[USER]${reset} What version of Red Hat would you like (select ${blue}b${reset} to go back)? [7|8|9|b]: " ver
-    [[ "$ver" == "b" ]] && {
-      clear
-      back_button=1
-      return 0
-    }
-    case "$ver" in
-      7)
-        img="http://access.cdn.redhat.com/.../rhel-server-7.9-x86_64-kvm.qcow2"
-        os_name="Red Hat Enterprise Linux 7.9"
-        ;;
-      8)
-        img="http://access.cdn.redhat.com/.../rhel-8.10-x86_64-kvm.qcow2"
-        os_name="Red Hat Enterprise Linux 8.10"
-        ;;
-      9)
-        img="http://access.cdn.redhat.com/.../rhel-9.4-x86_64-kvm.qcow2"
-        os_name="Red Hat Enterprise Linux 9.4"
-        ;;
-      *)
-        error "Invalid Red Hat version selected"
-        sleep 2
-        return 1
-        ;;
-    esac
-  elif [[ "$os" == "windows" ]]; then
-    read -rp "${cyan}[USER]${reset} What version of $os would you like (select ${blue}b${reset} to go back)? [${os_versions[$os]}|b]: " ver
-    [[ "$ver" == "b" ]] && {
-      clear
-      back_button=1
-      return
-    }
-    grep -qw "$ver" <<< "${os_versions[$os]}" || {
-      echo "Invalid version"
-      continue
-    }
-    case "$ver" in
-      2012) iso_name="Windows Server 2012 SERVERSTANDARD"; iso="...ISO URL..." ;;
-      2016) iso_name="Windows Server 2016 SERVERSTANDARD"; iso="...ISO URL..." ;;
-      2019) iso_name="Windows Server 2019 SERVERSTANDARD"; iso="...ISO URL..." ;;
-      2022) iso_name="Windows Server 2022 SERVERSTANDARD"; iso="...ISO URL..." ;;
-      2025) iso_name="Windows Server 2025 SERVERSTANDARD"; iso="...ISO URL..." ;;
-      *)
-        error "Invalid selection. Please try again."
-        back_button=1
-        return
-        ;;
-    esac
-  else
-    read -rp "${cyan}[USER]${reset} What version of $os would you like (select ${blue}b${reset} to go back)? [${os_versions[$os]}|b]: " ver
-    [[ "$ver" == "b" ]] && {
-      clear
-      back_button=1
-      return 0
-    }
-    if ! grep -qw "$ver" <<< "${os_versions[$os]}"; then
-      error "Invalid version. Please try again."
-      back_button=1
-      return 0
-    fi
+  ver=""
+  if [[ "$os" == redhat ]]; then
+    read -rp "Red Hat QCOW2 image URL (b to go back): " img || return 1
+    if [[ "$img" == b ]]; then back_button=1; return 0; fi
+    [[ "$img" =~ ^https?://[^[:space:]]+$ ]] || { error "Invalid image URL."; back_button=1; }
+    return 0
+  fi
+  [[ -n "${os_versions[$os]}" ]] || return 0
+  read -rp "Version of $os [${os_versions[$os]}] (b to go back): " ver || return 1
+  if [[ "$ver" == b ]]; then back_button=1; return 0; fi
+  local option found=0
+  for option in ${os_versions[$os]}; do [[ "$ver" != "$option" ]] || found=1; done
+  if (( !found )); then error "Invalid version."; back_button=1; return 0; fi
+  if [[ "$os" == windows ]]; then
+    iso_name="Windows Server $ver SERVERSTANDARD"
+    if [[ "$ver" == 2012 ]]; then iso_name="Windows Server 2012 R2 SERVERSTANDARD"; fi
   fi
   return 0
 }
@@ -266,6 +182,11 @@ set_password() {
       key|ssh|ssh_key)
         req_key=y
         ssh_key
+        [[ "$req" == y ]] || continue
+        if [[ ! -f "$key" || ! -r "$key" ]] || ! ssh-keygen -lf "$key" >/dev/null 2>&1 || ! grep -Eq '^(ssh-|ecdsa-|sk-)' "$key"; then
+          error "Select a readable SSH public key file."
+          continue
+        fi
         break 
         ;;
       *)
@@ -313,33 +234,29 @@ confirm_install() {
   warn "${grey}This will totally wipe all data from this device!" \
   "This is irreversable. Please make sure you have a back up if the data on this device is important" \
   " ${reset}"
-  read -rp "${cyan}[USER]${reset} Please confirm you are happy to proceed? " install_reinstall
+  read -rp "${cyan}[USER]${reset} Please confirm you are happy to proceed? " install_reinstall || return 1
   install_reinstall="${install_reinstall:-}"
   install_reinstall="${install_reinstall,,}"
   if [[ ! "${install_reinstall}" =~ ^(y|yes)$ ]]; then
     error "You have chosen not to proceed."
-    return
+    return 1
   fi
   warn "This may take some time to complete"
 }
 # ==== Run reinstall to change OS pn server ====
 install_image() {
-  confirm_install
-  # ==== Linux with SSH key ====
-  if [[ "$os" != "windows" && "$req_key" == "y" ]]; then
-    bash $(basename "$reinstall") "$os $ver" --password "$password" --ssh-key "$key" \
+  local -a args=()
+  case "$os" in
+    windows) args=(windows --image-name "$iso_name" --lang "$WIN_LANG" --rdp-port "$rdp") ;;
+    redhat) args=(redhat --img "$img") ;;
+    *) args=("${os}${ver:+ $ver}") ;;
+  esac
+  if [[ "$req_key" == y ]]; then args+=(--ssh-key "$key"); else args+=(--password "$password"); fi
+  confirm_install || return 1
+  bash "$installer_path" "${args[@]}" \
       | sed -E '/(Password: .)....(.).*/s//\1xxxx\2x/' \
-      | sed -E "N;s,\nUsername:,\n                         _ _      _    \n  ___  _ __   ___    ___\| \(_\) ___\| \| __\\n / _ \\\| '_ \\\ / _ \\\  / __\| \| \|/ __\| \|/ /\n\| \(_\) \| \| \| \|  __/ \| \(__\| \| \| \(__\|   < \n \\\___/\|_\| \|_\|\\\___\|  \\\___\|_\|_\|\\\___\|_\|\\\_\\\&,"
-  # ==== Linux without SSH key ====
-  elif [[ "$os" != "windows" ]]; then
-    bash $(basename "$reinstall") "$os $ver" --password "$password" \
-      | sed -E '/(Password: .)....(.).*/s//\1xxxx\2x/' \
-      | sed -E "N;s,\nUsername:,\n                         _ _      _    \n  ___  _ __   ___    ___\| \(_\) ___\| \| __\\n / _ \\\| '_ \\\ / _ \\\  / __\| \| \|/ __\| \|/ /\n\| \(_\) \| \| \| \|  __/ \| \(__\| \| \| \(__\|   < \n \\\___/\|_\| \|_\|\\\___\|  \\\___\|_\|_\|\\\___\|_\|\\\_\\\&,"
-  # ==== Bindows ====
-  else
-    bash $(basename "$reinstall") "$os" --image-name "$iso_name" --iso "$iso" --password "$password" --lang "$language" --rdp-port "$rdp" \
-      | sed -E '/(Password: .)....(.).*/s//\1xxxx\2x/' \
-      | sed -E "N;s,\nUsername:,\n                         _ _      _    \n  ___  _ __   ___    ___\| \(_\) ___\| \| __\\n / _ \\\| '_ \\\ / _ \\\  / __\| \| \|/ __\| \|/ /\n\| \(_\) \| \| \| \|  __/ \| \(__\| \| \| \(__\|   < \n \\\___/\|_\| \|_\|\\\___\|  \\\___\|_\|_\|\\\___\|_\|\\\_\\\&,"
+      | sed -E "N;s,\nUsername:,\n                         _ _      _    \n  ___  _ __   ___    ___\| \(_\) ___\| \| __\\n / _ \\\| '_ \\\ / _ \\\  / __\| \| \|/ __\| \|/ /\n\| \(_\) \| \| \| \|  __/ \| \(__\| \| \| \(__\|   < \n \\\___/\|_\| \|_\|\\\___\|  \\\___\|_\|_\|\\\___\|_\|\\\_\\\&," || return 1
+  if [[ "$os" == windows ]]; then
     echo
     cat << 'EOF'
 Since Microsoft only publicly provides ISO images of the Evaluation (trial) version, this version is limited to 180 days by default.
@@ -378,14 +295,20 @@ finish(){
     die "Reboot Aborted"
   fi
 }
-os_reinstall_run() {
-  get_os
+os_reinstall_run() (
+  local installer_dir installer_path
+  local -A os_versions=()
+  installer_dir=$(mktemp -d) || return 1
+  installer_path="$installer_dir/reinstall.sh"
+  trap 'rm -rf -- "$installer_dir"' EXIT
+  get_os || return 1
   while true; do
-    os_menu
+    os_versions=()
+    os_menu || return 1
     #os_select
     trap - ERR
     back_button=0
-    map_image
+    map_image || return 1
     trap 'on_error $?' ERR
     if [[ "$back_button" -eq 1 ]]; then
       info "Going back to OS menu..."
@@ -396,8 +319,8 @@ os_reinstall_run() {
     break
   done
   set_password
-  install_image
+  install_image || return 1
   finish
   exit 0
-}
+)
 # ==== End One-Click OS Reinstall ==== #
