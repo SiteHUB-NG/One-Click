@@ -10,7 +10,7 @@
 # grub + initramfs need *************************** reinstall OS' over network #
 # reinitalization after a migration.| *https://github.com/bin456789/reinstall* #
 # ========================== #================================================ #
-# === Build: Jan 2026 === # === Updated: Apr 2026 == # === Version#: 1.2.5 === #
+# === Build: Jan 2026 === # === Updated: Dec 2026 == # === Version#: 1.0.0 === #
 # ====== One-Click ====== #
 # ==== One-Click Backup ==== #
 profiles_dir="/etc/one-click/backup-tool/profiles"
@@ -62,7 +62,7 @@ select_snapshot_from_list() {
   done
   echo
   while true; do
-    read -rp "${cyan}[USER]${reset} Select backup number (or q to cancel): " choice
+    read -rp "${cyan}[USER]${reset} Select backup number (or q to cancel): " choice || return 1
     case "$choice" in
       q|Q) return 1 ;;
     esac
@@ -179,54 +179,21 @@ launch_header() {
   header_notice "$backup_title" "$r_backup" "11" "4"
 }
 rclone_check() {
-  [[ -n "$r_remote" ]] || error "rclone remote not configured"; return
-  rclone --config "$rclone_config_file" \
-    --retries 3 \
-    --low-level-retries 10 \
-    --timeout 1m \
-    --contimeout 10s lsd "$r_remote" >/dev/null 2>&1 \
-    || {error "rclone remote '$r_remote' is invalid or not authenticated" ; return}
+  [[ -n "${r_remote:-}" ]] || { error "Rclone remote is not configured."; return 1; }
+  rclone --config "$rclone_config_file" lsd "${r_remote%:}:" >/dev/null
 }
 rclone_list_snapshots() {
-  rclone --config "$rclone_config_file" \
-    --retries 3 \
-    --low-level-retries 10 \
-    --timeout 1m \
-    --contimeout 10s lsd "${r_remote}:${s_file}" 2>/dev/null \
-    | awk '{print $NF}' \
-    | sort
+  rclone --config "$rclone_config_file" lsf --max-depth 1 "${r_remote%:}:$s_file" |
+    awk '/\/$/{sub(/\/$/,""); print; next} /[.]tar[.]gz$/{print}' | sort
 }
 rclone_upload_snapshot() {
-  snapshot_dir="$1"
-  snapshot_name=$(basename "$snapshot_dir")
-  if [[ "$compress_rclone" == "y" ]]; then
-    tmp_archive="/tmp${snapshot_name}.tar.gz"
-    mkdir -p $(dirname "$tmp_archive")
-    info "Compressing snapshot for rclone: $snapshot_name"
-    tar -czf "$tmp_archive" -C "$dst_dir" "$snapshot_name"
-    info "Uploading compressed snapshot to rclone remote"
-    rclone_check
-    rclone --config "$rclone_config_file" ${dry_run_flag:-} copy "$tmp_archive" "${r_remote}:${s_file}/" \
-      --stats 30s \
-      --transfers 4 \
-      --checkers 8 \
-      --log-file="/var/log/one-click/rclone.log" \
-      --log-level INFO \
-      || error "RCLONE upload failed"; return
-    rm -f "$tmp_archive"
-    success "Rclone compressed upload completed: ${snapshot_name}.tar.gz"
+  local folder="$1" name="${1##*/}" remote="${r_remote%:}:$s_file"
+  rclone_check || return 1
+  if [[ "${compress_rclone,,}" =~ ^(y|yes)$ ]]; then
+    tar -czf "$work/$name.tar.gz" -C "$dst_dir" "$name" || return 1
+    rclone --config "$rclone_config_file" copyto "$work/$name.tar.gz" "$remote/$name.tar.gz"
   else
-    info "Starting rclone upload for snapshot: $snapshot_name"
-    rclone_check
-    rclone --config "$rclone_config_file" ${dry_run_flag:-} sync "$snapshot_dir" "${r_remote}:${s_file}/${snapshot_name}" \
-      --create-empty-src-dirs \
-      --stats 30s \
-      --transfers 4 \
-      --checkers 8 \
-      --log-file="/var/log/one-click/rclone.log" \
-      --log-level INFO \
-      || {error "RCLONE upload failed"; return}
-    success "Rclone upload completed: $snapshot_name"
+    rclone --config "$rclone_config_file" copy "$folder" "$remote/$name" --create-empty-src-dirs
   fi
 }
 rclone_config() {
@@ -257,156 +224,42 @@ EOF
   success "Rclone config generated for [${r_remote%:}]"
 }
 dump_databases() {
-  dump_dir="${latest_snapshot}/.db_dumps"
-  mkdir -p "$dump_dir"
+  local dumps="$1/.db_dumps"
+  mkdir -p "$dumps" || return 1
   if command -v mysqldump >/dev/null; then
-    info "Dumping MySQL databases"
-    mysqldump --single-transaction --routines --events \
-      --all-databases > "$dump_dir/mysql.sql" \
-      && success "MySQL dump successfully backed up to the remote server location: $dst_dir" \
-      || error "MySQL dump failed"; return
+    mysqldump --single-transaction --routines --events --all-databases > "$work/mysql.sql" || return 1
+    mv -Tf "$work/mysql.sql" "$dumps/mysql.sql" || return 1
   fi
   if command -v pg_dumpall >/dev/null; then
-    info "Dumping PostgreSQL databases"
-    sudo -u postgres pg_dumpall > "$dump_dir/postgres.sql" \
-      && success "PostgreSQL dump successfully backed up to the remote server location: $dst_dir" \
-      || error "PostgreSQL dump failed";return
+    sudo -u postgres pg_dumpall > "$work/postgres.sql" || return 1
+    mv -Tf "$work/postgres.sql" "$dumps/postgres.sql" || return 1
   fi
 }
 restore_databases() {
-  if [[ -f "$restore_path/.db_dumps/mysql.sql" ]]; then
-    info "Restoring MySQL databases..."
-    if [[ "$req" == "y" || "$req" == "yes" ]]; then
-      ssh -p "$ssh_port" -o StrictHostKeyChecking=no "$backup_user@$backup_ip" \
-        "cat $dst_dir/.db_dumps/mysql.sql" | mysql \
-        && success "Remote MySQL restore completed" \
-        || error "Remote MySQL restore failed"; return
-    else
-      sshpass -p "$d_pass" ssh -p "$ssh_port" -o StrictHostKeyChecking=no "$backup_user@$backup_ip" \
-        "cat $dst_dir/.db_dumps/mysql.sql" | mysql \
-        && success "Remote MySQL restore completed" \
-        || error "Remote MySQL restore failed"; return
-    fi
-  fi
-  if [[ -f "$restore_path/.db_dumps/postgres.sql" ]]; then
-    info "Restoring PostgreSQL databases..."
-    if [[ "$req" == "y" || "$req" == "yes" ]]; then
-      ssh -p "$ssh_port" -o StrictHostKeyChecking=no "$backup_user@$backup_ip" \
-        "cat $dst_dir/postgres.sql" | psql \
-        && success "Remote PostgreSQL restore completed" \
-        || error "Remote PostgreSQL restore failed"; return
-    else
-      sshpass -p "$d_pass" ssh -p "$ssh_port" -o StrictHostKeyChecking=no "$backup_user@$backup_ip" \
-        "cat $dst_dir/postgres.sql" | psql \
-        && success "Remote PostgreSQL restore completed" \
-        || error "Remote PostgreSQL restore failed"; return
-    fi
+  local dumps="$1/.db_dumps" answer
+  [[ -s "$dumps/mysql.sql" || -s "$dumps/postgres.sql" ]] || return 0
+  read -rp "Import the restored SQL dumps into the running local databases? [y/N] " answer || return 0
+  [[ "${answer,,}" =~ ^(y|yes)$ ]] || return 0
+  if [[ -s "$dumps/mysql.sql" ]]; then mysql < "$dumps/mysql.sql" || return 1; fi
+  if [[ -s "$dumps/postgres.sql" ]]; then sudo -u postgres psql -X -v ON_ERROR_STOP=1 < "$dumps/postgres.sql" || return 1; fi
+}
+backup_ssh_args() {
+  ssh_args=(ssh -n -p "$ssh_port" -o StrictHostKeyChecking=no)
+  if [[ "${req,,}" =~ ^(y|yes)$ ]]; then
+    ssh_args+=(-i "$key")
+  else
+    [[ -n "${pass:-}" ]] || return 1
+    local password
+    password=$(decrypt_password "$pass") || return 1
+    ssh_args=(sshpass -p "$password" "${ssh_args[@]}")
   fi
 }
-fetch_db_backup() {
-  local mode="$1"
-  db_dir="$dst_dir/.db_dumps"
-  mkdir -p "$db_dir"
-  dump_restor_path() {
-    dump="${1:-}"
-    case "$mode" in
-    local)
-      [[ -d "$dump" ]] || { warn "No DB dumps found in local snapshot"; return 0; }
-      if ! rsync -a --partial --append-verify "$dst_dir/.db_dumps/mysql.sql" "$db_dir/"; then
-        error "Failed to copy local DB dumps"
-        sleep 2
-        run_menu
-      fi
-      ;;
-    ssh)
-      info "Fetching database dumps from remote"
-      if [[ "$req" == "y" || "$req" == "yes" ]]; then
-        ssh_cmd=(ssh -p "$ssh_port" -o StrictHostKeyChecking=no "$backup_user@$backup_ip")
-      else
-        ssh_cmd=(sshpass -p "$d_pass" ssh -p "$ssh_port" -o StrictHostKeyChecking=no "$backup_user@$backup_ip")
-      fi
-      remote_cmd="rsync -a \"${dump}\" \"${db_dir%/}/\""
-      if ! "${ssh_cmd[@]}" "$remote_cmd"; then
-        error "Failed to fetch remote DB dumps"
-        sleep 2
-        run_menu
-      fi
-      ;;
-    rclone)
-      info "Fetching database dumps from rclone"
-      rclone_check
-      if ! rclone --config "$rclone_config_file" copy "$dump" "$db_dir/" --progress; then
-        error "Failed to fetch rclone DB dumps"
-        sleep 2
-        run_menu
-      fi
-      ;;
-    *)
-      error "fetch_db_backup: unknown mode '$mode'"; return
-      ;;
-  esac
-  }
-  if [[ -f "$restore_path/.db_dumps/postgres.sql" ]]; then
-    case "$mode" in
-      local)
-        # Database dumps are part of the snapshot
-        [[ -d "$dst_dir/.db_dumps" ]] || { warn "No DB dumps found in local snapshot"; set_menu; }
-        if ! rsync -a --partial --append-verify "$dst_dir/postgres.sql" "$db_dir/"; then
-          error "Failed to copy local DB dumps"
-          sleep 2
-          run_menu
-        fi
-        ;;
-      ssh)
-        info "Fetching database dumps from remote"
-        if [[ "$req" == "y" || "$req" == "yes" ]]; then
-          ssh_cmd=(
-            ssh
-            -p "$ssh_port"
-            -o StrictHostKeyChecking=no
-            "$backup_user@$backup_ip"
-            "mkdir -p '$dst_dir/test'"
-          )
-        else
-          ssh_cmd=(
-            sshpass -p "$d_pass"
-            ssh
-            -p "$ssh_port"
-            -o StrictHostKeyChecking=no
-            "$backup_user@$backup_ip"
-            "mkdir -p '$dst_dir/test'"
-          )
-        fi
-        remote_cmd="rsync -a \"${dst_dir%/}/postgres.sql\" \"${db_dir%/}/\""
-        wait_for_network
-        create_service "${ssh_cmd[*]}" "Remote SSH Command"
-        if "${ssh_cmd[@]}" "$remote_cmd"; then
-          remove_service
-        else
-          error "Failed to fetch remote DB dumps"
-          sleep 2
-          run_menu
-        fi
-        ;;
-      rclone)
-        info "Fetching database dumps from rclone"
-        rclone_check
-        if ! rclone --config "$rclone_config_file" \
-          --retries 3 \
-          --low-level-retries 10 \
-          --timeout 1m \
-          --contimeout 10s copy "$dst_dir/postgres.sql" "$db_dir/" --progress; then
-          error "Failed to fetch rclone DB dumps"
-          sleep 2
-          run_menu
-        fi
-        ;;
-      *)
-        error "fetch_db_backup: unknown mode '$mode'"
-        run_menu
-        ;;
-    esac
-  fi
+backup_transfer() {
+  local command
+  printf -v command '%q ' "$@"
+  create_service "$command" "$transfer_job" || return 1
+  "$@" || return 1
+  remove_service
 }
 add_profile() {
   echo
@@ -428,153 +281,80 @@ add_profile() {
   profile_name="$old_profile"
   success "Profile '$new_profile' created successfully"
 }
-backup() {
-  backup_dest="${backup_dest:-}"
-  non_interactive="${non_interactive:-0}"
-  if [[ -s "$config" ]]; then 
-    while IFS='= ' read -r key value rest; do
-      case "$key" in
-        source) source="$value"                   ;;
-        backup_ip) backup_ip="$value"             ;;
-        backup_user) backup_user="$value"         ;;
-        ssh_port) ssh_port="$value"               ;;
-        dst_dir) dst_dir="$value"                 ;;
-        use_rclone) use_rclone="$value"           ;;
-        r_remote) r_remote="$value"               ;;
-        pass) pass="$value"                       ;;
-        req) req="$value"                         ;;
-        key) key="$value"                         ;;
-        dump_dir) dump_dir="$value"               ;;
-        compress_rclone) compress_rclone="$value" ;;
-        backup_label) backup_label="$value"       ;;
-        s_file) s_file="$value"                   ;;
-      esac
-    done < "$config"
+backup() (
+  umask 077
+  local name latest_snapshot work stage dry="${dry_run_flag:-}" dest="${backup_dest:-l}" previous link target
+  local transfer_job="Remote Backup Restore" transport remote_dir quoted
+  local -a ssh_args=() link_args=()
+  [[ -s "$config" ]] || return 1
+  . "$config" || return 1
+  if (( ! ${non_interactive:-0} )); then
+    read -rp "Dry run? [y/N] " dry || return 1
+    read -rp "Destination: local (l), SSH (r), cloud (c), or a combination: " dest || return 1
   fi
-  snapshot_date="${profile}_$(date +%F_%H-%M)"
-  tmp_archive="/tmp/${snapshot_date}.tar.gz"
-  if [[ -n "$backup_label" ]]; then
-    latest_snapshot="${dst_dir}/${snapshot_date}_${backup_label}"
-  else
-    latest_snapshot="${dst_dir}/${snapshot_date}"
+  dest=${dest,,}
+  [[ "$dest" =~ ^[lrc]+$ && -d "$source" && -n "$dst_dir" ]] || return 1
+  source=$(realpath -e -- "$source") || return 1
+  dst_dir=$(realpath -m -- "$dst_dir") || return 1
+  name="$(basename "$config" .conf)_$(date +%F_%H-%M-%S_%N)${backup_label:+_$backup_label}"
+  [[ "$name" != */* && "$name" != *$'\n'* && "$dst_dir" != "$source" ]] || return 1
+  latest_snapshot="$dst_dir/$name"
+  local -a exclusions=()
+  if [[ "$dst_dir/" == "${source%/}/"* ]]; then exclusions+=("--exclude=/${dst_dir#"${source%/}/"}/"); fi
+  if [[ "${dry,,}" =~ ^(y|yes|--dry-run)$ ]]; then
+    info "Previewing $source to $latest_snapshot for destinations $dest"
+    rsync -an "${exclusions[@]}" -- "$source/" "$latest_snapshot/"
+    return $?
   fi
-  mkdir -p "$latest_snapshot" "$dst_dir" "${dst_dir}/local/latest"
-  mkdir -p "$latest_snapshot/.db_dumps"
-  if [[ "$use_rclone" != "y" ]]; then
-    if [[ "${req:-}" != "y" ]]; then
-      if [[ -z "$pass" ]]; then
-        d_pass=$(decrypt_password "$pass")
-      fi
+  mkdir -p "$dst_dir/.completed" || return 1
+  exec 8<"$dst_dir" || return 1
+  flock -x 8 || return 1
+  work=$(mktemp -d "$dst_dir/.backup.XXXXXXXX") || return 1
+  trap 'rm -rf -- "$work"' EXIT
+  stage="$work/data"
+  mkdir "$stage" || return 1
+  for target in local rsync rclone; do
+    link="$dst_dir/$target/latest"
+    if [[ -L "$link" && -d "$link" ]]; then
+      previous=$(realpath "$link") || return 1
+      if [[ -f "$dst_dir/.completed/${previous##*/}" ]]; then link_args=("--link-dest=$previous"); break; fi
     fi
-  fi
-  mkdir -p "$dst_dir" "$dst_dir/local/latest" "$dst_dir/rsync/latest" "$dst_dir/rclone/latest"
-  if (( non_interactive )); then
-    backup_dest="${backup_dest:-l}"
-  else
-    read -rp "${cyan}[USER]${reset} Would you like to do a dry run [y|n]? " use_dry_run
-    if [[ "${use_dry_run,,}" == "y" ]]; then
-      dry_run_flag="--dry-run"
-      info "DRY RUN ACTIVATED: No data will be modified."
-    fi
-    read -rp "${cyan}[USER]${reset} Backup destination: ${yellow}[${red}l${yellow}]${blue}ocal, ${yellow}[${red}r${yellow}]${blue}emote SSH, ${yellow}[${red}c${yellow}]${blue}loud${reset} (rclone) (e.g., lr)? " backup_dest
-    backup_dest=${backup_dest,,}
-  fi
-  if [[ "$backup_dest" != "c" ]]; then
-    if [[ ! "$backup_dest" =~ "c" && ("$req" == "y" || "$req" == "yes") ]]; then
-      if ssh -i "$key" -p "$ssh_port" -o StrictHostKeyChecking=no "${backup_user}@${backup_ip}" \
-        "mkdir -p '$dst_dir' '$dst_dir/local/latest' '$dst_dir/rsync/latest' '$dst_dir/rclone/latest'"; then
-          success "Directory created on remote server."
-      else
-        if [[ "$use_rclone" == "y" ]]; then
-          error "Remote backups not configured"
-        else
-          error "Failed to create remote backup directory: $dst_dir"
-        fi
-      fi
-    else
-      if sshpass -p "${d_pass:-}" ssh -p "$ssh_port" -o StrictHostKeyChecking=no "${backup_user}@${backup_ip}" \
-        "mkdir -p '$dst_dir' '$dst_dir/local/latest' '$dst_dir/rsync/latest' '$dst_dir/rclone/latest' 2> /dev/null "; then
-          success "Directory created on remote server"
-      else
-        error "Failed to create remote backup directory: $dst_dir"
-      fi
-    fi
-  fi
-  for ((i=0;i<${#backup_dest};i++)); do
-    case "${backup_dest:i:1}" in
-      *l*)
-        # ==== local backup ====
-        info "Backing up to local storage now"
-        warn "Detecting Database"
-        dump_databases
-        warn "Backup of data files to local storage now starting."
-        rsync ${dry_run_flag:-} -a --partial --append-verify --link-dest="$dst_dir/local/latest" "$source/" "$latest_snapshot/"
-        ln -sfn "$latest_snapshot" "$dst_dir/local/latest"
-        success "Local snapshot completed: $latest_snapshot"
-        ;;
-      *r*)
-        # ==== remote backup ====
-        warn "Detecting Database"
-        dump_databases
-        warn "Backup of data files to remote storage now starting."
-        tar -czf "$tmp_archive" -C "$dst_dir" "$(basename "$latest_snapshot")"
-        if [[ "$req" == "y" || "$req" == "yes" ]]; then
-          rsync_cmd_run=(
-            rsync ${dry_run_flag:-} -av --partial --append-verify --progress \
-              -e "ssh -i $key -o StrictHostKeyChecking=no -p $ssh_port" \
-              "$tmp_archive" \
-              "${backup_user}@${backup_ip}:${dst_dir}/rsync/${snapshot_date}/"
-          )
-          wait_for_network
-          create_service "${rsync_cmd_run[*]}" "Remote Backup Restore"
-          if "${rsync_cmd_run[@]}"; then
-            remove_service
-          else
-            error "restore failed"; return
-          fi
-        else
-          rsync_cmd_run=(
-            rsync ${dry_run_flag:-} -av --partial --append-verify --progress \
-              -e "sshpass -p '${d_pass}' ssh -o StrictHostKeyChecking=no -p $ssh_port" \
-              "$tmp_archive" \
-              "${backup_user}@${backup_ip}:${dst_dir}/rsync/${snapshot_date}/"
-          )
-          wait_for_network
-          create_service "${rsync_cmd_run[*]}" "Remote Backup Restore"
-          if "${rsync_cmd_run[@]}"; then
-            remove_service
-          else
-            error "restore failed"; return
-          fi
-        fi
-        ln -sfn "$latest_snapshot" "$dst_dir/rsync/latest"
-        success "Remote snapshot completed: ${backup_ip}:${dst_dir}/${snapshot_date}"
-        rm -rf "$tmp_archive"
-        ;;
-      *c*)
-        # ==== rclone backup ====
-        info "Backup to remote rclone storage now starting"
-        mkdir -p "$latest_snapshot"
-        warn "Detecting Database"
-        dump_databases
-        warn "Backup of data files to rclone storage now starting."
-        rsync -a --partial --append-verify --link-dest="$dst_dir/rclone/latest" "$source/" "$latest_snapshot/"
-        ln -sfn "$latest_snapshot" "$dst_dir/rclone/latest"
-        rclone_check
-        if rclone_upload_snapshot "$latest_snapshot" ${dry_run_flag:-}; then
-          return
-        fi
-        success "rclone snapshot completed: $latest_snapshot - ${r_remote}:${s_file}/${snapshot_name}"
-        ;;
-      *) error "Invalid backup destination selected"; return ;;
-    esac
   done
-  if (( ! non_interactive )); then
-    read -rp "${cyan}[USER]${reset} Press Enter to continue"
-    run_menu
-  fi
-}
-# ==== CONFIGURE BACKUP ====
+  rsync -a "${exclusions[@]}" "${link_args[@]}" -- "$source/" "$stage/" || return 1
+  [[ ! -L "$stage/.db_dumps" ]] || return 1
+  dump_databases "$stage" || return 1
+  mv -T -- "$stage" "$latest_snapshot" || return 1
+  touch "$dst_dir/.completed/$name" || return 1
+  for ((i=0;i<${#dest};i++)); do
+    case "${dest:i:1}" in
+      l) target=local ;;
+      r)
+        target=rsync
+        backup_ssh_args || return 1
+        remote_dir="$dst_dir/rsync/$name"
+        printf -v quoted '%q' "$remote_dir"
+        "${ssh_args[@]}" "$backup_user@$backup_ip" "mkdir -p -- $quoted" || return 1
+        local archive
+        archive=$(mktemp -d) || return 1
+        tar -czf "$archive/$name.tar.gz" -C "$dst_dir" "$name" || return 1
+        local -a remote_shell=(ssh -p "$ssh_port" -o StrictHostKeyChecking=no)
+        if [[ "${req,,}" =~ ^(y|yes)$ ]]; then remote_shell+=(-i "$key"); fi
+        transport=""
+        local arg
+        for arg in "${remote_shell[@]}"; do transport+=" '${arg//\'/\'\'}'"; done
+        local -a transfer=(rsync -as --partial -e "$transport" "$archive/$name.tar.gz" "$backup_user@$backup_ip:$remote_dir/")
+        if [[ "${ssh_args[0]}" == sshpass ]]; then transfer=(sshpass -p "${ssh_args[2]}" "${transfer[@]}"); fi
+        backup_transfer "${transfer[@]}" || return 1
+        rm -rf -- "$archive" || return 1 ;;
+      c) target=rclone; rclone_upload_snapshot "$latest_snapshot" || return 1 ;;
+    esac
+    mkdir -p "$dst_dir/$target" || return 1
+    link="$dst_dir/$target/latest"
+    if [[ -d "$link" && ! -L "$link" ]]; then mv -T "$link" "$link.legacy.$name" || return 1; fi
+    ln -s "$latest_snapshot" "$work/link" && mv -Tf "$work/link" "$link" || return 1
+    success "Backup completed: $target/$name"
+  done
+)
 configure_backup() {
   info "Please select the directory from the following tree that you would like to backup from:"
   read -rp "${cyan}[USER]${reset} Press Enter to continue: " 
@@ -671,26 +451,15 @@ configure_backup() {
   info "Configuring backup profile: $profile_name"
   r_remote="${r_remote:-}"
   r_remote="${r_remote%:}:"
-  cat > "$config" <<EOF
-source=$source                            # Local_Directory
-backup_ip=${backup_ip:-}                  # Remote_IP
-backup_user=${backup_user:-}              # Backup_User
-ssh_port=${ssh_port:-}                    # SSH_Port
-dst_dir=${dst_dir:-}                      # Remote_Directory
-use_rclone=$use_rclone                    # Use_of_rclone?
-r_remote=${r_remote:-no}                  # rclone_Remote
-s_file=${s_file:-}                        # Remote_Path
-pass=${e_pass:-}                          # Encrypted_Password
-req=${req:-n}                             # SSH_Key_request--(Yes/No)
-key=${key:-}                              # SSH_Key_Path
-dump_dir=$source/.db_dumps                # Database_dump_directory
-compress_rclone=${compress_rclone:-yes}   # Compress_rclone_backups
-backup_label=$backup_label                # Backup_identifier
-EOF
+  local settings_tmp field
+  settings_tmp=$(mktemp "${config}.XXXXXXXX") || return 1
+  pass=${e_pass:-}
+  dump_dir="$source/.db_dumps"
+  for field in source backup_ip backup_user ssh_port dst_dir use_rclone r_remote s_file pass req key dump_dir compress_rclone backup_label; do
+    printf '%s=%q\n' "$field" "${!field-}" >> "$settings_tmp" || return 1
+  done
+  mv -T "$settings_tmp" "$config" || return 1
   profile_name=$(basename "$config" .conf)
-  (column -t < "$config") > "${config}.tmp"
-  rm -f "$config"
-  mv "${config}.tmp" "${config}"
   chmod 600 "$config"
   success "${p_name:-Profile} successfully created"
   if [[ -n "${dst_dir:-}" ]]; then
@@ -707,60 +476,6 @@ EOF
     rsync_rclone
     first_run=0
   fi
-}
-restore_remote_backs() {
-  # ==== Restore from remote backup ====
-  if [[ "$dst_dir" == "undefined" ]]; then
-    error "Remote destination not configured"
-    return 1
-  fi
-  info "Available remote backups:"
-  remote_base="$dst_dir/rsync"
-  if [[ "$req" == "y" || "$req" == "yes" ]]; then
-    ssh -i "$key" -p "$ssh_port" -o StrictHostKeyChecking=no \
-      "${backup_user}@${backup_ip}" \
-      "ls -1 '$remote_base' | grep -E '^[0-9]{4}-' | sort" \
-      || error "Failed to list remote backups; find $dst_dir -maxdepth 1 -type d -mtime +30 -exec rm -rf {} \;"; return
-  else
-    sshpass -p "$d_pass" ssh -p "$ssh_port" -o StrictHostKeyChecking=no \
-      "${backup_user}@${backup_ip}" \
-      "ls -1 '$remote_base' | grep -E '^[0-9]{4}-' | sort" \
-      || error "Failed to list remote backups; find $dst_dir -maxdepth 1 -type d -mtime +30 -exec rm -rf {} \;"; return
-  fi
-  echo
-  read -rp "${cyan}[USER]${reset} Backup date to restore (REQUIRED): " backup_date
-  [[ -n "$backup_date" ]] || error "Restore aborted: no backup selected"; return
-  [[ "$backup_date" =~ ^[0-9]{4}- ]] \
-    || error "Invalid backup format"; return
-  remote_snap="${remote_base}/${backup_date}"
-  info "Restoring snapshot: $backup_date"
-  local rsync_cmd_run=(
-    rsync -a --partial --append-verify --progress \
-      -e "ssh -i $key -p $ssh_port -o StrictHostKeyChecking=no" \
-      "${backup_user}@${backup_ip}:${remote_snap}/" \
-      "$restore_path/"
-    )
-  if [[ "$req" == "y" || "$req" == "yes" ]]; then
-    wait_for_network
-    create_service "${rsync_cmd_run[*]}" "Remote Backup Restore"
-    if "${rsync_cmd_run[@]}"; then
-      remove_service
-    else
-      error "restore failed"; return
-    fi
-  else
-    wait_for_network
-    create_service "sshpass -p $d_pass ${rsync_cmd_run[*]}" "Remote Backup Restore"
-    if sshpass -p "$d_pass" "${rsync_cmd_run[@]}"; then
-      remove_service
-    else
-      error "restore_failed"; return
-    fi
-  fi
-  success "Remote restore completed: $backup_date"
-  info "Restoring databases"
-  fetch_db_backup ssh
-  restore_databases
 }
 remote_table() {
   local -a items=("$@")
@@ -794,7 +509,7 @@ remote_table() {
   printf "┘${RESET}\n"
 }
 # ==== RESTORE MENU ====
-restore_menu() {
+restore_menu() (
   select_snapshot_from_list() {
     local snapshots=("$@")
     [[ ${#snapshots[@]} -gt 0 ]] || {
@@ -810,7 +525,7 @@ restore_menu() {
     done
     echo
     while true; do
-      read -rp "${cyan}[USER]${reset} Select backup number (or q to cancel): " choice
+      read -rp "${cyan}[USER]${reset} Select backup number (or q to cancel): " choice || return 1
       case "$choice" in
         q|Q)
           return 1
@@ -824,153 +539,69 @@ restore_menu() {
       warn "Invalid selection"
     done
   }
-  if [[ "$use_rclone" != "y" ]]; then
-    if [[ "${req:-}" != "y" ]]; then
-      d_pass=$(decrypt_password "$pass")
-    fi
-  fi
-  info "Restore Mode"
-  read -rp "${cyan}[USER]${reset} Restore from ${yellow}[${red}l${yellow}]${blue}ocal, ${yellow}[${red}r${yellow}]${blue}emote SSH or ${yellow}[${red}c${yellow}]${blue}loud${reset} (rclone): " restore_from
-  restore_from="${restore_from,,}"
-  restore_from="${restore_from:0:1}"
-  read -rp "${cyan}[USER]${reset} Restore to path (default: /tmp/restore-preview): " restore_path
-  restore_path="${restore_path:-/tmp/restore-preview}"
-  mkdir -p "$restore_path"
-  case "$restore_from" in
-    # ==== LOCAL RESTORE ====
-    l)
-      mapfile -t local_snaps < <(
-        find "$dst_dir" -maxdepth 1 -mindepth 1 -type d \
-        ! -name local \
-        ! -name rsync \
-        ! -name rclone \
-        -printf "%f\n" | sort
-      )
-      select_snapshot_from_list "${local_snaps[@]}" || {
-        error "Restore cancelled"
-        return
-      }
-      src_snap="${dst_dir}/${selected_snapshot}"
-      [[ -d "$src_snap" ]] || {
-        error "Snapshot not found: $src_snap"
-        return
-      }
-      info "Restoring local snapshot: $selected_snapshot"
-      rsync_cmd_run=(
-        rsync -a --delete --partial --append-verify --progress
-        "$src_snap/"
-        "$restore_path/"
-      )
-      wait_for_network
-      create_service "${rsync_cmd_run[*]}" "Local Snapshot Restore"
-      if "${rsync_cmd_run[@]}"; then
-        remove_service
-      else
-        error "Local restore failed"
-        return
-      fi
-      success "Local restore completed"
-      if [[ -d "$restore_path/.db_dumps" ]]; then
-        restore_databases
-      fi
-      ;;
-    # ==== REMOTE RESTORE ====
+  local restore_from restore_path selected_snapshot listing src_snap work answer transfer_job="Local Snapshot Restore"
+  local -a snapshots=() ssh_args=() flags=(-a)
+  read -rp "Restore from local (l), SSH (r), or cloud (c)? " restore_from || return 1
+  read -rp "Restore to path (default: /tmp/restore-preview): " restore_path || return 1
+  restore_path=$(realpath -m -- "${restore_path:-/tmp/restore-preview}") || return 1
+  dst_dir=$(realpath -m -- "$dst_dir") || return 1
+  [[ "$restore_path/" != "$dst_dir/"* && "$dst_dir/" != "${restore_path%/}/"* ]] || { error "Restore destination overlaps backup storage."; return 1; }
+  work=$(mktemp -d) || return 1
+  trap 'rm -rf -- "$work"' EXIT
+  case "${restore_from,,}" in
+    l) listing=$(find "$dst_dir" -maxdepth 1 -mindepth 1 -type d ! -name '.*' ! -name local ! -name rsync ! -name rclone -printf '%f\n' | sort) || return 1 ;;
     r)
-      remote_base="${dst_dir}/rsync"
-      if [[ "$req" == "y" || "$req" == "yes" ]]; then
-        mapfile -t remote_snaps < <(
-          ssh -i "$key" -p "$ssh_port" \
-            -o StrictHostKeyChecking=no \
-            "${backup_user}@${backup_ip}" \
-            "ls -1 '$remote_base' 2>/dev/null | sort"
-        )
-      else
-        mapfile -t remote_snaps < <(
-          sshpass -p "$d_pass" ssh \
-            -p "$ssh_port" \
-            -o StrictHostKeyChecking=no \
-            "${backup_user}@${backup_ip}" \
-            "ls -1 '$remote_base' 2>/dev/null | sort"
-        )
-      fi
-      select_snapshot_from_list "${remote_snaps[@]}" || {
-        error "Restore cancelled"
-        return
-      }
-      remote_tar_dir="${remote_base}/${selected_snapshot}"
-      tmp_restore_tar="/tmp/${selected_snapshot}.tar.gz"
-      info "Downloading remote snapshot: $selected_snapshot"
-      if [[ "$req" == "y" || "$req" == "yes" ]]; then
-        scp -i "$key" \
-          -P "$ssh_port" \
-          -o StrictHostKeyChecking=no \
-          "${backup_user}@${backup_ip}:${remote_tar_dir}/*.tar.gz" \
-          "$tmp_restore_tar" || {
-            error "Failed to download remote backup"
-            return
-          }
-      else
-        sshpass -p "$d_pass" scp \
-          -P "$ssh_port" \
-          -o StrictHostKeyChecking=no \
-          "${backup_user}@${backup_ip}:${remote_tar_dir}/*.tar.gz" \
-          "$tmp_restore_tar" || {
-            error "Failed to download remote backup"
-            return
-          }
-      fi
-      info "Extracting backup archive..."
-      mkdir -p "$restore_path"
-      tar -xzf "$tmp_restore_tar" -C "$restore_path" || {
-        error "Failed to extract backup archive"
-        rm -f "$tmp_restore_tar"
-        return
-      }
-      rm -f "$tmp_restore_tar"
-      success "Remote restore completed"
-      if find "$restore_path" -type d -name ".db_dumps" | grep -q .; then
-        restore_databases
-      fi
-      ;;
-    # ==== RCLONE RESTORE ====
-    c)
-      rclone_check
-      mapfile -t rclone_snaps < <(
-        rclone --config "$rclone_config_file" \
-          lsd "${r_remote}:${s_file}" \
-          --retries 3 \
-          --low-level-retries 10 \
-          --timeout 1m \
-          --contimeout 10s \
-          | awk '{print $NF}' | sort
-      )
-      select_snapshot_from_list "${rclone_snaps[@]}" || {
-        error "Restore cancelled"
-        return
-      }
-      remote_path="${r_remote}:${s_file}/${selected_snapshot}"
-      info "Restoring rclone snapshot: $selected_snapshot"
-      rclone --config "$rclone_config_file" \
-        copy "$remote_path" "$restore_path" \
-        --progress \
-        --retries 3 \
-        --low-level-retries 10 \
-        --timeout 1m \
-        --contimeout 10s || {
-          error "Rclone restore failed"
-          return
-        }
-      success "Rclone restore completed"
-      if find "$restore_path" -type d -name ".db_dumps" | grep -q .; then
-        restore_databases
-      fi
-      ;;
-    *)
-      error "Invalid restore option selected"
-      return
-      ;;
+      backup_ssh_args || return 1
+      local remote_base
+      printf -v remote_base '%q' "$dst_dir/rsync"
+      listing=$("${ssh_args[@]}" "$backup_user@$backup_ip" "ls -1 -- $remote_base" | sed '/^latest/d' | sort) || return 1 ;;
+    c) listing=$(rclone_list_snapshots) || return 1 ;;
+    *) return 1 ;;
   esac
-}
+  [[ -n "$listing" ]] || { error "No backups available."; return 1; }
+  mapfile -t snapshots <<< "$listing"
+  select_snapshot_from_list "${snapshots[@]}" || return 1
+  [[ -n "$selected_snapshot" && "$selected_snapshot" != */* && "$selected_snapshot" != .* ]] || return 1
+  if [[ "${restore_from,,}" == l ]]; then
+    src_snap="$dst_dir/$selected_snapshot"
+    if [[ -f "$dst_dir/.completed/$selected_snapshot" ]]; then
+      if [[ -d "$restore_path" && -n "$(find "$restore_path" -mindepth 1 -maxdepth 1 -printf x -quit)" ]]; then
+        read -rp "Mirror $selected_snapshot to $restore_path and delete destination-only files? [y/N] " answer || return 1
+        [[ "${answer,,}" =~ ^(y|yes)$ ]] || return 1
+        flags+=(--delete)
+      fi
+    elif [[ -d "$restore_path" && -n "$(ls -A -- "$restore_path")" ]]; then
+      error "Unverified legacy snapshot requires an empty restore destination."
+      return 1
+    fi
+    mkdir -p -- "$restore_path" || return 1
+    backup_transfer rsync "${flags[@]}" -- "$src_snap/" "$restore_path/" || return 1
+  else
+    mkdir "$work/tree" || return 1
+    if [[ "${restore_from,,}" == r ]]; then
+      local remote_file
+      printf -v remote_file '%q' "$dst_dir/rsync/$selected_snapshot/$selected_snapshot.tar.gz"
+      "${ssh_args[@]}" "$backup_user@$backup_ip" "cat -- $remote_file" > "$work/archive" || return 1
+    elif [[ "$selected_snapshot" == *.tar.gz ]]; then
+      rclone --config "$rclone_config_file" copyto "${r_remote%:}:$s_file/$selected_snapshot" "$work/archive" || return 1
+    else
+      rclone --config "$rclone_config_file" copy "${r_remote%:}:$s_file/$selected_snapshot" "$work/tree" --create-empty-src-dirs || return 1
+    fi
+    src_snap="$work/tree"
+    if [[ -f "$work/archive" ]]; then
+      tar -xzf "$work/archive" -C "$src_snap" || return 1
+      local -a roots=()
+      mapfile -d '' -t roots < <(find "$src_snap" -mindepth 1 -maxdepth 1 -print0)
+      [[ ${#roots[@]} == 1 && -d "${roots[0]}" && ! -L "${roots[0]}" ]] || return 1
+      src_snap=${roots[0]}
+    fi
+    mkdir -p -- "$restore_path" || return 1
+    rsync -a -- "$src_snap/" "$restore_path/" || return 1
+  fi
+  restore_databases "$src_snap" || return 1
+  success "Restored $selected_snapshot to $restore_path"
+)
+
 menu() {
   printf "%s\n" " " "${yellow}[${green}ONE-CLICK BACKUP TOOL${yellow}]${reset}                                  ${yellow}[${red}[$(tput setaf 4)PROFILE${reset}: $profile${red}]${yellow}]${reset}"
   info "Welcome to $(tput setaf 3)One-Click ${yellow}BACKUP${reset}!" \
@@ -993,7 +624,8 @@ menu() {
 # ==== RUN MENU ====
 run_menu() {
   remote_base="$dst_dir/rsync"
-  d_pass=$(decrypt_password "$pass" || true)
+  d_pass=""
+  if [[ -n "${pass:-}" && ! "${req:-}" =~ ^(y|yes)$ ]]; then d_pass=$(decrypt_password "$pass") || return 1; fi
   while true; do
     clear
     menu
