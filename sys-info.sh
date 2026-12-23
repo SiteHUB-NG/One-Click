@@ -10,7 +10,7 @@
 # grub + initramfs need *************************** reinstall OS' over network #
 # reinitalization after a migration.| *https://github.com/bin456789/reinstall* #
 # ============================================================================ #
-# === Build: Jan 2026 === # === Updated: Aug 2026 == # == Version#: 1.0.0 ==== #
+# === Build: Jan 2026 === # === Updated: Dec 2026 == # == Version#: 1.0.0 ==== #
 # ====== One-Click ====== #
 # ==== System information widget ====
 build_vars
@@ -29,10 +29,13 @@ if [[ $sys_ip =~ ^10\..* ]] ||
 else
     is_nat=false
 fi
+sysinfo_wg_endpoints() {
+  wg show "$1" endpoints 2>/dev/null | awk 'NF == 2 && $2 != "(none)" {print $2}' || true
+}
 if [[ -f /etc/wireguard/wg0.conf ]]; then
   if ip link show wg0 &>/dev/null; then
     x_site_ip="$(sed -En '{/inet /s,^[^/]* ([0-9.]+)/.*,\1,p}' <(ip a s wg0))"
-    x_site_gw="$(sed -En 's/[^:]*= \[?([0-9a-f.:]+)]?:51820.*/\1/Ip' <(wg showconf wg0 2> /dev/null))"
+    x_site_gw="$(sysinfo_wg_endpoints wg0)"
   else
     x_site_ip="OFFLINE (Interface Down)"
     x_site_gw="N/A"
@@ -41,7 +44,7 @@ fi
 if [[ -f /etc/wireguard/one-click.conf ]]; then
   if ip link show one-click &>/dev/null; then
     fleet_ip="$(sed -En '{/inet/s,^[^/]* ([0-9.]+)/.*,\1,p}' <(ip a s one-click))"
-    fleet_gw="$(sed -En 's/[^:]*= \[?([0-9a-f.:]+)]?:51821.*/\1/Ip' <(wg showconf one-click 2> /dev/null))"
+    fleet_gw="$(sysinfo_wg_endpoints one-click)"
   else
     fleet_ip="OFFLINE (Interface Down)"
     fleet_gw="N/A"
@@ -65,21 +68,29 @@ sys_info() {
   strip_ansi() {
     sed -E 's/\x1B\[[0-9;]*[mK]//g'
   }
-  check_25=$(
-    (timeout 3 bash -c '</dev/tcp/smtp.gmail.com/25' 2>/dev/null) && \
-    echo "OPEN" || echo "BLOCKED"
-  )
+  if timeout 3 bash -c '</dev/tcp/smtp.gmail.com/25' 2>/dev/null; then
+    check_25="Connected"
+  elif [[ $? == 124 ]]; then
+    check_25="Timed out"
+  else
+    check_25="Connection failed"
+  fi
   check_ip_status() {
-    local report=$(curl -s "http://ip-api.com/json/$1?fields=proxy,hosting")
-    local is_proxy=$(grep -o '"proxy":true' <<< "$report")
-    local is_hosting=$(grep -o '"hosting":true' <<< "$report")
-    if [[ -n "$is_proxy" ]]; then
-      echo "DIRTY (Proxy/VPN detected)"
-    elif [[ -n "$is_hosting" ]]; then
-      echo "CLEAN (Data Center IP)"
-    else
-      echo "CLEAN (Residential/Other)"
+    local address="$1" report
+    if ! python3 -c 'import ipaddress,sys
+try:
+    ip = ipaddress.IPv4Address(sys.argv[1])
+except ValueError:
+    sys.exit(1)
+sys.exit(0 if ip.is_global and not ip.is_multicast else 1)' "$address" 2>/dev/null; then
+      echo "Unknown"
+      return
     fi
+    report=$(curl -fsS --connect-timeout 2 --max-time 4 "https://ip-api.com/json/$address?fields=status,proxy,hosting" 2>/dev/null) || { echo "Unknown"; return; }
+    jq -er 'if .status != "success" or (.proxy|type) != "boolean" or (.hosting|type) != "boolean" then error("missing status")
+      elif .proxy then "Proxy/VPN reported"
+      elif .hosting then "Hosting reported"
+      else "No proxy or hosting reported" end' <<< "$report" 2>/dev/null || echo "Unknown"
   }
   ip_status=$(check_ip_status "$sys_ip")
   center_block() {
@@ -93,17 +104,20 @@ sys_info() {
   }
   whois_ipv6="$(echo "$whois_ipv6" | tail -1)"
   whois_ip="$(echo "$whois_ip" | tail -1)"
+  mask_address() {
+    sed -E ':a;s/^([^.]*\.([.*]+)?)[0-9]/\1*/;s/^([^:]*:([:*]+)?)[0-9a-f]/\1*/I;ta' <<< "$1"
+  }
   hidden() {
     if [[ "$hide_mode" == true ]]; then
-      sys_ip=$(sed -E ':a;s/^([^.]*\.([.*]+)?)[0-9]/\1*/;s/^([^:]*:([:*]+)?)[0-9a-f]/\1*/I;ta' <<< "$sys_ip")
-      whois_ipv6=$(sed -E ':a;s/^([^.]*\.([.*]+)?)[0-9]/\1*/;s/^([^:]*:([:*]+)?)[0-9a-f]/\1*/I;ta' <<< "$whois_ipv6")
-      ipv6_gw=$(sed -E ':a;s/^([^.]*\.([.*]+)?)[0-9]/\1*/;s/^nextcloud_menu([^:]*:([:*]+)?)[0-9a-f]/\1*/I;ta' <<< "$ipv6_gw")
-      sys_gw=$(sed -E ':a;s/^([^.]*\.([.*]+)?)[0-9]/\1*/;s/^([^:]*:([:*]+)?)[0-9a-f]/\1*/I;ta' <<< "$sys_gw")
-      x_site_ip=$(sed -E ':a;s/^([^.]*\.([.*]+)?)[0-9]/\1*/;s/^([^:]*:([:*]+)?)[0-9a-f]/\1*/I;ta' <<< "${x_site_ip:-}")
-      x_site_gw=$(sed -E ':a;s/^([^.]*\.([.*]+)?)[0-9]/\1*/;s/^([^:]*:([:*]+)?)[0-9a-f]/\1*/I;ta' <<< "${x_site_gw:-}")
-      fleet_ip=$(sed -E ':a;s/^([^.]*\.([.*]+)?)[0-9]/\1*/;s/^([^:]*:([:*]+)?)[0-9a-f]/\1*/I;ta' <<< "${fleet_ip:-}")
-      fleet_gw=$(sed -E ':a;s/^([^.]*\.([.*]+)?)[0-9]/\1*/;s/^([^:]*:([:*]+)?)[0-9a-f]/\1*/I;ta' <<< "${fleet_gw:-}")
-      upstream_gw=$(sed -E ':a;s/^([^.]*\.([.*]+)?)[0-9]/\1*/;s/^([^:]*:([:*]+)?)[0-9a-f]/\1*/I;ta' <<< "${upstream_gw:-}")
+      sys_ip=$(mask_address "$sys_ip")
+      whois_ipv6=$(mask_address "$whois_ipv6")
+      ipv6_gw=$(mask_address "$ipv6_gw")
+      sys_gw=$(mask_address "$sys_gw")
+      x_site_ip=$(mask_address "${x_site_ip:-}")
+      x_site_gw=$(mask_address "${x_site_gw:-}")
+      fleet_ip=$(mask_address "${fleet_ip:-}")
+      fleet_gw=$(mask_address "${fleet_gw:-}")
+      upstream_gw=$(mask_address "${upstream_gw:-}")
     else
       sys_ip="$sys_ipd"
       whois_ipv6="$who_ipv6"
@@ -188,15 +202,15 @@ sys_info() {
     if [[ "${is_nat:-}" == "true" ]]; then
       print_row "NAT Upstream IP" "$upstream_gw"
     fi
-    expand_country $ip_country
-    print_row "IP Country" "$country"
+    expand_country "${ip_country:-}"
+    print_row "IP Country" "${country:-Unknown}"
     print_row "Provider" "$ip_upstream"
     print_row "ASN Number" "$ip_asn"
     for n in "${ns[@]}"; do
       print_row "Nameserver$((++i))" "$n"
     done
     print_row "Hostname" "$HOSTNAME"
-    print_row "Port 25" "${check_25}"
+    print_row "SMTP out (Gmail:25)" "${check_25}"
     print_section "======================= ${yellow}OS INFO${blue} ============================│"
     print_row "OS" "$PRETTY_NAME"
     print_row "Kernel" "$kern"
@@ -224,6 +238,7 @@ sys_info() {
   pw='\'
   spinner_framess=('/' '|' '\' '-')
   i=0
+  spinner2=${spinner_framess[0]}
   refresh=true
   while true; do
     entropy=$(cat /proc/sys/kernel/random/entropy_avail)
@@ -237,6 +252,7 @@ sys_info() {
       spinner2="${spinner_framess[i]}"
       printf "\rRefresh: ON %s" "$spinner"
     fi
+    [[ -t 0 ]] || break
     if read -s -t 0.5 -n 1 key; then
       case "$key" in
         e)
@@ -275,6 +291,8 @@ sys_info() {
           fi
           ;;
       esac
+    elif (( $? == 1 )); then
+      break
     fi
     if [[ "$refresh" = true ]]; then
       sleep 1
