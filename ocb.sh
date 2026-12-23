@@ -10,94 +10,57 @@
 # grub + initramfs need *************************** reinstall OS' over network #
 # reinitalization after a migration.| *https://github.com/bin456789/reinstall* #
 # ============================================================================ #
-# === Build: Jan 2026 === # === Updated: Aug 2026 == # === Version#: 1.0.0 === #
+# === Build: Jan 2026 === # === Updated: Dec 2026 == # === Version#: 1.0.0 === #
 # ====== One-Click ====== #
 # ==== OCB Module ====
-collect_sysinfo
-if ! command -v iperf3 &> /dev/null; then
-  if command -v apt &> /dev/null; then
-    sudo apt -y update &> /dev/null
-    echo 'iperf3 iperf3/start_daemon boolean false' | sudo debconf-set-selections
-    DEBIAN_FRONTEND=noninteractive apt-get install -y iperf3 fio &> /dev/null
-  else
-    dnf -y install iperf3 fio &> /dev/null
-  fi
-fi
-install_dep "fio" "type fio" "fio" "$pkg_mgr" true
-install_dep "iperf3" "type iperf3" "iperf3" "$pkg_mgr" true
-install_dep "sysbench" "type sysbench" "sysbench" "$pkg_mgr" true
-install_dep "openssl" "type openssl" "openssl" "$pkg_mgr" true
-mkdir -p /etc/one-click/ocb/benchmarks
-# ==== Check System Resources ====
-local proto="-4"
-toggle_proto() { [[ "$proto" == "-4" ]] && proto="-6" || proto="-4"; }
-local retries=0
-local max_retries=10
-set +e
-until challenge=$(curl "$proto" -s -m 5 -X POST http://api.oneclick.i.ng:4000/v1/request-challenge | jq -r .challenge 2>/dev/null || true) && [[ -n "$challenge" && "$challenge" != "null" ]]; do
-  ((retries++))
-  if (( retries >= max_retries )); then
-    error "Failed to obtain challenge after $max_retries attempts. Aborting."
-    return 1
-  fi
-  toggle_proto
-  sleep 1
-done
-set -e
-if [[ -n "$challenge" && "$challenge" != "null" ]]; then
-  echo -n "$challenge" > /tmp/ocb.txt
-  challenged=$(openssl pkeyutl -sign \
-    -inkey /etc/one-click/ocb/ocb.pem -rawin \
-    -in /tmp/ocb.txt | base64 -w0)
-  sleep 2
-  local retries=0
-  local max_retries=10
-  set +e
-  until ocb_key=$(curl "$proto" -s -m 5 -X POST http://api.oneclick.i.ng:4000/v1/request-token \
-    -H "Content-Type: application/json" \
-    -d "{
-      \"challenge\": \"$challenge\",
-      \"signature\": \"$challenged\"
-    }" | jq -r .token 2>/dev/null || true) && [[ -n "$ocb_key" && "$ocb_key" != "null" ]]; do
-    ((retries++))
-    if (( retries >= max_retries )); then
-      error "Failed to obtain API token after $max_retries attempts. Aborting."
-      return 1
+mkdir -p /etc/one-click/ocb/benchmarks || return 1
+ocb_setup() {
+  collect_sysinfo
+  if ! command -v iperf3 &> /dev/null; then
+    if command -v apt &> /dev/null; then
+      sudo apt -y update &> /dev/null
+      echo 'iperf3 iperf3/start_daemon boolean false' | sudo debconf-set-selections
+      DEBIAN_FRONTEND=noninteractive apt-get install -y iperf3 fio &> /dev/null
+    else
+      dnf -y install iperf3 fio &> /dev/null
     fi
-    toggle_proto
-    sleep 1
-  done
-  set -e
-fi
-no_gb=0
-bench_dir=/etc/one-click/ocb/benchmarks
-bench_ext="bench_$(date +'%F-%T').sysbench"
-start=$(date +%s)
-disk=($(ls -1 /sys/block/))
-cpu_model=$(awk -F: '$1 ~ /Model name/{gsub("  ","");print $2}' <(lscpu))
-size="$ram"
-read_ram=$(sysbench memory --memory-block-size=1M --memory-total-size="$size" --memory-oper=read run)
-write_ram=$(sysbench memory --memory-block-size=1M --memory-total-size="$size" --memory-oper=write run)
-throughput=($(awk -F'[)(]' '/MiB/{print $2}' <<< "$read_ram"))
-total=$(awk '/transferred/{print $1}' <<< "$read_ram")
-ops=$(awk '/operations:/{print $3}' <<< "$read_ram")
-write_throughput=($(awk -F'[)(]' '/MiB/{print $2}' <<< "$write_ram"))
-write_total=$(awk '/transferred/{print $1}' <<< "$write_ram")
-write_ops=$(awk '/operations:/{print $3}' <<< "$write_ram")
-if [[ -n "$sys_ip" ]]; then
-  isp_response=$(curl -s http://ip-api.com/line?fields=isp,country,as,location,countryCode,query)
-  isp=$(awk 'NR==3' <<< "$isp_response")
-  isp3=$(awk 'NR==4 {print $1}' <<< "$isp_response")
-  isp5=$(awk 'NR==1' <<< "$isp_response")
-  isp6=$(awk 'NR==2' <<< "$isp_response")
-else
-  isp=$(jq -r '.network.autonomous_system.organization' <<< "$api_response")
-  isp2=$(jq -r '.network.autonomous_system.organization' <<< "$api_response")
-  isp3="AS$(jq -r '.network.autonomous_system.asn' <<< $api_response)"
-  isp4=$(jq -r '.network.cidr' <<< $api_response)
-  isp5=$(jq -r '.location.country' <<< $api_response)
-  isp6=$(jq -r '.network.autonomous_system.country' <<< $api_response)
-fi
+  fi
+  install_dep "fio" "type fio" "fio" "$pkg_mgr" true
+  install_dep "iperf3" "type iperf3" "iperf3" "$pkg_mgr" true
+  install_dep "sysbench" "type sysbench" "sysbench" "$pkg_mgr" true
+  install_dep "openssl" "type openssl" "openssl" "$pkg_mgr" true
+  mkdir -p /etc/one-click/ocb/benchmarks
+# ==== Check System Resources ====
+  no_gb=0
+  bench_dir=/etc/one-click/ocb/benchmarks
+  bench_ext="bench_$(date +'%F-%T').sysbench"
+  start=$(date +%s)
+  disk=($(ls -1 /sys/block/))
+  cpu_model=$(awk -F: '$1 ~ /^Model name/{gsub("  ","");print $2}' <(lscpu))
+  size="$ram"
+  read_ram=$(sysbench memory --memory-block-size=1M --memory-total-size="$size" --memory-oper=read run)
+  write_ram=$(sysbench memory --memory-block-size=1M --memory-total-size="$size" --memory-oper=write run)
+  throughput=($(awk -F'[)(]' '/MiB/{print $2}' <<< "$read_ram"))
+  total=$(awk '/transferred/{print $1}' <<< "$read_ram")
+  ops=$(awk '/operations:/{print $3}' <<< "$read_ram")
+  write_throughput=($(awk -F'[)(]' '/MiB/{print $2}' <<< "$write_ram"))
+  write_total=$(awk '/transferred/{print $1}' <<< "$write_ram")
+  write_ops=$(awk '/operations:/{print $3}' <<< "$write_ram")
+  if [[ -n "$sys_ip" ]]; then
+    isp_response=$(curl -s --max-time 5 http://ip-api.com/line?fields=isp,country,as,location,countryCode,query || true)
+    isp=$(awk 'NR==3' <<< "$isp_response")
+    isp3=$(awk 'NR==4 {print $1}' <<< "$isp_response")
+    isp5=$(awk 'NR==1' <<< "$isp_response")
+    isp6=$(awk 'NR==2' <<< "$isp_response")
+  else
+    isp=$(jq -r '.network.autonomous_system.organization' <<< "$api_response")
+    isp2=$(jq -r '.network.autonomous_system.organization' <<< "$api_response")
+    isp3="AS$(jq -r '.network.autonomous_system.asn' <<< $api_response)"
+    isp4=$(jq -r '.network.cidr' <<< $api_response)
+    isp5=$(jq -r '.location.country' <<< $api_response)
+    isp6=$(jq -r '.network.autonomous_system.country' <<< $api_response)
+  fi
+}
 init() {
 if [[ "${#ram}" -eq 4 ]]; then
   ram="$(awk '/Mem/{print $2}' <(free -h))B"
@@ -274,7 +237,10 @@ run_sysbench() {
   threads=$(nproc)
   time_sec=65
   cpu_max_prime=30000
-  cpu_output=$(sysbench cpu --threads=$threads --time=$time_sec --cpu-max-prime=$cpu_max_prime run)
+  local single_output single_rate
+  single_output=$(sysbench cpu --threads=1 --time=$time_sec --cpu-max-prime=$cpu_max_prime run) || return 1
+  single_rate=$(awk '/events per second:/ {print $NF}' <<< "$single_output")
+  cpu_output=$(sysbench cpu --threads=$threads --time=$time_sec --cpu-max-prime=$cpu_max_prime run) || return 1
   # ==== PARSE RESULTS ====
   total_time=$(awk -F: '/total time:/ {gsub(/ /,"",$2); print $2}' <<< "$cpu_output")
   events_sec=$(awk -F: '/events per second:/ {gsub(/ /,"",$2); print $2}' <<< "$cpu_output")
@@ -283,14 +249,13 @@ run_sysbench() {
   max_time=$(awk -F: '/max:/ {gsub(/ /,"",$2); print $2}' <<< "$cpu_output")
   timestamp=$(date '+%F %T')
   # ==== Config ====
-    echo "avg_time=$avg_time" >> /etc/one-click/ocb/meta.conf
-    echo "time_taken=$total_time" >> /etc/one-click/ocb/meta.conf
-    echo "max_time=$max_time" >> /etc/one-click/ocb/meta.conf
+  [[ "$single_rate" =~ ^[0-9]+([.][0-9]+)?$ && "$events_sec" =~ ^[0-9]+([.][0-9]+)?$ ]] || return 1
+  printf 'single=%s\nmulti=%s\n' "$single_rate" "$events_sec" > /etc/one-click/ocb/meta.conf || return 1
   # ==== PRINT TABLE ====
   printf "${blue}%s${reset}\n" \
     "┌──────────────────────────────────────────────────────────────────────────────────────────────────┐"
   printf "${blue}│%-20s %-15s %-15s %-45s│${reset}\n" \
-    "Test" "Total Sec" "Events/sec" "Min/Avg/Max Sec"
+    "Test" "Total Sec" "Events/sec" "Min/Avg/Max ms"
   printf "${yellow}%s${reset}\n" \
     "├──────────────────────────────────────────────────────────────────────────────────────────────────┤" \
     "│ CPU Benchmark (sysbench)                                                                         │" \
@@ -307,202 +272,22 @@ run_ocb() {
   local version gb_path gb_url
   version="${1}"
   gb_path="/etc/one-click/ocb/geekbench_${version}"
-  mkdir -p "$gb_path"
-  # ==== Detect package ====
-  if [[ $version == "7" ]]; then
-    gb_url=$(get_latest_gb "$version") || return
-    gb_cmd="geekbench7"
-    gb_run="True"
-  elif [[ $version == "6" ]]; then
-    gb_url=$(get_latest_gb "$version") || return
-    gb_cmd="geekbench6"
-    gb_run="True"
-  elif [[ $version == "5" ]]; then
-    gb_url=$(get_latest_gb "$version") || return
-    # Check if extracted file is geekbench_x86_64 or geekbench5
-    if [[ -f "$gb_path/geekbench_x86_64" ]]; then
-        gb_cmd="geekbench_x86_64"
-    else
-        gb_cmd="geekbench5"
-    fi
-    gb_run="True"
-  else
-    return
-  fi
   header_notice "$ocb_header" "$ocb_banner" "3" "62"
   init
   expand_country "${country:-}"
   print_table
-  fio_cpu_benchmark
-  fio_disk_benchmark
-  ram_bench
-  iperf_run
-  set +e
+  fio_cpu_benchmark || return 1
+  fio_disk_benchmark || return 1
+  ram_bench || return 1
+  iperf_run || return 1
   if (( no_gb == 1 )); then
     run_sysbench
   else
     geekbench_table "${version}" "$gb_path"
   fi
-  set -e
-}
-run_ocb_pipe() {
-  bench_fail() {
-    cat > "$bench_dir/latest.json" <<EOF
-{
-  "status":"FAILED",
-  "hostname":"$(hostname)",
-  "timestamp":"$(date -u +%FT%TZ)"
-}
-EOF
-    echo "FAILED" > "$bench_dir/job.state"
-    touch "$bench_dir/COMPLETE"
-    return 1
-  }
-  trap bench_fail ERR
-  local proto="-4"
-  if [[ -f /etc/one-click/ocb/meta.conf ]]; then
-    . /etc/one-click/ocb/meta.conf
-  fi
-  avail_mem=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
-  avail_disk=$(awk 'NR != 1 {print $4}' <(sed 's/G//g' <(df -BG /)))
-  version="${1:-7}"
-  gb_check
-  if (( no_gb == 1 )); then
-    bench_result="/etc/one-click/ocb/benchmarks/bench_$(date +'%F-%T').sysbench"
-    echo "RUNNING" > /etc/one-click/ocb/benchmarks/job.state
-    run_ocb "$version" | tee -a "$bench_result"
-    sed -Ei '
-      s/\x1B\[[0-9;]*[mK]//g;
-      s/\x0F|\r//g;
-      s/ Running iperf3 test to[^│]*│//;
-      /Preparing Geekbench|Initializing Fio|Running (read|write) test/d;
-      s/(hostname[^│]*│ ).*/\1ONE-CLICK REDACTED/I
-      /Preparing Geekbench/d
-    ' "$bench_result"
-    end=$(date +%s)
-    if [[ -f /etc/one-click/ocb/meta.conf ]]; then
-      source /etc/one-click/ocb/meta.conf
-    fi
-    if [[ -n "$ocb_key" ]]; then
-      raw=$(base64 -w 0 "$bench_result")
-      local retries=0
-      local max_retries=10
-      local url=""
-      local json_payload
-      json_payload=$(
-        jq -n \
-          --arg id "$bench_ext" \
-          --arg version "1" \
-          --arg tool "One-Click Bench" \
-          --arg provider "One-Click Bench" \
-          --arg raw "$raw" \
-          --argjson single "$avg_time" \
-          --argjson multi "$max_time" \
-          '{
-            id: $id,
-            version: $version,
-            tool: $tool,
-            provider: $provider,
-            benchmark: {
-              single: $single,
-              multi: $multi
-            },
-            raw_output: $raw
-          }'
-      )
-      until response=$(curl "$proto" -s -m 5 -X POST "http://api.oneclick.i.ng:4000/v1/publish" \
-        -H "Content-Type: application/json" \
-        -H "x-ocb-token: ${ocb_key:-}" \
-        --data-binary "$json_payload" || true) && url=$(echo "$response" | jq -r '.url 2>/dev/null') && [[ -n "$url" && "$url" != "null" ]]; do
-        ((retries++))
-        if (( retries >= max_retries )); then
-          error "Failed to publish benchmark results after $max_retries attempts. Aborting."
-          break
-        fi
-        warn "Publish failed on attempt $retries/$max_retries (IPv${proto#-}). Toggling IP mode and retrying..."
-        toggle_proto
-        sleep 1
-      done
-    fi
-  else
-    bench_result="/etc/one-click/ocb/benchmarks/bench_$(date +'%F-%T').gb${version:-7}"
-    echo "RUNNING" > /etc/one-click/ocb/benchmarks/job.state
-    run_ocb "$version" | tee -a "$bench_result"
-    if [[ -f /etc/one-click/ocb/meta.conf ]]; then
-      source /etc/one-click/ocb/meta.conf
-    fi
-    sed -Ei '
-      s/\x1B\[[0-9;]*[mK]//g;
-      s/\x0F|\r//g;
-      s/ Running iperf3 test to[^│]*│//;
-      /Preparing Geekbench|Initializing Fio|Running (read|write) test/d;
-      s/(hostname[^│]*│ ).*/\1ONE-CLICK REDACTED/I
-    '  "$bench_result"
-    end=$(date +%s)
-    if [[ -n "$ocb_key" && "$no_gb" -eq 0 ]]; then
-      raw=$(base64 -w 0 "$bench_result")
-      local retries=0
-      local max_retries=10
-      local url=""
-      local json_payload
-      json_payload=$(
-        jq -n \
-          --arg id "$gb_id" \
-          --arg version "1" \
-          --arg tool "One-Click Bench" \
-          --arg provider "One-Click Bench" \
-          --arg raw "$raw" \
-          --argjson single "$single" \
-          --argjson multi "$multi" \
-          '{
-            id: $id,
-            version: $version,
-            tool: $tool,
-            provider: $provider,
-            benchmark: {
-              single: $single,
-              multi: $multi
-            },
-            raw_output: $raw
-         }'
-      )
-      until response=$(curl "$proto" -s -m 5 -X POST "http://api.oneclick.i.ng:4000/v1/publish" \
-        -H "Content-Type: application/json" \
-        -H "x-ocb-token: ${ocb_key:-}" \
-        --data-binary "$json_payload" || true) && url=$(echo "$response" | jq -r '.url 2>/dev/null') && [[ -n "$url" && "$url" != "null" ]]; do
-        ((retries++))
-        if (( retries >= max_retries )); then
-          error "Failed to publish benchmark results after $max_retries attempts. Aborting."
-          break
-        fi
-        warn "Publish failed on attempt $retries/$max_retries (IPv${proto#-}). Toggling IP mode and retrying..."
-        toggle_proto
-        sleep 1
-      done
-    fi
-  fi
-  total_time "$start" "$end" "$url" "$ocb_key"
-  if [[ -f /etc/one-click/ocb/meta.conf ]]; then
-    . /etc/one-click/ocb/meta.conf
-  fi
-  cat > "/etc/one-click/ocb/benchmarks/latest.json" <<EOF
-{
-  "status":"COMPLETE",
-  "Single Core Score":"${single:-}",
-  "Multi Core Score":"${multi:-}",
-  "GeekBench Results":"${gb_url:-}",
-  "One-Click Results":"$url",
-  "Total Time Taken":"$time_taken",
-  "hostname":"$(hostname)",
-  "timestamp":"$(date -u +%FT%TZ)"
-}
-EOF
-  echo "COMPLETE" > "/etc/one-click/ocb/benchmarks/job.state"
-  touch "/etc/one-click/ocb/benchmarks/COMPLETE"
-  rm -f /etc/one-click/ocb/meta.conf
-  return 0
 }
 geek() {
+  local gb_path="/etc/one-click/ocb/geekbench_${1:-7}"
   version="${1:-7}"
   header_notice "$ocb_header" "$ocb_banner" "3" "62"
   if (( no_gb == 1 )); then
@@ -517,151 +302,92 @@ geek() {
     geekbench_table "${version}" "$gb_path"
   fi
 }
-cpu_sys() {
-  bench_fail() {
-    cat > "$bench_dir/latest.json" <<EOF
-{
-  "status":"FAILED",
-  "hostname":"$(hostname)",
-  "timestamp":"$(date -u +%FT%TZ)"
+ocb_request() {
+  local path="$1" body="$2" field="$3" response value attempt family=-4
+  local -a headers=(-H 'Content-Type: application/json')
+  if [[ "$path" == publish ]]; then headers+=(-H "x-ocb-token: $ocb_key"); fi
+  for ((attempt=1; attempt<=10; attempt++)); do
+    if response=$(curl "$family" -fsS --connect-timeout 3 --max-time 5 "${headers[@]}" --data-binary "@$body" "$api/$path") &&
+       value=$(jq -er --arg key "$field" '.[$key] | strings | select(length>0 and (test("[[:cntrl:]]")|not))' <<< "$response"); then
+      if [[ "$field" != url || "$value" =~ ^https?://[^/[:space:]]+(/[^[:space:]]*)?$ ]]; then
+        printf '%s' "$value"
+        return 0
+      fi
+    fi
+    if [[ "$family" == -4 ]]; then family=-6; else family=-4; fi
+    if (( attempt < 10 )); then sleep 1; fi
+  done
+  return 1
 }
-EOF
-    echo "FAILED" > "$bench_dir/job.state"
+ocb_publish() {
+  local api="${OCB_API_BASE_URL:-https://api.oneclick.i.ng:4000/v1}" challenge challenged ocb_key
+  [[ "$api" == https://* ]] || return 1
+  challenge=$(ocb_request request-challenge /dev/null challenge) || return 1
+  printf '%s' "$challenge" > "$work/challenge" || return 1
+  challenged=$(openssl pkeyutl -sign -inkey /etc/one-click/ocb/ocb.pem -rawin -in "$work/challenge" | base64 -w0) || return 1
+  jq -n --arg c "$challenge" --arg s "$challenged" '{challenge:$c,signature:$s}' > "$work/request" || return 1
+  ocb_key=$(ocb_request request-token "$work/request" token) || return 1
+  base64 -w0 "$bench_result" > "$work/raw" || return 1
+  jq -n --arg id "${gb_id:-${bench_result##*/}}" --arg metric "$metric" --rawfile raw "$work/raw" \
+    --argjson single "$single" --argjson multi "$multi"     '{id:$id,version:"1",tool:"One-Click Bench",provider:"One-Click Bench",benchmark:{single:$single,multi:$multi,metric:$metric},raw_output:$raw}' > "$work/request" || return 1
+  ocb_request publish "$work/request" url
+}
+ocb_finish_job() {
+  local status="$1"
+  jq -n --arg status "$status" --arg published "$publication" --arg url "$url" --arg gb "$gb_url" \
+    --arg single "$single" --arg multi "$multi" --arg metric "$metric" --arg elapsed "$((SECONDS-start_seconds))" \
+    --arg host "$(hostname)" --arg stamp "$(date -u +%FT%TZ)"     '{status:$status,publication:$published,metric:$metric,"Single Core Score":$single,"Multi Core Score":$multi,
+      "GeekBench Results":$gb,"One-Click Results":$url,"Total Time Taken":$elapsed,hostname:$host,timestamp:$stamp}' > "$work/latest" &&
+    mv -f "$work/latest" "$bench_dir/latest.json" &&
+    printf '%s\n' "$status" > "$work/state" && mv -f "$work/state" "$bench_dir/job.state" &&
     touch "$bench_dir/COMPLETE"
-    return 1
-  }
-  trap bench_fail ERR
-  avail_mem=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
-  avail_disk=$(awk 'NR != 1 {print $4}' <(sed 's/G//g' <(df -BG /)))
-  version="${1:-7}"
-  mkdir -p /etc/one-click/ocb
-  gb_check
-  if (( no_gb == 1 )); then
-    bench_ext="bench_$(date +'%F-%T').sysbench"
-    bench_result="/etc/one-click/ocb/benchmarks/$bench_ext"
-    echo "RUNNING" > /etc/one-click/ocb/benchmarks/job.state
-    geek "$version" | tee -a "$bench_result"
-    sed -Ei '
-      s/^[^├└T┌│]*//g;
-      s/(.*[^├└T┌│]).*$/\1/
-      /Preparing Geekbench/d
-    ' "$bench_result"
-    end=$(date +%s)
-    if [[ -f /etc/one-click/ocb/meta.conf ]]; then
-      . /etc/one-click/ocb/meta.conf
-    fi
-    if [[ -n "${ocb_key:-}" ]]; then
-      raw=$(base64 -w 0 "$bench_result")
-      response=
-      until [[ "${response:-}" != "" ]]; do
-      response=$(
-        jq -n \
-          --arg id "$bench_ext" \
-          --arg version "1" \
-          --arg tool "One-Click Bench" \
-          --arg provider "One-Click Bench" \
-          --arg raw "$raw" \
-          --argjson single "$avg_time" \
-          --argjson multi "$max_time" \
-          '{
-            id: $id,
-            version: $version,
-            tool: $tool,
-            provider: $provider,
-            benchmark: {
-              single: $single,
-              multi: $multi
-            },
-            raw_output: $raw
-          }' | curl -s -X POST "http://api.oneclick.i.ng:4000/v1/publish" \
-            -H "Content-Type: application/json" \
-            -H "x-ocb-token: ${ocb_key:-}" \
-            --data-binary @-
-      )
-      done
-      url=$(echo "$response" | jq -r '.url')
-    fi
-  else
-    gb_path="/etc/one-click/ocb/geekbench_${version}"
-    bench_result="/etc/one-click/ocb/benchmarks/bench-only_$(date +'%F-%T').gb${1:-6}"
-    mkdir -p "$gb_path"
-    # ==== Detect package ====
-    if [[ $version == "7" ]]; then
-      gb_url=$(get_latest_gb "$version") || return
-      gb_cmd="geekbench7"
-      gb_run="True"
-    elif [[ $version == "6" ]]; then
-      gb_url=$(get_latest_gb "$version") || return
-      gb_cmd="geekbench6"
-      gb_run="True"
-    elif [[ $version == "5" ]]; then
-      gb_url=$(get_latest_gb "$version") || return
-      gb_cmd="geekbench5"
-      gb_run="True"
-    else
-      return
-    fi
-    echo "RUNNING" > /etc/one-click/ocb/benchmarks/job.state
-    geek "$version" | tee -a "$bench_result"
-    sed -Ei '
-      s/\x1B\[[0-9;]*[mK]//g;
-      s/\x0F|\r//g;
-      s/ Running iperf3 test to[^│]*│//;
-      /Preparing Geekbench|Initializing Fio|Running (read|write) test/d;
-      s/(hostname[^│]*│ ).*/\1ONE-CLICK REDACTED/I
-    '  "$bench_result"
-    . /etc/one-click/ocb/meta.conf
-    end=$(date +%s)
-    if [[ -n "${ocb_key:-}" ]]; then
-      raw=$(base64 -w 0 "$bench_result")
-      response=
-      until [[ "${response:-}" != "" ]]; do
-      response=$(
-        jq -n \
-          --arg id "$gb_id" \
-          --arg version "1" \
-          --arg tool "One-Click Bench" \
-          --arg provider "One-Click Bench" \
-          --arg raw "$raw" \
-          --argjson single "$single" \
-          --argjson multi "$multi" \
-          '{
-            id: $id,
-            version: $version,
-            tool: $tool,
-            provider: $provider,
-            benchmark: {
-              single: $single,
-              multi: $multi
-            },
-            raw_output: $raw
-          }' | curl -s -X POST "http://api.oneclick.i.ng:4000/v1/publish" \
-            -H "Content-Type: application/json" \
-            -H "x-ocb-token: ${ocb_key:-}" \
-            --data-binary @-
-      )
-      done
-      url=$(echo "$response" | jq -r '.url')
-    fi
-  fi
-  total_time "$start" "$end" "${url:-}" "${ocb_key:-}"
-  if [[ -f /etc/one-click/ocb/meta.conf ]]; then
-    . /etc/one-click/ocb/meta.conf
-  fi
-  cat > "/etc/one-click/ocb/benchmarks/latest.json" <<EOF
-{
-  "status":"COMPLETE",
-  "Single Core Score":"${single:-}",
-  "Multi Core Score":"${multi:-}",
-  "GeekBench Results":"${gb_url:-}",
-  "One-Click Results":"$url",
-  "Total Time Taken":"$time_taken",
-  "hostname":"$(hostname)",
-  "timestamp":"$(date -u +%FT%TZ)"
 }
-EOF
-  echo "COMPLETE" > "/etc/one-click/ocb/benchmarks/job.state"
-  touch "/etc/one-click/ocb/benchmarks/COMPLETE"
+ocb_job() {
+  set -eo pipefail
+  local mode="$1" version="${2:-7}" bench_dir=/etc/one-click/ocb/benchmarks
+  local work start_seconds=$SECONDS publication=NOT_ATTEMPTED metric="" url="" gb_url="" gb_id="" single="" multi=""
+  local start end bench_result suffix
+  exec 8>"$bench_dir/job.lock" || return 1
+  flock -n 8 || { error "A benchmark is already running."; return 1; }
+  work=$(mktemp -d "$bench_dir/.run.XXXXXXXX") || return 1
+  trap 'rc=$?; trap - EXIT; if ((rc)); then ocb_finish_job FAILED || :; fi; rm -rf "$work"; exit "$rc"' EXIT
+  trap 'exit 1' INT TERM HUP
+  rm -f "$bench_dir/COMPLETE" "$bench_dir/latest.json" /etc/one-click/ocb/meta.conf
+  echo RUNNING > "$bench_dir/job.state"
+  ocb_setup
+  avail_mem=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
+  avail_disk=$(df -BG --output=avail / | awk 'NR==2 {print int($1)}')
+  gb_check
+  if (( no_gb )); then
+    metric=events_per_second
+    suffix=sysbench
+  else
+    [[ "$version" =~ ^[567]$ ]] || return 1
+    metric=geekbench_score
+    suffix="gb$version"
+    mkdir -p "/etc/one-click/ocb/geekbench_$version"
+  fi
+  local prefix=bench
+  if [[ "$mode" == cpu && "$no_gb" == 0 ]]; then prefix=bench-only; fi
+  bench_result="$bench_dir/${prefix}_$(date +'%F-%T').$suffix"
+  if [[ "$mode" == cpu ]]; then
+    geek "$version" | tee "$bench_result" || return 1
+  else
+    run_ocb "$version" | tee "$bench_result" || return 1
+  fi
+  sed -Ei 's/\x1B\[[0-9;]*[mK]//g;s/\x0F|\r//g;/Preparing Geekbench|Initializing Fio|Running (read|write) test/d;s/(hostname[^│]*│ ).*/\1ONE-CLICK REDACTED/I' "$bench_result"
+  . /etc/one-click/ocb/meta.conf
+  [[ "$single" =~ ^[0-9]+([.][0-9]+)?$ && "$multi" =~ ^[0-9]+([.][0-9]+)?$ ]] &&
+    awk -v s="$single" -v m="$multi" 'BEGIN {exit !(s>0 && m>0)}' || return 1
+  if url=$(ocb_publish); then publication=PUBLISHED; else publication=FAILED; warn "Benchmark completed; publication failed."; fi
+  end=$(date +%s)
+  total_time "$start" "$end" "$url" "$url"
+  ocb_finish_job COMPLETE || return 1
   rm -f /etc/one-click/ocb/meta.conf
-  exit 0
+}
+run_ocb_pipe() {
+  ocb_job full "${1:-7}";
+}
+cpu_sys() {
+  ocb_job cpu "${1:-7}";
 }
