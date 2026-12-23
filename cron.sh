@@ -10,7 +10,7 @@
 # grub + initramfs need *************************** reinstall OS' over network #
 # reinitalization after a migration.| *https://github.com/bin456789/reinstall* #
 # ========================== #================================================ #
-# === Build: Jan 2026 === # === Updated: Aug 2026 == # === Version#: 1.0.0 === #
+# === Build: Jan 2026 === # === Updated: Dec 2026 == # === Version#: 1.0.0 === #
 # ====== One-Click ====== #
 # ==== Cron logic ====
 if command -v apt &> /dev/null; then
@@ -31,159 +31,122 @@ draw_table_row() {
   [[ ${#command} -gt 66 ]] && display_cmd+="..."
   printf "${blue}│ ${reset}%-3s ${blue}│ ${reset}%-18s ${blue}│ ${reset}%-70s ${blue}│${reset}%-20s ${blue}│${reset}\n" "$index" "$schedule" "$display_cmd" "$n_run"
 }
-get_next_run() {
-  local sched="$1"
-  read -r m h dom mon dow <<< "$sched"
-  if [[ "$m" =~ / || "$h" =~ / ]]; then
-    local now_ts=$(date +%s)
-    for (( i=1; i<=1440; i++ )); do
-      local t_ts=$(( now_ts + (i * 60) ))
-      local t_m=$(date -d "@$t_ts" +%-M); local t_h=$(date -d "@$t_ts" +%-H)
-      [[ "$m" =~ / ]] && (( t_m % ${m#*/} != 0 )) && continue
-      [[ "$h" =~ / ]] && (( t_h % ${h#*/} != 0 )) && continue
-      [[ "$m" != "*" && "$m" != "$t_m" && ! "$m" =~ / ]] && continue
-      [[ "$h" != "*" && "$h" != "$t_h" && ! "$h" =~ / ]] && continue
-      date -d "@$t_ts" +"%b %d, %H:%M" && return
-    done
-  fi
-  local target_m="$m"; [[ "$target_m" == "*" ]] && target_m=$(date +%-M)
-  local target_h="$h"; [[ "$target_h" == "*" ]] && target_h=$(date +%-H)
-  local current_year=$(date +%Y)
-  if [[ "$mon" =~ ^[0-9]+$ && "$dom" =~ ^[0-9]+$ ]]; then
-    local target_date="$current_year-$mon-$dom $target_h:$target_m"
-    local target_ts=$(date -d "$target_date" +%s 2>/dev/null)
-    local now_ts=$(date +%s)
-    if [[ -z "$target_ts" || $target_ts -lt $now_ts ]]; then
-      date -d "$((current_year + 1))-$mon-$dom $target_h:$target_m" +"%b %d, %H:%M" 2>/dev/null
-    else
-      date -d "$target_date" +"%b %d, %H:%M" 2>/dev/null
-    fi
-    return
-  fi
-  if [[ "$dow" =~ ^[0-9]+$ ]]; then
-    local day_diff=$(( (dow - $(date +%w) + 7) % 7 ))
-    local today_target_ts=$(date -d "$target_h:$target_m" +%s 2>/dev/null)
-    [[ $day_diff -eq 0 && $today_target_ts -lt $(date +%s) ]] && day_diff=7
-    date -d "$day_diff days $target_h:$target_m" +"%b %d, %H:%M" 2>/dev/null
-    return
-  fi
-  local today_ts=$(date -d "$target_h:$target_m" +%s 2>/dev/null || echo 0)
-  [[ $today_ts -eq 0 ]] && echo "Unsupported" && return
-  if [[ $today_ts -lt $(date +%s) ]]; then
-    date -d "tomorrow $target_h:$target_m" +"%b %d, %H:%M" 2>/dev/null
-  else
-    date -d "today $target_h:$target_m" +"%b %d, %H:%M" 2>/dev/null
-  fi
+cron_clock() {
+  python3 - "$@" <<'PYTHON'
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+import re
+import sys
+
+def field(text, low, high):
+    values = set()
+    for item in text.split(","):
+        match = re.fullmatch(r"(\*|[0-9]+(?:-[0-9]+)?)(?:/([0-9]+))?", item)
+        if not match:
+            raise ValueError()
+        span, step = match.groups()
+        if span == "*":
+            first, last = low, high
+        else:
+            first, _, end = span.partition("-")
+            first = int(first)
+            last = int(end) if end else (high if step else first)
+        step = int(step or 1)
+        if not low <= first <= last <= high or not 1 <= step <= high-low+1:
+            raise ValueError()
+        values.update(range(first, last+1, step))
+    return values
+
+try:
+    mode, expression, *args = sys.argv[1:]
+    if mode == "field":
+        field(expression, *map(int, args))
+        sys.exit(0)
+    parts = expression.split()
+    if len(parts) != 5:
+        raise ValueError()
+    minutes, hours, dom, months, dow = [field(v, *bounds) for v, bounds in
+        zip(parts, [(0,59),(0,23),(1,31),(1,12),(0,7)])]
+    zone = ZoneInfo(args[0]) if args and args[0] else None
+    now = datetime.now(timezone.utc)
+    local = now.astimezone(zone)
+    def matches(day):
+        weekday = day.isoweekday() % 7
+        w = weekday in dow or (weekday == 0 and 7 in dow)
+        d = day.day in dom
+        either = not parts[2].startswith("*") and not parts[4].startswith("*")
+        return day.month in months and ((d or w) if either else (d and w))
+    if mode == "match":
+        sys.exit(0 if matches(local) and local.hour in hours and local.minute in minutes else 1)
+    for offset in range(366*8):
+        day = local.date() + timedelta(days=offset)
+        if not matches(day):
+            continue
+        candidates = []
+        for hour in hours:
+            for minute in minutes:
+                wall = datetime(day.year,day.month,day.day,hour,minute)
+                for fold in (0,1):
+                    instant = wall.replace(tzinfo=zone,fold=fold).timestamp()
+                    if instant > now.timestamp() and datetime.fromtimestamp(instant,zone).replace(tzinfo=None) == wall:
+                        candidates.append(instant)
+        if candidates:
+            print(datetime.fromtimestamp(min(candidates),timezone.utc).astimezone(zone).strftime("%b %d, %H:%M %Z"))
+            break
+    else:
+        raise ValueError()
+except (KeyError, ValueError, OverflowError):
+    sys.exit(2)
+PYTHON
+}
+get_next_run() { cron_clock next "$1" "${2:-}"; }
+cron_read_user() {
+  local output
+  if output=$(LC_ALL=C crontab -l 2>&1); then printf '%s' "$output"; return 0; fi
+  [[ "$output" == "no crontab for $(id -un)" ]] || { error "Cannot read crontab: $output" >&2; return 1; }
+  return 0
 }
 list_cron_jobs() {
-  local filter cron i
-  filter="${1:-}"
-  i=1
-  cron=$((crontab -l 2>/dev/null;sed -n '/*/p' /etc/cron.d/*) || true)
-  if [[ -z "$cron" ]]; then
-    warn "No cron jobs found."
-    return 1
-  fi
-  unset cron_map
-  declare -g -A cron_map
+  local filter="${1:-}" mode="${2:-all}" tab line cmd schedule next i=0 row=0 file
+  if [[ "$mode" == user && $# -ge 3 ]]; then tab="$3"; else tab=$(cron_read_user) || return 1; fi
+  cron_map=()
+  local -a fields files=(user)
+  if [[ "$mode" == all ]]; then files+=(/etc/cron.d/*); fi
   printf "${blue}%s\n${reset}" \
     "┌─────┬────────────────────┬────────────────────────────────────────────────────────────────────────┬─────────────────────┐" \
     "│ ID  │ SCHEDULE           │ COMMAND / PATH                                                         │ NEXT ESTIMATED RUN  │" \
     "├─────┼────────────────────┼────────────────────────────────────────────────────────────────────────┼─────────────────────┤"
-  while IFS= read -r line; do
-    [[ -z "$line" || "$line" =~ ^# ]] && continue
-    if [[ -n "$filter" ]]; then
-      [[ "$line" != *"$filter"* ]] && continue
-    fi
-    local sched=$(echo "$line" | awk '{print $1,$2,$3,$4,$5}')
-    local cmd=$(sed -E 's/^[0-9/ *]+[ \t]+(TZ="[^"]*"[ \t]+)?(.*)/\2/' <<< "$line")
-    local next_est
-    [[ "$sched" == "@reboot" ]] && next_est="On Next Boot" || next_est=$(get_next_run "$sched")
-    [[ -z "$next_est" ]] && next_est="Unsupported"
-    draw_table_row "$i" "$sched" "$cmd" "$next_est"
-    cron_map[$i]="$line"
-    ((i++))
-  done <<< "$cron"
-  if [[ $i -eq 1 ]]; then
-    warn "No jobs matching '$filter' found."
-    return 1
-  fi
+  for file in "${files[@]}"; do
+    if [[ "$file" != user ]]; then [[ -f "$file" ]] || continue; tab=$(cat "$file") || return 1; fi
+    while IFS= read -r line; do
+      row=$((row+1))
+      [[ "$line" =~ ^[[:space:]]*([0-9*@]) && "$line" == *"$filter"* ]] || continue
+      read -r -a fields <<< "$line"
+      if [[ "${fields[0]}" == @* ]]; then schedule=${fields[0]}; else schedule="${fields[*]:0:5}"; fi
+      cmd=${line#*"$schedule"}
+      local zone=""
+      local pattern="/cron-clock[[:space:]]match[[:space:]]'([^']+)'[[:space:]]'([^']+)'"
+      if [[ "$line" =~ $pattern ]]; then
+        schedule=${BASH_REMATCH[1]}; zone=${BASH_REMATCH[2]}
+      fi
+      if [[ "$schedule" == @reboot ]]; then next="On Next Boot"; else next=$(get_next_run "$schedule" "$zone") || next="Unsupported"; fi
+      i=$((i+1))
+      cron_map[$i]=$row
+      draw_table_row "$i" "$schedule" "[$file] $cmd" "$next"
+    done <<< "$tab"
+  done
+  (( i > 0 ))
   echo -e "${blue}└─────┴────────────────────┴────────────────────────────────────────────────────────────────────────┴─────────────────────┘${reset}"
 }
 validate_cron_field() {
-  local val max field_name
-  val="$1"
-  max="$2"
-  field_name="$3"
-  if [[ ! "$val" =~ ^[0-9\*\/\,\-]+$ ]]; then
-    error "Invalid characters in $field_name."
-    return 1
-  fi
-  [[ "$val" == "*" ]] && return 0
-  if [[ "$val" =~ ^[0-9]+$ ]]; then
-    if (( val > max )); then
-      error "$field_name ($val) exceeds maximum ($max)."
-      return 1
-    fi
-  fi
-  return 0
+  local low=0
+  case "$3" in DOM|Month) low=1 ;; esac
+  cron_clock field "$1" "$low" "$2" || { error "Invalid $3 field: $1"; return 1; }
 }
 decrypt_cron() {
-  local days months time_str dow_str day_str month_str schedule tz_val val unit next run
-  schedule="$1"
-  tz_val="$2"
-  read -r min hour day month dow <<< "$schedule"
-  days=(Sunday Monday Tuesday Wednesday Thursday Friday Saturday Sunday)
-  months=("" January February March April May June July August September October November December)
-  translate_field() {
-    local val="$1"
-    local unit="$2"
-    if [[ "$val" == "*" ]]; then
-      echo "every $unit"
-    elif [[ "$val" =~ ^\*/([0-9]+)$ ]]; then
-      echo "every ${BASH_REMATCH[1]} ${unit}s"
-    elif [[ "$val" =~ , ]]; then
-      echo "at ${unit}s ${val}"
-    else
-      echo "$val"
-    fi
-  }
-  if [[ "$hour" =~ ^[0-9]+$ && "$min" =~ ^[0-9]+$ ]]; then
-    time_str=$(date -d "${hour}:${min}" +"%I:%M %p" 2>/dev/null || echo "${hour}:${min}")
-    local now_sec=$(date +%s)
-    local target_sec=$(date -d "$hour:$min" +%s 2>/dev/null)
-    if (( target_sec < now_sec )); then
-      next_run=$(date -d "tomorrow $hour:$min" +"%A, %B %d at %I:%M %p")
-    else
-      next_run=$(date -d "$hour:$min" +"%A, %B %d at %I:%M %p")
-    fi
-    success "${grey}Next scheduled run: ${yellow}${next_run}${reset} (${tz_val:-UTC}).${green}[SUCCESS]${reset}"
-  else
-    time_str="$(translate_field "$min" "minute") past $(translate_field "$hour" "hour")"
-  fi
-  if [[ "$dow" =~ ^[0-6]$ ]]; then
-    dow_str="${days[$dow]}"
-  else
-    dow_str="every day"
-  fi
-  if [[ "$day" =~ ^[0-9]+$ ]]; then
-    case "$day" in
-      1|21|31) suffix="st" ;;
-      2|22)    suffix="nd" ;;
-      3|23)    suffix="rd" ;;
-      *)       suffix="th" ;;
-    esac
-    day_str="the ${day}${suffix}"
-  else
-    day_str="every day of the month"
-  fi
-  if [[ "$month" =~ ^[0-9]+$ ]]; then
-    month_str="in ${months[$month]}"
-  else
-    month_str="every month"
-  fi
-  success "Cron job successfully installed${green} [SUCCESS]${reset}"
-  return
+  local next
+  next=$(get_next_run "$1" "$2") || next="Unavailable"
+  success "Cron job installed. Next scheduled run: $next"
 }
 select_timezone() {
   local check=${1:-0}
@@ -317,29 +280,41 @@ input_cron_schedule() {
   done
   final_cron_schedule="${cron_parts[*]}"
 }
-add_cron_job() {
+add_cron_job() (
+  exec 8>"/etc/one-click/cron.lock" || return 1
+  flock -x 8 || return 1
   local schedule tz cmd comment logfile current_cron existing_cron cron_cmd
   schedule="$1"
   tz="$2"
   cmd="$3"
   comment="$4"
   logfile="$5"
-  current_cron=$(crontab -l 2>/dev/null)
-  existing_cron=$(sed -n "\,# ${comment}$,p" <<< "$current_cron")
-  if [[ -n "$existing_cron" ]]; then
-    echo
-    warn "${yellow}CRON JOB EXISTS FOR: ${comment}${reset}"
-    echo
-    delete_cron_job "$comment"
+  local clock=/etc/one-click/cron-clock temp line answer replaced=0
+  [[ -f "/usr/share/zoneinfo/$tz" && "$tz" =~ ^[A-Za-z0-9_+/-]+$ && "$tz" != *..* ]] || return 1
+  get_next_run "$schedule" "$tz" >/dev/null || { error "Invalid schedule."; return 1; }
+  current_cron=$(cron_read_user) || return 1
+  local -a entries=()
+  while IFS= read -r line; do
+    if [[ "$line" == *" # $comment" ]]; then replaced=1; else entries+=("$line"); fi
+  done <<< "$current_cron"
+  if (( replaced )); then
+    read -rp "Replace the existing job for $comment? [y/N] " answer || return 1
+    [[ "${answer,,}" =~ ^(y|yes)$ ]] || return 0
   fi
-  cron_cmd="${schedule} TZ=\"${tz}\" ${cmd}"
-  [[ -n "$logfile" ]] && cron_cmd+=" >> \"$logfile\" 2>&1"
-  cron_cmd+=" # ${comment}"
-  info "Adding cron job: ${cyan}${cron_cmd}${reset}"
-  (echo "$current_cron"; echo "$cron_cmd") | crontab -
+  temp=$(mktemp "${clock}.XXXXXXXX") || return 1
+  { printf '%s\n' '#!/bin/bash'; declare -f cron_clock; printf '%s\n' 'cron_clock "$@"'; } > "$temp" &&
+    chmod 755 "$temp" && mv -Tf "$temp" "$clock" || { rm -f "$temp"; return 1; }
+  cron_cmd="* * * * * $clock match '$schedule' '$tz' && TZ='$tz' $cmd"
+  [[ -z "$logfile" ]] || cron_cmd+=" >> \"$logfile\" 2>&1"
+  [[ -n "$current_cron" ]] || entries=()
+  entries+=("$cron_cmd # $comment")
+  local latest
+  latest=$(cron_read_user) || return 1
+  [[ "$latest" == "$current_cron" ]] || { error "Crontab changed during selection."; return 1; }
+  printf '%s\n' "${entries[@]}" | crontab - || return 1
   decrypt_cron "$schedule" "$tz"
   sleep 2
-}
+)
 install_cron() {
   local set_flag set_menu profile
   set_flag="$1"
@@ -359,7 +334,6 @@ install_cron() {
   local logfile="/var/log/oneclick-cron.log"
   detect_cron_clashes "$final_cron_schedule"
   add_cron_job "$final_cron_schedule" "$user_tz" "$cmd" "$comment" "$logfile"
-  exec < /dev/tty
   return
 }
 install_wp_cron() {
@@ -377,7 +351,6 @@ install_wp_cron() {
   local logfile="/var/log/oneclick-cron.log"
   detect_cron_clashes "$final_cron_schedule"
   add_cron_job "$final_cron_schedule" "$user_tz" "$cmd" "$comment" "$logfile"
-  exec < /dev/tty
   return
 }
 install_my_cron() {
@@ -401,31 +374,37 @@ install_my_cron() {
   detect_cron_clashes "$final_cron_schedule"
   add_cron_job "$final_cron_schedule" "$user_tz" "$user_cmd" "$comment" "$logfile"
 }
-delete_cron_job() {
+delete_cron_job() (
+  exec 8>"/etc/one-click/cron.lock" || return 1
+  flock -x 8 || return 1
   local filter="${1:-}"
   local cron new_cron choice
-  cron=$(crontab -l 2>/dev/null)
-  [[ -z "$cron" ]] && { warn "No cron jobs to delete."; return; }
-  list_cron_jobs "$filter" || return 1
-  echo
-  read -rp "${cyan}[USER]${reset} Enter job number(s) to delete (or Enter to cancel): " choice
-  [[ -z "$choice" ]] && return
-  new_cron="$cron"
+  cron=$(cron_read_user) || return 1
+  list_cron_jobs "$filter" user "$cron" || return 1
+  read -rp "Enter user job numbers to delete (Enter cancels): " choice || return 1
+  [[ -n "$choice" ]] || return 0
+  local idx line row=0
+  local -A removed=()
   for idx in $choice; do
-    if [[ -n "${cron_map[$idx]}" ]]; then
-      new_cron=$(echo "$new_cron" | grep -vF "${cron_map[$idx]}")
-      success "Removed cron job #$idx"
-    else
-      warn "Invalid selection: $idx"
-    fi
+    [[ "$idx" =~ ^[1-9][0-9]*$ && -n "${cron_map[$idx]:-}" ]] || { error "Invalid selection: $idx"; return 1; }
+    removed[${cron_map[$idx]}]=1
   done
-  echo "$new_cron" | crontab -
-}
+  local latest
+  latest=$(cron_read_user) || return 1
+  [[ "$latest" == "$cron" ]] || { error "Crontab changed during selection."; return 1; }
+  { while IFS= read -r line; do
+      row=$((row+1))
+      if [[ ! ${removed[$row]:-} ]]; then printf '%s\n' "$line"; fi
+    done <<< "$cron"
+  } | crontab - || return 1
+  success "Selected user jobs removed."
+
+)
 cron_menu() {
   header_notice "$cron_title"
   while true; do
     clear
-    echo "${red}[${yellow}CRON MANAGEMENT${red}]${reset}" \
+    echo "${red}[${yellow}CRON MANAGEMENT${red}]${reset}"
     printf "${yellow}[${green}ONE-CLICK${yellow}]${reset} %s\n" \
       "[1]. Add a cron job (custom command)" \
       "[2]. View cron jobs" \
