@@ -10,7 +10,7 @@
 # grub + initramfs need *************************** reinstall OS' over network #
 # reinitalization after a migration.| *https://github.com/bin456789/reinstall* #
 # ========================== #================================================ #
-# === Build: Jan 2026 === # === Updated: Oct 2026 == # === Version#: 1.0.0 === #
+# === Build: Jan 2026 === # === Updated: Dec 2026 == # === Version#: 1.0.0 === #
 # ====== One-Click ====== #
 # ==== Network Repair ====
 # One-Click Network Repair. This module is sourced by the existing parent script.
@@ -145,7 +145,8 @@ net_latest_set() {
   printf '%s\n' "$target"
 }
 net_publish_set() {
-  local root="$1" set="$2" link="$root/.latest.$$"
+  local root="$1" set="$2" link
+  link="$root/.latest.$BASHPID"
   ln -s -- "sets/$(basename -- "$set")" "$link" || return 1
   mv -Tf -- "$link" "$root/latest" || { rm -f -- "$link"; return 1; }
 }
@@ -157,12 +158,13 @@ backup_all_configs() (
     /etc/sysctl.conf /etc/sysctl.d
     /etc/NetworkManager
     /etc/network /etc/netplan /etc/sysconfig/network /etc/sysconfig/network-scripts
-    /etc/iptables /etc/nftables.conf /etc/nftables.d /etc/sysconfig/nftables.conf
+    /etc/iptables /etc/sysconfig/iptables /etc/sysconfig/ip6tables /etc/nftables.conf /etc/nftables.d /etc/sysconfig/nftables.conf
     /etc/systemd/resolved.conf /etc/systemd/network /etc/ufw /etc/firewalld
   )
   net_repair_init || return 1
   root="$backup_dir"
-  id="$(net_id)-$$"
+  id="${1:-$(net_id)-$$}"
+  [[ "$id" =~ ^[0-9TZ-]+$ ]] || return 1
   new="$root/sets/$id"
   mkdir -m 700 -p -- "$new/data" || return 1
   : > "$new/manifest.tsv" || return 1
@@ -300,12 +302,45 @@ net_restore_copy_set() {
   done < "$set/manifest.tsv"
   (( failed == 0 ))
 }
-net_restore_snapfiles() {
-  local set="$1" component rel
-  while IFS=$'\t' read -r component rel; do
-    net_validate_archive "$set/$rel" || return 1
-    tar -xzf "$set/$rel" -C / || return 1
-  done < "$set/manifest.tsv"
+net_prepare_restore() {
+  local source="$1" kind="$2" work="$3" component rel path destination parent
+  local tree="$source/data"
+  if [[ "$kind" == snapshot ]]; then
+    tree="$work/tree"
+    mkdir -p "$tree" || return 1
+    while IFS=$'\t' read -r component rel; do
+      tar -xzf "$source/$rel" -C "$tree" || return 1
+    done < "$source/manifest.tsv"
+  fi
+  find "$tree/etc" -depth -mindepth 1 -print0 > "$work/incoming" || return 1
+  : > "$work/absent" || return 1
+  while IFS= read -r -d '' path; do
+    destination=${path#"$tree"}
+    parent=${destination%/*}
+    while [[ "$parent" != /etc ]]; do
+      [[ ! -L "$parent" ]] || { net_fail "Restore parent is a symbolic link: $parent"; return 1; }
+      parent=${parent%/*}
+    done
+    if [[ ! -e "$destination" && ! -L "$destination" ]]; then
+      printf '%s\0' "$destination" >> "$work/absent" || return 1
+    elif [[ -d "$path" && ! -L "$path" ]]; then
+      [[ -d "$destination" && ! -L "$destination" ]] || return 1
+    elif [[ -d "$destination" && ! -L "$destination" ]]; then
+      return 1
+    fi
+  done < "$work/incoming"
+}
+net_undo_restore() {
+  local set="$1" work="$2" path failed=0
+  while IFS= read -r -d '' path; do
+    if [[ -d "$path" && ! -L "$path" ]]; then
+      rmdir -- "$path" || failed=1
+    else
+      rm -f -- "$path" || failed=1
+    fi
+  done < "$work/absent"
+  net_restore_copy_set "$set" || failed=1
+  ((failed == 0))
 }
 net_apply_services() {
   local manager choice
@@ -356,27 +391,36 @@ restore_backup() (
   net_warn "Restoring $source_kind from $source_set writes to /etc. No services will restart automatically."
   net_yes 'Restore these configuration files?' || return 0
   # Independent safety copy, even when offline, before touching /etc.
-  backup_all_configs || { net_fail 'Safety backup failed; restore not started'; return 1; }
-  rollback_set="$(net_latest_set "$backup_dir")" || return 1
+  local work id
+  exec 8>"$net_repair_root/restore.lock" || return 1
+  flock -n 8 || { net_fail 'Another network restore is active.'; return 1; }
+  id="$(net_id)-$BASHPID"
+  backup_all_configs "$id" || { net_fail 'Safety backup failed; restore not started'; return 1; }
+  rollback_set="$backup_dir/sets/$id"
+  net_validate_set "$rollback_set" || return 1
+  work=$(mktemp -d "$net_repair_root/.restore.XXXXXXXX") || return 1
+  trap 'rm -rf -- "$work"' EXIT
+  net_prepare_restore "$source_set" "$source_kind" "$work" || return 1
+  local status=0
   if [[ "$source_kind" == config ]]; then
-    if ! net_restore_copy_set "$source_set"; then
-      net_fail "Restore failed. Attempting local configuration rollback using $rollback_set"
-      net_restore_copy_set "$rollback_set" || net_fail 'Rollback incomplete. Console recovery may be required.'
-      return 1
-    fi
+    net_restore_copy_set "$source_set" || status=1
   else
-    if ! net_restore_snapfiles "$source_set"; then
-      net_fail "Snapshot restore failed. Attempting local configuration rollback using $rollback_set"
-      net_restore_copy_set "$rollback_set" || net_fail 'Rollback incomplete. Console recovery may be required.'
-      return 1
-    fi
+    local component rel
+    while IFS=$'\t' read -r component rel; do
+      tar -xzf "$source_set/$rel" -C / || { status=1; break; }
+    done < "$source_set/manifest.tsv"
+  fi
+  if ((status)); then
+    net_fail "Restore failed. Rolling back with $rollback_set"
+    net_undo_restore "$rollback_set" "$work" || net_fail 'Rollback incomplete. Console recovery required.'
+    return 1
   fi
   net_note "Restored configuration files. Safety backup: $rollback_set"
   # Runtime firewall state deliberately NOT replayed. A snapshot is not a firewall activation plan.
   net_warn 'Runtime firewall snapshots are diagnostic only; no live firewall changes were applied.'
   if ! net_apply_services; then
     net_fail 'Selected manager failed to apply. Restoring pre-operation config files.'
-    net_restore_copy_set "$rollback_set" || net_fail 'Rollback failed. Local console recovery required.'
+    net_undo_restore "$rollback_set" "$work" || net_fail 'Rollback failed. Local console recovery required.'
     net_warn 'Active daemon state might still differ from files on disk; no further restart attempted.'
     return 1
   fi
