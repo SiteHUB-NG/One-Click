@@ -10,7 +10,7 @@
 # grub + initramfs need *************************** reinstall OS' over network #
 # reinitalization after a migration.| *https://github.com/bin456789/reinstall* #
 # ============================================================================ #
-# === Build: Jan 2026 === # === Updated: Aug 2026 == # == Version#: 1.0.0 ==== #
+# === Build: Jan 2026 === # === Updated: Dec 2026 == # == Version#: 1.0.0 ==== #
 # ====== One-Click ====== #
 # ==== Initialization ====
 # ==== CONFIGURABLE CONFIGURATIONS ====
@@ -358,7 +358,7 @@ if ip link show br0 &> /dev/null; then
 fi
 sys_ip=$(awk '$1 == "inet" {split($2,arr,"/"); print arr[1]}' <(ip a s "$nic"))
 updated="June 2026"
-version="1.2.3"
+version="1.3.0"
 priv1="-----END PRIVATE KEY-----"
 service_name="resumable-rsync-$(date +%s)"
 service_file="/etc/systemd/system/${service_name}.service"
@@ -632,7 +632,7 @@ load_wordpress() {
   # ==== Alt Mirror ====
   #local bacup_url="https://as214354.network/wordpress.sh"
   local cache_file="${cache_dir}/wordpress.sh"
-  collect_sysinfo
+  collect_sysinfo local-only
   load_body "$url" "$backup_url" "$cache_dir" "$cache_file"
 }
 # ==== Boot Recovery ====
@@ -3374,142 +3374,141 @@ if [[ $# -gt 0 ]]; then
       ;;
     -u|--uninstall)
       if command -v one-click >/dev/null 2>&1; then
-        keep_file="$(mktemp)"
-        remove_file="$(mktemp)"
-        catch() {
-          rm -f "$keep_file" "$remove_file"
-        }
-        trap catch EXIT
-        state_dir="${base}/state"
         warn "This will completely remove One-Click and all related files."
         read -rp "${cyan}Are you sure? ${yellow}[y|n]:${reset} " uninstall_confirm
-        uninstall_confirm=${uninstall_confirm,,}
-        if [[ "$uninstall_confirm" == "y" || "$uninstall_confirm" == "yes" ]]; then
-		  if [[ -d "$base/wordpress || -d "$base/sites || -d "$base/apps || -d "$base/nextcloud ]]; then
-            warn "Migrating sites and apps to /var/www. Please manually delete if data is no longer needed"
-            rsync -a "$base/wordpress/" /var/www/ || true
-            rsync -a "$base/sites/" /var/www/ || true
-            rsync -a "$base/apps/nodejs/" /var/www/ || true
-			rsync -a "$base/nextcloud/" /var/www/ || true
-            warn "Reinstating default webserver configs"
-            if [[ -d /etc/nginx ]]; then
-              if mv -f /etc/nginx/nginx.conf.one-click.bak /etc/nginx/nginx.conf &> /dev/null; then
-                info "Nginx default conf restored"
-              else
-                error "Default conf file has been moved! Please manually replace"
-              fi
-            elif [[ -d /etc/apache2 ]]; then
-              if mv -f /etc/apache2/apache2.conf.one-click.bak /etc/apache2/apache2.conf &> /dev/null; then
-                info "Nginx default conf restored"
-              else
-                ip=
-                error "Default conf file has been moved! Please manually replace"
-              fi
-            elif [[ -d /etc/httpd ]]; then
-              if mv -f /etc/httpd/httpd.conf.one-click.bak /etc/httpd/httpd.conf &> /dev/null; then
-                info "Nginx default conf restored"
-              else
-                error "Default conf file has been moved! Please manually replace"
-              fi
-            fi
-		  else
-		    info "No sites or apps found!"
-		  fi
-		  info "Backing up and removing wireguard configurations"
-		  if [[ -f /etc/wireguard/one-click.conf ]];  then
-		    mv -f /etc/wireguard/one-click.conf /etc/wireguard/one-click.conf_uninstalled
-		    mv -f /etc/wireguard/oc_private.key /etc/wireguard/oc_private.key_uninstalled
-		    mv -f /etc/wireguard/oc_public.key /etc/wireguard/oc_public.key_uninstalled
-          fi
-          info "Loading protected paths from state files."
-          find "$state_dir" -type f | while read -r state; do
-            while read -r line; do
-              [[ -z "$line" ]] && continue
-              for token in $line; do
-                if [[ "$token" == /* ]]; then
-                  add_keep_path "$token" "$keep_file"
-                fi
-              done
-            done < "$state"
+        case "${uninstall_confirm,,}" in y|yes) ;; *) die "Uninstall aborted." ;; esac
+        work_dir=$(mktemp -d)
+        trap 'rm -rf -- "$work_dir"' EXIT
+        state_dir="$base/state"
+        [[ -d "$state_dir" ]] || die "Installation state is missing: $state_dir"
+        declare -A protected=() managed_vhosts=()
+        for state in "$state_dir"/*.state; do
+          [[ -f "$state" ]] || continue
+          while IFS= read -r line; do
+            case "$state" in
+              */nginx.state|*/apache2.state|*/httpd.state)
+                [[ "$line" != *"  -" ]] || continue
+                [[ "$line" =~ ^[[:xdigit:]]{64}[[:space:]][[:space:]](/.*)$ ]] ||
+                  die "Cannot safely interpret a web configuration path in $state"
+                protected["${BASH_REMATCH[1]}"]=1
+                ;;
+              */systemd_paths.state)
+                [[ -z "$line" ]] || protected["/etc/systemd/system/$line"]=1
+                ;;
+              *)
+                read -ra fields <<< "$line"
+                for field in "${fields[@]}"; do
+                  [[ "$field" != /* ]] || protected["$field"]=1
+                done
+                ;;
+            esac
+          done < "$state"
+        done
+        site_dirs=()
+        for source_dir in "$base/wordpress" "$base/sites" "$base/apps/nodejs" "$base/nextcloud"; do
+          [[ -d "$source_dir" ]] || continue
+          site_dirs+=("$source_dir")
+          find "$source_dir" -mindepth 2 -maxdepth 2 -type f -name meta.conf -print0 > "$work_dir/metadata"
+          while IFS= read -r -d '' meta; do
+            while IFS= read -r line; do
+              [[ "$line" == VHOST=/* ]] && managed_vhosts["${line#VHOST=}"]=1
+            done < "$meta"
+          done < "$work_dir/metadata"
+        done
+        web_config=""
+        if (( ${#site_dirs[@]} )); then
+          for conf in /etc/nginx/nginx.conf /etc/apache2/apache2.conf /etc/httpd/conf/httpd.conf; do
+            case "$conf" in
+              /etc/httpd/*) web_dir=/etc/httpd ;;
+              *) web_dir=${conf%/*} ;;
+            esac
+            if [[ -d "$web_dir" ]]; then web_config="$conf"; break; fi
           done
-          add_keep_path "$base" "$keep_file"
-          add_keep_path "$state_dir" "$keep_file"
-          sort -u "$keep_file" -o "$keep_file"
-          info "Protected paths loaded: $(wc -l < "$keep_file")"
-          echo "Scanning One-Click managed areas."
-          scan_paths=(
-            "/etc"
-            "/var"
-            "/run"
-            "/opt"
-            "/srv"
-          )
-          for root in "${scan_paths[@]}"; do
-            [[ ! -d "$root" ]] && continue
-            find "$root" \( \
-              -iname '*one-click*' -o \
-              -path '/etc/nginx/sites-enabled/*' -o \
-              -path '/etc/nginx/conf.d/*' -o \
-              -path '/etc/apache2/sites-enabled/*' -o \
-              -path '/etc/httpd/conf.d/*' \
-            \) 2>/dev/null >> "$remove_file"
-          done
-          sort -u "$remove_file" -o "$remove_file"
-          info "Filtering protected entries."
-          filtered="$(mktemp)"
-          trap 'rm -f "$filtered"' EXIT
-          while read -r path; do
-            keep=0
-            while read -r protected; do
-              if [[ "$path" == "$protected" ]]; then
-                keep=1
-                break
-              fi
-            done < "$keep_file"
-            if [[ $keep -eq 0 ]]; then
-              printf "${magenta}[DELETE?]${green} %s\n" "$path" >> "$filtered"
-            fi
-          done < "$remove_file"
-          sort -u "$filtered" -o "$filtered"
-          printf '%s\n' \
-            "${magenta}=================================================" \
-            "${orange}[PREVIEW] ${yellow}Paths scheduled for removal" \
-            "${magenta}=================================================${reset}"
-          cat "$filtered"
-          echo
-          read -rp "${cyan}[USER]${reset} Proceed with deletion? (y|n): " confirm
-          confirm="${confirm,,}"
-          if [[ "$confirm" != "y" && "$confirm" != "yes" ]]; then
-            error "Aborted."
-          exit 0
         fi
-        warn "Removing unmanaged One-Click artifacts."
-        while read -r target; do
-          [[ -z "$target" ]] && continue
-            if [[ -e "$target" ]]; then
-              echo "[REMOVE] $target"
-              rm -rf --one-file-system "$target"
-            fi
-          done < "$filtered"
-          warn "Removing IDS Scanner"
-          python3 /var/cache/one-click/scanner.py --uninstall
-          warn "Removing One-Click owned files and directories"
-          if [[ -d "/usr/share/bash-completion/bash_completion.d" ]]; then
-            rm -rf "$base" "$manpage" "$tab_complete" "/var/cache/one-click" "$(command -v one-click)"
-          elif [[ -d "/usr/share/bash-completion/completions/" ]]; then
-            rm -rf "$base" "$manpage" "$tab_complete2" "/var/cache/one-click" /etc/nginx/one-click "$(command -v one-click)"
-          fi
-          rm -rf "$base" "$manpage" "${tab_complete:-${tab_complete2:-}}" "/var/cache/one-click" "$(command -v one-click)"
-          find /etc /var /run -type f -name '*one-click*' | while read line; do
-            rm -f "$line"
+        wg_files=()
+        if [[ -f /etc/wireguard/one-click.conf || -f /etc/wireguard/one-click.conf_uninstalled ]]; then
+          for file in /etc/wireguard/{one-click.conf,oc_private.key,oc_public.key}; do
+            [[ -f "$file" ]] || continue
+            [[ ! -e "${file}_uninstalled" && ! -L "${file}_uninstalled" ]] ||
+              die "WireGuard backup already exists: ${file}_uninstalled"
+            wg_files+=("$file")
           done
-          success "One-Click has been uninstalled."
-          complete -r one-click
-          unset -f _one-click
-          exit 0
-        else
-          die "Uninstall aborted."
         fi
+        protected[/var/www]=1
+        for file in /etc/wireguard/{one-click.conf,oc_private.key,oc_public.key}; do
+          protected["$file"]=1
+          protected["${file}_uninstalled"]=1
+        done
+        if [[ -n "$web_config" ]]; then
+          protected["$web_config"]=1
+          protected["$web_config.one-click.bak"]=1
+        fi
+        declare -A protected_parent=()
+        for file in "${!protected[@]}"; do
+          while [[ "${file%/*}" == /* ]]; do
+            file=${file%/*}
+            protected_parent["$file"]=1
+          done
+        done
+        owned=("$base" "$manpage" "$cache_dir" "$(command -v one-click)")
+        if [[ -d /usr/share/bash-completion/bash_completion.d ]]; then
+          owned+=("$tab_complete")
+        elif [[ -d /usr/share/bash-completion/completions/ ]]; then
+          owned+=("$tab_complete2" /etc/nginx/one-click)
+        fi
+        scan_paths=()
+        for root in /etc /var /run /opt /srv; do
+          [[ ! -d "$root" ]] || scan_paths+=("$root")
+        done
+        find "${scan_paths[@]}" \( -path /var/www -o -path "$base" -o -path "$cache_dir" \) -prune -o \
+          \( -iname '*one-click*' -o -path '/etc/nginx/sites-enabled/*' -o \
+             -path '/etc/nginx/conf.d/*' -o -path '/etc/apache2/sites-enabled/*' -o \
+             -path '/etc/httpd/conf.d/*' \) -print0 > "$work_dir/candidates"
+        while IFS= read -r -d '' file; do
+          resolved=$(realpath -m -- "$file")
+          [[ ! ${protected["$file"]+yes} && ! ${protected["$resolved"]+yes} &&
+             ! ${protected_parent["$file"]+yes} ]] || continue
+          case "$file" in
+            /etc/nginx/sites-enabled/*|/etc/nginx/conf.d/*|/etc/apache2/sites-enabled/*|/etc/httpd/conf.d/*)
+              [[ ${managed_vhosts["$file"]+yes} || ${managed_vhosts["$resolved"]+yes} ]] || continue
+              ;;
+          esac
+          owned+=("$file")
+        done < "$work_dir/candidates"
+        printf '%s\0' "${owned[@]}" | sort -zu > "$work_dir/removals"
+        printf '%s\n' "Uninstall preview"
+        for source_dir in "${site_dirs[@]}"; do printf '  Preserve %q/ in /var/www/\n' "$source_dir"; done
+        if [[ -n "$web_config" ]]; then
+          printf '  Restore %q from %q if available\n' "$web_config" "$web_config.one-click.bak"
+        fi
+        for file in "${wg_files[@]}"; do printf '  Move %q to %q\n' "$file" "${file}_uninstalled"; done
+        printf '%s\n' "  Disable IDS scanner automation"
+        while IFS= read -r -d '' target; do printf '  Remove %q\n' "$target"; done < "$work_dir/removals"
+        read -rp "${cyan}[USER]${reset} Proceed with deletion? (y|n): " confirm
+        case "${confirm,,}" in y|yes) ;; *) echo "Aborted."; exit 0 ;; esac
+        for source_dir in "${site_dirs[@]}"; do
+          rsync -a --ignore-existing -- "$source_dir/" /var/www/ ||
+            die "Could not preserve $source_dir in /var/www. Source retained."
+        done
+        for source_dir in "${site_dirs[@]}"; do
+          differences=$(rsync -rlDcn --itemize-changes -- "$source_dir/" /var/www/) ||
+            die "Could not verify $source_dir in /var/www. Source retained."
+          [[ -z "$differences" ]] || die "Contents differ in /var/www for $source_dir. Source retained."
+        done
+        if [[ -n "$web_config" ]]; then
+          if [[ -f "$web_config.one-click.bak" ]]; then
+            mv -f -- "$web_config.one-click.bak" "$web_config"
+          else
+            warn "Default config backup missing. Please check $web_config manually."
+          fi
+        fi
+        for file in "${wg_files[@]}"; do mv -- "$file" "${file}_uninstalled"; done
+        python3 /var/cache/one-click/scanner.py --uninstall
+        while IFS= read -r -d '' target; do
+          rm -rf --one-file-system -- "$target"
+        done < "$work_dir/removals"
+        printf '%s\n' "One-Click has been uninstalled."
+        exit 0
       fi
       ;;
     -backup)
