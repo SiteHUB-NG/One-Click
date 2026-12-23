@@ -10,7 +10,7 @@
 # grub + initramfs need *************************** reinstall OS' over network #
 # reinitalization after a migration.| *https://github.com/bin456789/reinstall* #
 # ============================================================================ #
-# === Build: Jan 2026 === # === Updated: Oct 2026 == # == Version#: 1.2.0 ==== #
+# === Build: Jan 2026 === # === Updated: Dec 2026 == # == Version#: 1.2.0 ==== #
 # ====== One-Click ====== #
 if [[ -f "$log_dir" ]]; then
   mkdir -p "${log_dir:-}"
@@ -31,7 +31,7 @@ build_vars() {
   sys_ipv6=$(awk '/inet6/ && $NF=="global" || $(NF-1)=="global" {split($2,arr,"/");print arr[1]}' <(ip -6 a s "$nic") | head -1)
   ipv6_gw="$(awk '$1=="default" {print $3}' <(ip -6 r))"
   path="$(realpath "$0")"
-  os_ping_cmd="$(ping -c2 -W2 8.8.8.8 2>/dev/null || ping -c2 -W2 2606:4700:4700::1111)"
+  os_ping_cmd="$(ping -c2 -W2 8.8.8.8 2>/dev/null || ping -c2 -W2 2606:4700:4700::1111 2>/dev/null || true)"
   net_config="/root/migration_network_config.sh"
   wg_file="/etc/wireguard/wg0.conf"
   net_repair="/etc/systemd/system/net-reconfigure.service"
@@ -211,7 +211,14 @@ collect_sysinfo() {
   whois_ip="$(sed -En '/inet /{s,^[^/]* ([^/]*).*,\1,p}' <(ip a s "$nic"))"
   whois_ipv6=$(sed -En '/inet6.*global/{s,^[^/]* ([^/]*/[0-9]+).*,\1,p}' <(ip a s "$nic"))
   sys_ip="$(awk '$1 == "inet" {split($2,arr,"/"); print arr[1]}' <(ip a s "$nic"))"
-  if [[ -n "$sys_ip" ]]; then
+  if [[ "${1:-}" == local-only ]]; then
+    api_response=''
+    api_response2=''
+    ip_upstream=''
+    ip_country=''
+    ip_asn=''
+    location=''
+  elif [[ -n "$sys_ip" ]]; then
     api_response=$(curl -sL https://ipinfo.io/${whois_ip}/json || true)
     api_response2=$(curl -sL https://ip-api.com/json/${whois_ip} || true)
     ip_upstream="$(jq -r '.org' <<< $api_response)"
@@ -223,14 +230,16 @@ collect_sysinfo() {
     ip_country="$(jq -r '.network.autonomous_system.country' <<< $api_response)"
     ip_asn="$(jq -r '.network.autonomous_system.asn' <<< $api_response)"
   fi
-  sys_gw="$(awk '$1 == "default" {print $3}' <(ip r &> /dev/null)|head -1)"
+  sys_gw="$(awk '$1 == "default" && $2 == "via" {print $3; exit}' <(ip -4 route show default 2>/dev/null))"
   drive_cap="$(awk 'NR==2' <(lsblk -o size))"
   ns=($(awk '$1 !~ "#" && /nameserver/ {print $2}' /etc/resolv.conf ))
   cpu_model="$(lscpu | awk -F: '/^Model name/ {print $2}' | sed 's/^ *//')"
   cpu="$(nproc)"
   cpu_cores=$(nproc)
   freq=$(awk -F: '/cpu MHz/ {freq=$2} END {print freq " MHz"}' /proc/cpuinfo | sed 's/^[ \t]*//')
-  location=$(jq -r '.region' <<< $api_response)
+  if [[ "${1:-}" != local-only ]]; then
+    location=$(jq -r '.region' <<< $api_response)
+  fi
   magenta=$(tput setaf 5)
   country="$ip_country"
   uptime=$(sed 's/up //' <(uptime -p))
@@ -2068,46 +2077,7 @@ EOF
 EOF
 
   # ==== SSH Key Rotation ====
-  cat > "$fleet_root/playbooks/key_rotation.yml" <<'EOF'
-# Written by Chike Egbuna for One-Click ToolBox
----
-- hosts: all
-  become: true
-  gather_facts: false
-  ignore_unreachable: true
-  tasks:
-    - name: Stage new public key into Authorized Keys layer
-      authorized_key:
-        user: oneclick
-        state: present
-        key: "{{ new_pub_key }}"
-      when: rotation_phase == "stage"
-
-    - name: Push down full-mesh matching private key identity
-      copy:
-        content: "{{ new_priv_key }}\n"
-        dest: /home/oneclick/.ssh/id_ed25519
-        owner: oneclick
-        group: oneclick
-        mode: '0600'
-      when: rotation_phase == "stage"
-
-    - name: Push down matching mesh public key identifier mapping
-      copy:
-        content: "{{ new_pub_key }}\n"
-        dest: /home/oneclick/.ssh/id_ed25519.pub
-        owner: oneclick
-        group: oneclick
-        mode: '0644'
-      when: rotation_phase == "stage"
-
-    - name: Purge specific old key record without dropping other active users
-      authorized_key:
-        user: oneclick
-        state: absent
-        key: "{{ old_pub_key }}"
-      when: rotation_phase == "purge"
-EOF
+  fleet_write_key_rotation || return 1
   # ==== WEBSITE MIGRATIONS ====
   cat > "$fleet_root/playbooks/restore_db_loop.yml" <<'EOF'
 # Written by Chike Egbuna for One-Click ToolBox
@@ -3504,26 +3474,8 @@ EOF
       local port_pool_file="/etc/one-click/virtualization/ports_pool.txt"
       local remote_env_file=/tmp/env_file
       mkdir -p "$(dirname "$port_pool_file")"
-      if [ ! -f "$port_pool_file" ]; then
-        info "Initializing port pool file."
-        seq 51821 80000 > "$port_pool_file"
-        touch "$port_state_file"
-      fi
-      local wg_peer_port=""
-      while IFS= read -r wg_port; do
-        sed -i "1d" "$port_pool_file" || true
-        if ss -tuln | grep -q ":${wg_port}\b"; then
-          continue
-        fi
-        if iptables -t nat -S | grep -q "dport ${wg_port}\b"; then
-          continue
-        fi
-        if grep -q "${wg_port}" "$port_state_file" 2>/dev/null; then
-          continue
-        fi
-        wg_peer_port="$wg_port"
-        break
-      done < "$port_pool_file"
+      local wg_peer_port
+      wg_peer_port=$(reserve_fleet_port "$hv_node_name") || return 1
       local hv_resolved_public_ip
       hv_resolved_public_ip="${ip}"
       export WG_HIDE_KEYS=never
@@ -3894,6 +3846,48 @@ dns_bind_zone_file() {
   echo "/etc/bind/zones/db.$1"
 }
 #========= END BRIDGE ==========
+fleet_write_key_rotation() {
+  cat > "$fleet_root/playbooks/key_rotation.yml" <<'EOF'
+# Written by Chike Egbuna for One-Click ToolBox
+---
+- hosts: all
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Stage new public key into Authorized Keys layer
+      authorized_key:
+        user: oneclick
+        state: present
+        key: "{{ new_pub_key }}"
+      when: rotation_phase == "stage"
+
+    - name: Push down full-mesh matching private key identity
+      copy:
+        src: "{{ staged_key_path }}"
+        dest: /home/oneclick/.ssh/id_ed25519
+        owner: oneclick
+        group: oneclick
+        mode: '0600'
+      when: rotation_phase == "stage"
+
+    - name: Push down matching mesh public key identifier mapping
+      copy:
+        content: "{{ new_pub_key }}\n"
+        dest: /home/oneclick/.ssh/id_ed25519.pub
+        owner: oneclick
+        group: oneclick
+        mode: '0644'
+      when: rotation_phase == "stage"
+
+    - name: Purge specific old key record without dropping other active users
+      authorized_key:
+        user: oneclick
+        state: absent
+        key: "{{ old_pub_key }}"
+      when: rotation_phase == "purge"
+EOF
+}
 fleet_update_keys() {
   . "$fleet_root/controller.env"
   build_vars
@@ -3901,7 +3895,7 @@ fleet_update_keys() {
     warn "Only the controller can update cluster keys."
     return 1
   fi
-  fleet_init
+  fleet_init || return 1
   local key_dir="$fleet_root/keys"
   local current_key="$key_dir/id_ed25519"
   local backup_key="$key_dir/id_ed25519.old"
@@ -3910,80 +3904,31 @@ fleet_update_keys() {
     error "No active SSH key found at $current_key to rotate from."
     return 1
   fi
-  printf "${green}[localhost ${magenta}1/${blue}4${green}]${reset} %s\n" "Generating fresh staging full-mesh keypair."
-  rm -f "$stage_key" "${stage_key}.pub"
-  ssh-keygen -t ed25519 -N "" -f "$stage_key" | sed -Eun '/The key fingerprint is:/{:a;n;p;ba}'
-  local old_pub new_pub new_priv
-  old_pub=$(cat "${current_key}.pub")
-  new_pub=$(cat "${stage_key}.pub")
-  new_priv=$(cat "${stage_key}")
-  printf "${green}[localhost ${magenta}2/${blue}4${green}]${reset} %s\n" "Authorizing new key across remote fleet cluster."
-  (ANSIBLE_HOST_KEY_CHECKING=False \
-    ANSIBLE_SSH_TIMEOUT=3 \
-    ANSIBLE_GATHERING=explicit \
-    ANSIBLE_SSH_ARGS='-C -o IdentityFile=/home/oneclick/.ssh/id_ed25519 -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519' \
-	ansible-playbook \
-    -i "$fleet_root/inventory.yml" \
-    -u oneclick --become \
-    "$fleet_root/playbooks/key_rotation.yml" \
-    -e "rotation_phase=stage" \
-    -e "new_pub_key='$new_pub'" \
-    -e "new_priv_key='$new_priv'" 2> /dev/null | \
-      sed -En "
-        /PLAY RECAP/ {
-          :a;
-          n;
-          s/^([[:alnum:]]+)[ \t]+/[\1] /;
-          /ok=[1-9]/I{s/[^:]*|ok=[1-9]/${green}&${reset}/g};
-          /(unreachable|failed)=[1-9]/I{s/[^:]*|(unreachable|failed)=[1-9]/${red}&${reset}/g};
-          s/changed=[1-9]/${orange}&${reset}/;
-          s/skipped=[1-9]/${blue}&${reset}/;
-          s/rescued=[1-9]/${magenta}&${reset}/;
-          p;
-          ba
-        }
-      " ) || {
-      error "Key staging failed! Aborting rotation to prevent lockouts."
-      rm -f "$stage_key" "${stage_key}.pub"
-      return 1
-    }
-  printf "${green}[localhost ${magenta}3/${blue}4${green}]${reset} %s\n" "Promoting staging keys to primary on controller."
-  cp "$current_key" "$backup_key"
-  cp "${current_key}.pub" "${backup_key}.pub"
-  mv "$stage_key" "$current_key"
-  mv "${stage_key}.pub" "${current_key}.pub"
-  chmod 600 "$current_key"
-  chmod 644 "${current_key}.pub"
-  printf "${green}[localhost ${magenta}4/${blue}4${green}]${reset} %s\n" "Safely purging old stale cluster keys from remote nodes."
-  (ANSIBLE_HOST_KEY_CHECKING=False \
-    ANSIBLE_SSH_TIMEOUT=3 \
-    ANSIBLE_GATHERING=explicit \
-    ANSIBLE_SSH_ARGS='-C -o IdentityFile=/home/oneclick/.ssh/id_ed25519 -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519' \
-	ansible-playbook \
-    -i "$fleet_root/inventory.yml" \
-    -u oneclick --become \
-    "$fleet_root/playbooks/key_rotation.yml" \
-    -e "rotation_phase=purge" \
-    -e "old_pub_key='$old_pub'" 2> /dev/null | \
-      sed -En "
-        /PLAY RECAP/ {
-          :a;
-          n;
-          s/^([[:alnum:]]+)[ \t]+/[\1] /;
-          /ok=[1-9]/I{s/[^:]*|ok=[1-9]/${green}&${reset}/g};
-          /(unreachable|failed)=[1-9]/I{s/^[[:alnum:]]+|(unreachable|failed)=[1-9]/${red}&${reset}/g};
-          s/changed=[1-9]/${orange}&${reset}/;
-          s/skipped=[1-9]/${blue}&${reset}/;
-          s/rescued=[1-9]/${magenta}&${reset}/;
-          p;
-          ba
-        }
-      " ) || {
-      warn "Purge sweep encountered an issue. Old key may still be authorized on some hosts."
-      return 0
-    }
-  rm -f "$backup_key" "${backup_key}.pub"
-  success "SSH Key rotation completed successfully! Cross-trust mesh is fully unblocked."
+  exec 8<"$key_dir" || return 1
+  flock -x 8 || return 1
+  fleet_write_key_rotation || return 1
+  local play="$fleet_root/playbooks/key_rotation.yml" inventory="$fleet_root/inventory.yml" peers
+  peers=$(ansible all -i "$inventory" --list-hosts) || return 1
+  [[ $(awk 'NR>1 {print $1}' <<< "$peers") ]] || return 1
+  local state peer
+  for state in "$fleet_root"/state/*.conf; do
+    [[ -f "$state" ]] || continue
+    peer=${state##*/}
+    awk 'NR>1 {print $1}' <<< "$peers" | grep -Fx -- "${peer%.conf}" >/dev/null || return 1
+  done
+  if [[ ! -f "$backup_key" ]]; then
+    if [[ ! -f "$stage_key" ]]; then ssh-keygen -q -t ed25519 -N "" -f "$stage_key" || return 1; fi
+    ANSIBLE_HOST_KEY_CHECKING=False ansible-playbook -i "$inventory" -u oneclick -b --private-key "$current_key" "$play" \
+      -e rotation_phase=stage -e "new_pub_key='$(cat "$stage_key.pub")'" -e "staged_key_path=$stage_key" || return 1
+    cp -p "$current_key.pub" "$backup_key.pub" && cp -p "$current_key" "$backup_key" || return 1
+  fi
+  if [[ -f "$stage_key.pub" ]]; then mv -f "$stage_key.pub" "$current_key.pub" || return 1; fi
+  if [[ -f "$stage_key" ]]; then mv -f "$stage_key" "$current_key" || return 1; fi
+  ANSIBLE_HOST_KEY_CHECKING=False ansible all -i "$inventory" -u oneclick --private-key "$current_key" --ssh-extra-args="-o IdentitiesOnly=yes -o ControlMaster=no -o ControlPath=none" -m ping || return 1
+  ANSIBLE_HOST_KEY_CHECKING=False ansible-playbook -i "$inventory" -u oneclick -b --private-key "$current_key" "$play" \
+    -e rotation_phase=purge -e "old_pub_key='$(cat "$backup_key.pub")'" || return 1
+  rm -f "$backup_key" "$backup_key.pub" || return 1
+  success "SSH key rotation completed."
 }
 fleet_remove() {
   local host="$1"
@@ -3998,18 +3943,48 @@ fleet_remove() {
     return 1
   }
   local target_conf="$fleet_root/state/$host.conf"
-  if [[ ! -f "$target_conf" ]]; then
+  [[ "$host" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ && "$host" != "$CONTROLLER_NAME" ]] || return 1
+  local pending_dir="$fleet_root/pending-removals" removed_pubkey current_key tmp
+  install -d -m 0700 "$pending_dir" || return 1
+  exec 8<"$pending_dir" || return 1
+  flock -x 8 || return 1
+  local pending="$pending_dir/$host.key"
+  if [[ -f "$target_conf" ]]; then
+    current_key=$(sed -n 's/^NODE_PUBKEY=//p' "$target_conf" | tail -n 1) || return 1
+    current_key=${current_key#\"}
+    current_key=${current_key%\"}
+    if [[ -z "$current_key" ]]; then
+      current_key=$(sed -n 's/^PUBKEY="\(.*\)"$/\1/p' "$target_conf" | tail -n 1) || return 1
+    fi
+    if [[ ! "$current_key" =~ ^(ssh-|ecdsa-|sk-)[^[:space:]]+[[:space:]]+[^[:space:]]+ ]]; then
+      error "No SSH public key recorded for $host."
+      return 1
+    fi
+    if [[ -f "$pending" && "$(cat "$pending")" != "$current_key" ]]; then
+      error "Pending removal belongs to a different peer identity: $host"
+      return 1
+    fi
+    tmp=$(mktemp "$pending_dir/.key.XXXXXXXX") || return 1
+    printf '%s\n' "$current_key" > "$tmp" && mv -T -- "$tmp" "$pending" || return 1
+    rm -- "$target_conf" || return 1
+  elif [[ ! -f "$pending" ]]; then
     info "Host $host is not present in active fleet state."
     return 0
   fi
-
-  local removed_pubkey=""
-  removed_pubkey=$(sed -n 's/^NODE_PUBKEY=//p' "$target_conf" | tail -n 1)
-  removed_pubkey="${removed_pubkey#\"}"
-  removed_pubkey="${removed_pubkey%\"}"
-
-  rm -f "$target_conf"
-  bash /etc/one-click/write_inventory.sh
+  removed_pubkey=$(cat "$pending") || return 1
+  bash /etc/one-click/write_inventory.sh || return 1
+  local listed peers state peer
+  listed=$(ansible all -i "$fleet_root/inventory.yml" --list-hosts) || return 1
+  peers=$(awk 'NR > 1 {print $1}' <<< "$listed")
+  if [[ -z "$peers" ]] || grep -Fxq -- "$host" <<< "$peers"; then
+    error "The regenerated inventory does not confirm removal of $host."
+    return 1
+  fi
+  for state in "$fleet_root"/state/*.conf; do
+    [[ -f "$state" ]] || continue
+    peer=${state##*/}
+    grep -Fxq -- "${peer%.conf}" <<< "$peers" || { error "Remaining peer ${peer%.conf} is missing from inventory."; return 1; }
+  done
   info "Removed $host locally from state configurations."
   info "Synchronizing fleet state. Purging $host from fleet trust mesh."
   ANSIBLE_HOST_KEY_CHECKING=False \
@@ -4021,8 +3996,8 @@ fleet_remove() {
     -i "$fleet_root/inventory.yml" \
     -u oneclick \
     -b \
-    -e "controller_name=$CONTROLLER_NAME" &>/dev/null || true
-  bash /etc/one-click/write_inventory.sh
+    -e "controller_name=$CONTROLLER_NAME" &>/dev/null || { error "Fleet synchronization incomplete. Retry removal of $host."; return 1; }
+  bash /etc/one-click/write_inventory.sh || return 1
 
   if [[ -n "$removed_pubkey" ]]; then
     local removed_pubkey_b64
@@ -4042,13 +4017,16 @@ fleet_remove() {
           auth=/home/oneclick/.ssh/authorized_keys
           [ -f \"\$auth\" ] || exit 0
           removed_key=\$(printf '%s' '$removed_pubkey_b64' | base64 -d)
-          tmp=\$(mktemp)
-          grep -Fvx -- \"\$removed_key\" \"\$auth\" > \"\$tmp\" || true
-          cat \"\$tmp\" > \"\$auth\"
-          rm -f \"\$tmp\"
-          chown oneclick:oneclick \"\$auth\"
-          chmod 600 \"\$auth\"" &>/dev/null || {
+          blob=\$(printf '%s\\n' \"\$removed_key\" | awk '{print \$2}')
+          [ -n \"\$blob\" ] || exit 1
+          tmp=\$(mktemp \"\$auth.XXXXXXXX\")
+          trap 'rm -f -- \"\$tmp\"' EXIT
+          awk -v key=\"\$blob\" '{for(i=2;i<=NF;i++) if(\$(i-1) ~ /^(ssh-|ecdsa-|sk-)/ && \$i==key) next; print}' \"\$auth\" > \"\$tmp\"
+          chown oneclick:oneclick \"\$tmp\"
+          chmod 600 \"\$tmp\"
+          mv -f -- \"\$tmp\" \"\$auth\"" &>/dev/null || {
         warn "Removed $host from fleet state, but its SSH key could not be revoked from every remaining peer."
+        return 1
       }
   fi
   if [[ -d "/etc/bind/zones" ]]; then
@@ -4064,13 +4042,14 @@ fleet_remove() {
       fi
     done
   fi
+  rm -- "$pending" || return 1
   printf "${red}[${green}[SUCCESS]${red}] %s\n" "Successfully isolated and removed $host from the fleet network.${reset}"
 }
 fleet_purge_hypervisor() {
   local vps_name="$1"
   local target_host="$2"
   [[ -z "$vps_name" || -z "$target_host" ]] && return 1
-  local clean_vps_name="${vps_name//_win_path/}"
+  local clean_vps_name="${vps_name%_win_path}"
   local vg_name="one_click_vg"
   local lv_name="lv_${clean_vps_name}"
   local lv_path="/dev/${vg_name}/${lv_name}"
@@ -4080,13 +4059,34 @@ fleet_purge_hypervisor() {
   cleanup_payload=$(cat << 'EOF'
 clean_vps_name="%NAME%"
 target_name="%RAW_NAME%"
-virsh destroy "${target_name}" 2>/dev/null || true
-virsh destroy "${clean_vps_name}" 2>/dev/null || true
-virsh undefine "${target_name}" --remove-all-storage 2>/dev/null || true
-virsh undefine "${clean_vps_name}" --remove-all-storage 2>/dev/null || true
+set -e
+domains=$(virsh list --all --name) || exit 1
+alternate="${clean_vps_name}_win_path"
+[[ "$target_name" != "$alternate" ]] || alternate="$clean_vps_name"
+if grep -Fxq -- "$alternate" <<< "$domains"; then exit 1; fi
+while IFS= read -r domain; do
+  [[ -n "$domain" && "$domain" != "$target_name" ]] || continue
+  for view in current inactive; do
+    args=()
+    [[ "$view" != inactive ]] || args+=(--inactive)
+    disks=$(virsh domblklist "$domain" "${args[@]}") || exit 1
+    for name in "$clean_vps_name" "$target_name"; do
+      for disk in "/var/lib/libvirt/images/$name.qcow2" "/var/lib/libvirt/images/$name.raw" "/var/lib/libvirt/images/${name}_cloudinit.iso" "/dev/one_click_vg/lv_$name"; do
+        if awk -v path="$disk" '$2 == path {found=1} END {exit !found}' <<< "$disks"; then exit 1; fi
+      done
+    done
+  done
+done <<< "$domains"
+if grep -Fxq -- "$target_name" <<< "$domains"; then
+  running=$(virsh list --name) || exit 1
+  if grep -Fxq -- "$target_name" <<< "$running"; then virsh destroy "$target_name" || exit 1; fi
+  virsh undefine "$target_name" --nvram || virsh undefine "$target_name" || exit 1
+
+fi
 rm -f /var/lib/libvirt/images/${target_name}_cloudinit.iso
 rm -f /var/lib/libvirt/images/${clean_vps_name}_cloudinit.iso
 rm -f /var/lib/libvirt/images/${clean_vps_name}.qcow2
+rm -f /var/lib/libvirt/images/${target_name}.qcow2 /var/lib/libvirt/images/${target_name}.raw
 rm -f /var/lib/libvirt/images/${clean_vps_name}.raw
 rm -rf /tmp/build_${clean_vps_name} /tmp/build_${target_name}
 rm -f /tmp/${clean_vps_name}_user_data.yml /tmp/${clean_vps_name}_meta_data.yml /tmp/${clean_vps_name}_network_config.yml
@@ -4115,6 +4115,7 @@ if virsh dominfo "${target_name}" &>/dev/null || \
    lvdisplay "/dev/${VG_NAME}/lv_${target_name}" &>/dev/null; then
   exit 1
 fi
+printf '%s\n' ONECLICK_PURGE_CONFIRMED
 EOF
   )
   cleanup_payload="${cleanup_payload//%NAME%/$clean_vps_name}"
@@ -4122,19 +4123,22 @@ EOF
   local local_hostname
   local_hostname=$(hostname -s 2>/dev/null || echo "localhost")
   if [[ "$target_host" == "$local_hostname" || "$target_host" == "127.0.0.1" || "$target_host" == "localhost" ]]; then
-    if ! eval "$cleanup_payload"; then
+    if ! bash -c "$cleanup_payload"; then
       error "Hypervisor purge verification failed for '$clean_vps_name' on local host [$target_host]."
       return 1
     fi
   else
-    if ! ANSIBLE_HOST_KEY_CHECKING=False \
+    local purge_output listed_hosts
+    listed_hosts=$(ansible "$target_host" -i /etc/one-click/fleet/inventory.yml --list-hosts) || return 1
+    [[ $(awk 'NR > 1 {print $1}' <<< "$listed_hosts") == "$target_host" ]] || return 1
+    if ! purge_output=$(ANSIBLE_HOST_KEY_CHECKING=False \
       ANSIBLE_SSH_TIMEOUT=5 \
       ANSIBLE_GATHERING=explicit \
       ANSIBLE_SSH_ARGS='-C -o IdentityFile=/home/oneclick/.ssh/id_ed25519 -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519' \
       ansible "$target_host" \
         -i /etc/one-click/fleet/inventory.yml \
         -u oneclick --become \
-        -m shell -a "$cleanup_payload" &>/dev/null; then
+        -m shell -a "$cleanup_payload executable=/bin/bash" 2>&1) || ! grep -Fxq ONECLICK_PURGE_CONFIRMED <<< "$purge_output"; then
       error "Hypervisor purge could not be confirmed for '$clean_vps_name' on [$target_host]."
       return 1
     fi
@@ -4831,7 +4835,7 @@ fleet_status() {
       (
         eval "$(sed 's/=[[:space:]]*/=/g' "$host_conf")"
         local lookup_target="$HOSTNAME"
-        local target_ip="$IP"
+        local target_ip="${IP:-}"
         if ! grep -q "$lookup_target" "$fleet_root/inventory.yml" 2>/dev/null; then
           exit 0
 		fi
@@ -5026,6 +5030,7 @@ fleet_raw() {
   fi
 }
 site_export() {
+  umask 077
   local domain="$1"
   [[ -z "$domain" ]] && { error "Usage: site-export <domain>"; return 1; }
   local meta_file=""
@@ -5052,18 +5057,20 @@ site_export() {
   local vhost=$(parse_key "VHOST")
   local vhost_link=$(parse_key "VHOST_LINK")
   [[ -z "$site_dir" || ! -d "$site_dir" ]] && { error "Resolved SITE_DIR '$site_dir' does not exist."; return 1; }
-  local bundle_root="/tmp/fleet-site-$domain"
-  rm -rf "$bundle_root" && mkdir -p "$bundle_root"
+  local bundle_root
+  [[ "$domain" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || return 1
+  bundle_root=$(mktemp -d) || return 1
+  trap 'rm -rf -- "$bundle_root"' EXIT
   info "Packing site source directory files."
-  cp -a "$site_dir" "$bundle_root/site_data"
-  [[ -f "$vhost" ]] && cp "$vhost" "$bundle_root/vhost.conf"
+  cp -a "$site_dir" "$bundle_root/site_data" || return 1
+  if [[ -f "$vhost" ]]; then cp "$vhost" "$bundle_root/vhost.conf" || return 1; fi
   if [[ -n "$vhost" ]]; then
     local vhost_dir=$(dirname "$vhost")
     local ssl_vhost="${vhost_dir}/${domain}-le-ssl.conf"
-    [[ -f "$ssl_vhost" ]] && cp "$ssl_vhost" "$bundle_root/vhost-ssl.conf"
+    if [[ -f "$ssl_vhost" ]]; then cp "$ssl_vhost" "$bundle_root/vhost-ssl.conf" || return 1; fi
   fi
   if [[ -d "/var/log/one-click/$domain" ]]; then
-    cp -a "/var/log/one-click/$domain" "$bundle_root/site_logs"
+    cp -a "/var/log/one-click/$domain" "$bundle_root/site_logs" || return 1
   fi
   local php_enabled=$(parse_key "PHP_SYSTEMD_ENABLED")
   local php_pool=$(parse_key "PHP_POOL_CONF")
@@ -5073,10 +5080,10 @@ site_export() {
   local php_service=$(parse_key "PHP_SYSTEMD_SERVICE_NAME")
   if [[ "$php_enabled" == "true" || -n "$php_pool" || -n "$php_fpm" ]]; then
     php_enabled="true"
-    [[ -f "$php_pool" ]] && cp "$php_pool" "$bundle_root/php-pool.conf"
-    [[ -f "$php_fpm" ]]  && cp "$php_fpm"  "$bundle_root/php-fpm.conf"
-    [[ -f "$php_ini" ]]  && cp "$php_ini"  "$bundle_root/php.ini"
-    [[ -f "$php_vhost" ]] && cp "$php_vhost" "$bundle_root/php-systemd.service"
+    if [[ -f "$php_pool" ]]; then cp "$php_pool" "$bundle_root/php-pool.conf" || return 1; fi
+    if [[ -f "$php_fpm" ]]; then cp "$php_fpm"  "$bundle_root/php-fpm.conf" || return 1; fi
+    if [[ -f "$php_ini" ]]; then cp "$php_ini"  "$bundle_root/php.ini" || return 1; fi
+    if [[ -f "$php_vhost" ]]; then cp "$php_vhost" "$bundle_root/php-systemd.service" || return 1; fi
   else
     php_enabled="false"
   fi
@@ -5085,8 +5092,8 @@ site_export() {
   local redis_srv_conf=$(parse_key "REDIS_SERVICE_CONF")
   local redis_service=$(parse_key "REDIS_SERVICE")
   if [[ "$redis_enabled" == "true" ]]; then
-    [[ -f "$redis_conf" ]] && cp "$redis_conf" "$bundle_root/redis.conf"
-    [[ -f "$redis_srv_conf" ]] && cp "$redis_srv_conf" "$bundle_root/redis-service.conf"
+    if [[ -f "$redis_conf" ]]; then cp "$redis_conf" "$bundle_root/redis.conf" || return 1; fi
+    if [[ -f "$redis_srv_conf" ]]; then cp "$redis_srv_conf" "$bundle_root/redis-service.conf" || return 1; fi
   else
     redis_enabled="false"
   fi
@@ -5094,11 +5101,11 @@ site_export() {
   local systemd_vhost=$(parse_key "SYSTEMD_VHOST")
   local systemd_name=$(parse_key "SYSTEMD_SERVICE_NAME")
   if [[ "$systemd_enabled" == "true" ]]; then
-    [[ -f "$systemd_vhost" ]] && cp "$systemd_vhost" "$bundle_root/systemd.service"
+    if [[ -f "$systemd_vhost" ]]; then cp "$systemd_vhost" "$bundle_root/systemd.service" || return 1; fi
   else
     systemd_enabled="false"
   fi
-  extract_databases "$meta_file" "$bundle_root"
+  extract_databases "$meta_file" "$bundle_root" || return 1
   local rel_meta_path
   rel_meta_path=$(sed 's|^/etc/one-click/||' <<< "$meta_file")
   cat <<EOF > "$bundle_root/manifest.json"
@@ -5133,12 +5140,15 @@ site_export() {
   }
 }
 EOF
-  cp "$meta_file" "$bundle_root/meta.conf"
+  jq -e . "$bundle_root/manifest.json" >/dev/null || return 1
+  cp "$meta_file" "$bundle_root/meta.conf" || return 1
   local registry_json="/etc/one-click/db-manager/sites/${domain}.json"
-  [[ -f "$registry_json" ]] && cp "$registry_json" "$bundle_root/registry.json"
+  if [[ -f "$registry_json" ]]; then cp "$registry_json" "$bundle_root/registry.json" || return 1; fi
   local archive="/tmp/${domain}.tar.gz"
-  tar -czf "$archive" -C "$bundle_root" .
-  rm -rf "$bundle_root"
+  local packed
+  packed=$(mktemp "/tmp/.site-export.XXXXXXXX") || return 1
+  trap 'rm -rf -- "$bundle_root"; rm -f -- "$packed"' EXIT
+  tar -czf "$packed" -C "$bundle_root" . && mv -Tf "$packed" "$archive" || return 1
   echo "$archive"
 }
 clone_site() {
@@ -5443,7 +5453,7 @@ extract_databases() {
         current_pass="${line#*=}"
         if [[ -n "$current_name" ]]; then
           info "Dumping dynamic database sequence target: $current_name"
-          mysqldump -u"$current_user" -p"$current_pass" --single-transaction "$current_name" > "$bundle_root/db_${current_name}.sql" 2>/dev/null
+          mysqldump -u"$current_user" -p"$current_pass" --single-transaction "$current_name" > "$bundle_root/db_${current_name}.sql" 2>/dev/null || return 1
           echo "$current_name:$current_user" >> "$bundle_root/db_manifest.txt"
           current_name="" ; current_user="" ; current_pass=""
         fi
@@ -11397,128 +11407,31 @@ EOF
   success "Validation ${green}passed${reset} for [$target_host] (Provisioning ${req_ram_mb} RAM / ${req_disk_gb} Disk)."
   return 0
 }
-cleanup_poisoned_session() {
-  local exit_code=$?
-  trap - EXIT INT TERM ERR
-  [[ "$exit_code" -eq 0 ]] && exit 0
-  local clean_vps_name="${vps_name:-}"
-  clean_vps_name="${clean_vps_name//_win_path/}"
-  if [[ -z "$clean_vps_name" ]]; then
-    echo "${lime}[CLEANUP]${red} Cleanup triggered, but VPS name is unassigned. Aborting state purge."
-    exit "$exit_code"
-  fi
-  echo "${lime}[CLEANUP]${yellow} Deployment interrupted or failed. Purging corrupted state for '${clean_vps_name}'."
-  local inventory_yaml="/etc/one-click/fleet/inventory.yml"
-  local inventory_json="/etc/one-click/virtualization/inventory.json"
-  local available_ips_file="/etc/one-click/virtualization/available_ips.txt"
-  local port_state_file="/etc/one-click/virtualization/allocated_ports.db"
-  local port_pool_file="/etc/one-click/virtualization/ports_pool.txt"
-  if [[ -n "${target_host:-}" ]]; then
-    echo "${lime}[CLEANUP]${green} Purging thin LVM, Libvirt VM, and storage on hypervisor [$target_host]."
-    local purge_payload
-    purge_payload=$(cat << 'EOF'
-clean_vps_name="%NAME%"
-if virsh destroy "${clean_vps_name}" &> /dev/null; then
-  echo "${lime}[CLEANUP]${green} Domain '$clean_vps_name' destroyed."
-fi
-if virsh destroy "${clean_vps_name}_win_path" &> /dev/null; then
-  echo "${lime}[CLEANUP]${green} Domain '$clean_vps_name' destroyed."
-fi
-sleep 5
-if virsh undefine "${clean_vps_name}" --remove-all-storage &> /dev/null; then
-  echo "${lime}[CLEANUP]${green} Domain '$clean_vps_name' has been undefined."
-fi
-if virsh undefine "${clean_vps_name}_win_path" --remove-all-storage &> /dev/null; then
-  echo "${lime}[CLEANUP]${green} Domain '$clean_vps_name' has been undefined."
-fi
-rm -f /var/lib/libvirt/images/${clean_vps_name}_cloudinit.iso
-rm -f /var/lib/libvirt/images/${clean_vps_name}.qcow2
-rm -rf /tmp/build_${clean_vps_name}
-VG_NAME="one_click_vg"
-LV_NAME="lv_${clean_vps_name}"
-LV_PATH="/dev/${VG_NAME}/${LV_NAME}"
-if lvdisplay "$LV_PATH" &> /dev/null; then
-  lvchange -an "$LV_PATH" &> /dev/null || true
-  dmsetup remove -f "${VG_NAME}-${LV_NAME}" &> /dev/null || true
-  printf "${lime}[CLEANUP]${green} "
-  lvremove -f -y "$LV_PATH" &> /dev/null || true
-fi
-EOF
-    )
-    purge_payload="${purge_payload//%NAME%/$clean_vps_name}"
-    local local_hostname
-    local_hostname=$(hostname -s 2>/dev/null || echo "localhost")
-    if [[ "$target_host" == "$local_hostname" || "$target_host" == "127.0.0.1" || "$target_host" == "localhost" ]]; then
-      eval "$purge_payload"
-    else
-      ANSIBLE_HOST_KEY_CHECKING=False \
-      ANSIBLE_SSH_TIMEOUT=5 \
-      ANSIBLE_GATHERING=explicit \
-      ANSIBLE_SSH_ARGS='-C -o IdentityFile=/home/oneclick/.ssh/id_ed25519 -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519' \
-      ansible "$target_host" \
-        -i /etc/one-click/fleet/inventory.yml \
-        -u oneclick --become \
-        -m shell -a "$purge_payload" &>/dev/null || true
-    fi
-  fi
-  if [[ -f "$inventory_json" ]]; then
-    local tmp_json
-    tmp_json=$(mktemp "/etc/one-click/virtualization/inventory.XXXXXX.json" 2>/dev/null || echo "${inventory_json}.tmp")
-    if jq --arg name "$clean_vps_name" 'map(select(.name != $name and .name != ($name + "_win_path")))' "$inventory_json" > "$tmp_json" 2>/dev/null; then
-      mv -f "$tmp_json" "$inventory_json"
-      chmod 644 "$inventory_json"
-      echo "${lime}[CLEANUP]${green} Removed ${clean_vps_name} from JSON inventory ledger."
-    else
-      rm -f "$tmp_json"
-      python3 -c "
-import json, os
-p = '$inventory_json'
-n = '$clean_vps_name'
-if os.path.exists(p):
-    try:
-        with open(p, 'r') as f: data = json.load(f)
-        filtered = [x for x in data if x.get('name') not in (n, f'{n}_win_path')]
-        with open(p + '.tmp', 'w') as f: json.dump(filtered, f, indent=2)
-        os.replace(p + '.tmp', p)
-    except Exception: pass
-" 2>/dev/null || true
-    fi
-  fi
-  if [[ -f "$inventory_yaml" ]]; then
-    sed -i "/^[[:space:]]*${clean_vps_name}:/,+2d" "$inventory_yaml" 2>/dev/null || true
-    sed -i "/^[[:space:]]*${clean_vps_name}_win_path:/,+2d" "$inventory_yaml" 2>/dev/null || true
-  fi
-  if [[ -f "$port_state_file" ]]; then
-    local assigned_port
-    assigned_port=$(grep -E "^(${clean_vps_name}|${clean_vps_name}_win_path):" "$port_state_file" | cut -d: -f2 | head -n 1 || true)
-    if [[ -n "$assigned_port" ]]; then
-      sed -i -E "/^(${clean_vps_name}|${clean_vps_name}_win_path):/d" "$port_state_file" 2>/dev/null || true
-      if [[ -f "$port_pool_file" ]] && ! grep -q "^${assigned_port}$" "$port_pool_file"; then
-        echo "$assigned_port" >> "$port_pool_file"
-        echo "${lime}[CLEANUP]${green} Released proxy port $assigned_port back to $port_pool_file"
-      fi
-    fi
-  fi
-  if [[ -f /etc/wireguard/one-click.conf ]] && grep -q "# ==== Peer Node: ${clean_vps_name} ====" /etc/wireguard/one-click.conf; then
-    sed -i "/# ==== Peer Node: ${clean_vps_name} ====/,+7d" /etc/wireguard/one-click.conf 2>/dev/null || true
-    wg syncconf one-click <(wg-quick strip one-click 2>/dev/null) &>/dev/null || true
-  fi
-  rm -rf "/etc/one-click/virtualization/deployments/${clean_vps_name}" 2>/dev/null || true
-  rm -rf "/etc/one-click/virtualization/staging/${clean_vps_name}" 2>/dev/null || true
-  if [[ -f "/etc/one-click/fleet/state/${clean_vps_name}.conf" ]]; then
-    fleet_remove "$clean_vps_name" &>/dev/null || true
-  fi
-  local ip_to_restore="${vps_private_ip:-${primary_ip:-}}"
-  if [[ -n "$ip_to_restore" && -f "$available_ips_file" ]]; then
-    if ! grep -q "^${ip_to_restore}$" "$available_ips_file"; then
-      echo "$ip_to_restore" >> "$available_ips_file"
-      echo "${lime}[CLEANUP]${green} Recovered IP $ip_to_restore back into $available_ips_file"
-    fi
-  fi
-  echo "${lime}[CLEANUP]${green} Sanitization complete. Hypervisor and fleet footprints cleaned.${reset}"
-  exit "$exit_code"
+reserve_fleet_port() {
+  local owner="$1" port sockets rules
+  exec 8>"${port_pool_file}.lock" || return 1
+  flock -x 8 || return 1
+  [[ -f "$port_pool_file" ]] || seq 51821 65535 > "$port_pool_file" || return 1
+  touch "$port_state_file" || return 1
+  sed -i -E '/^[0-9]{1,5}$/!d' "$port_pool_file" || return 1
+  local valid
+  valid=$(mktemp "${port_pool_file}.XXXXXX") || return 1
+  trap 'rm -f "$valid"' EXIT
+  awk '$1 >= 1 && $1 <= 65535' "$port_pool_file" > "$valid" && cat "$valid" > "$port_pool_file" || return 1
+  sockets=$(ss -H -tuln) || return 1
+  rules=$(iptables -t nat -S) || return 1
+  while IFS= read -r port; do
+    grep -Eq ":${port}([[:space:]]|$)" <<< "$sockets" && continue
+    grep -Eq "dport ${port}([[:space:]]|$)" <<< "$rules" && continue
+    awk -F: -v p="$port" '$2 == p {found=1} END {exit !found}' "$port_state_file" && continue
+    printf '%s:%s\n' "$owner" "$port" >> "$port_state_file" || return 1
+    sed -i "/^$port$/d" "$port_pool_file" || return 1
+    printf '%s\n' "$port"
+    return 0
+  done < "$port_pool_file"
+  return 1
 }
-fleet_vps_provision() {
+fleet_vps_provision() (
   build_vars
   . "/etc/one-click/fleet/controller.env"
   if [[ "${sys_ip:-${sys_ipv6}}" != "$CONTROLLER_IP" ]]; then
@@ -11545,17 +11458,34 @@ fleet_vps_provision() {
   local inventory_file="/etc/one-click/virtualization/inventory.json"
   port_pool_file="/etc/one-click/virtualization/ports_pool.txt"
   port_state_file="/etc/one-click/virtualization/allocated_ports.db"
-  local name_exists
-  name_exists=$(jq --arg name "$vps_name" 'any(.[] ; .name == $name)' "$inventory_file" 2>/dev/null || true)
-  if [[ "$name_exists" == "true" ]]; then
-    error "VPS '$vps_name' already exists in the virtualization inventory. Duplicate deployment refused."
-    return 1
+  local stem="${vps_name%_win_path}" probe hosts
+  [[ "$stem" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$target_host" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
+  mkdir -p "$(dirname "$inventory_file")" || return 1
+  exec 9>"${inventory_file}.delete.lock" || return 1
+  flock -x 9 || return 1
+  if [[ -e "$inventory_file" ]]; then
+    jq -e --arg n "$stem" 'type=="array" and all(.[]; .name != $n and .name != ($n+"_win_path"))' "$inventory_file" >/dev/null || { error "Invalid ledger or VPS name already registered."; return 1; }
+  fi
+  probe='set -e; domains=$(virsh list --all --name); for n in NAME NAME_win_path; do
+    if grep -Fxq "$n" <<< "$domains"; then exit 1; fi
+    for path in /var/lib/libvirt/images/"$n".{qcow2,raw} /dev/one_click_vg/lv_"$n"; do [[ ! -e "$path" ]] || exit 1; done
+  done; echo ONECLICK_NAME_FREE'
+  probe="${probe//NAME /$stem }"
+  probe="${probe//NAME_win_path/${stem}_win_path}"
+  if [[ "$target_host" == "$(hostname -s)" || "$target_host" == localhost || "$target_host" == 127.0.0.1 ]]; then
+    bash -c "$probe" >/dev/null || return 1
+  else
+    hosts=$(ansible "$target_host" -i "$fleet_root/inventory.yml" --list-hosts) || return 1
+    [[ $(awk 'NR>1 {print $1}' <<< "$hosts") == "$target_host" ]] || return 1
+    local result
+    result=$(ansible "$target_host" -i "$fleet_root/inventory.yml" -u oneclick -b -m shell -a "$probe executable=/bin/bash") || return 1
+    grep -Fxq ONECLICK_NAME_FREE <<< "$result" || return 1
   fi
   if ! fleet_validate_hypervisor_resources "$target_host" "$vps_ram" "$vps_cpu" "$disk_size"; then
     return 1
   fi
   warn "VPS Deployment initializing."
-  trap cleanup_poisoned_session EXIT INT TERM ERR
+  trap 'rc=$?; if ((rc)); then error "Provisioning incomplete for $vps_name on $target_host. Inspect partial resources before retrying."; fi' EXIT
   if ! command -v wg > /dev/null; then
     $pkg_mgr install -y wireguard-tools
   fi
@@ -11565,33 +11495,9 @@ fleet_vps_provision() {
     . "/etc/one-click/dns/modules/wireguard_pool.env"
   fi
   mkdir -p "$(dirname "$port_pool_file")"
-  if [ ! -f "$port_pool_file" ]; then
-    info "Initializing port pool file."
-    seq 51821 80000 > "$port_pool_file"
-    touch "$port_state_file"
-  fi
-  local wg_peer_port=""
-  while IFS= read -r wg_port; do
-    sed -i "1d" "$port_pool_file"
-    if ss -tuln | grep -q ":${wg_port}\b"; then
-      continue
-    fi
-    if iptables -t nat -S | grep -q "dport ${wg_port}\b"; then
-      continue
-    fi
-    if grep -q "${wg_port}" "$port_state_file" 2>/dev/null; then
-      continue
-    fi
-    wg_peer_port="$wg_port"
-    break
-  done < "$port_pool_file"
-  if [ -z "$wg_peer_port" ]; then
-    error "No available wireguard ports found on $vps_name." >&2
-    return 1
-  fi
-  echo "${vps_name}:${wg_peer_port}" >> "$port_state_file"
+  local wg_peer_port
   if [[ ! -f /etc/one-click/virtualization/.initialized ]]; then
-    fleet_vps_init
+    fleet_vps_init || return 1
   fi
   if [[ -z "$vps_name" || -z "$target_host" || -z "$base_image_name" || -z "$disk_size" ]]; then
     error "Usage: fleet_vps_provision <vps_name> <target_host> <nat|public> <base_image> <disk_size>"
@@ -11617,6 +11523,7 @@ fleet_vps_provision() {
     pass_cloud_init="lock_passwd: true"
     raw_password="[Password Disabled - Locked to SSH Key Only]"
   fi
+  wg_peer_port=$(reserve_fleet_port "$vps_name") || return 1
   local vps_private_key vps_public_key vps_preshared_key master_pub_key
   vps_private_key=$(wg genkey)
   vps_public_key=$(echo "$vps_private_key" | wg pubkey)
@@ -13489,7 +13396,7 @@ EOC
     exit 0
   fi
   rm -f "/tmp/build_${clean_vps_name}" 2>/dev/null || true
-}
+)
 write_win_files() {
   local dir="$1"
   pass_admin="$2"
@@ -15483,33 +15390,32 @@ fleet_vps_destroy() {
     error "Usage: one-click vps delete -n <vps_name> [-t <target_host>]"
     return 1
   fi
-  local clean_vps_name="${vps_name//_win_path/}"
+  local clean_vps_name="${vps_name%_win_path}"
   local ledger_file="/etc/one-click/virtualization/inventory.json"
   local inventory_yaml="/etc/one-click/fleet/inventory.yml"
   local port_state_file="/etc/one-click/virtualization/allocated_ports.db"
   local port_pool_file="/etc/one-click/virtualization/ports_pool.txt"
-  if [[ -z "$target_host" ]]; then
-    if [[ ! -f "$ledger_file" ]]; then
-      error "Inventory ledger file not found at $ledger_file."
-      return 1
-    fi
-    local matching_hosts=()
-    mapfile -t matching_hosts < <(jq -r ".[] | select(.name == \"$clean_vps_name\" or .name == \"${clean_vps_name}_win_path\") | .host" "$ledger_file" 2>/dev/null || true)
-    if [[ ${#matching_hosts[@]} -eq 0 ]]; then
-      error "No records found for VPS '$clean_vps_name' inside inventory ledger."
-      return 1
-    elif [[ ${#matching_hosts[@]} -eq 1 ]]; then
-      target_host="${matching_hosts[0]}"
-      info "Detected instance '$clean_vps_name' on hypervisor [$target_host]"
-    else
-      error "Duplicate instances detected for '$clean_vps_name'. Specify target host with -t."
-      return 1
-    fi
+  [[ "$clean_vps_name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
+  local rows recorded_name recorded_host
+  exec 9>"${ledger_file}.delete.lock" || return 1
+  flock -x 9 || return 1
+  rows=$(jq -ce --arg name "$clean_vps_name" '[.[] | select(.name == $name or .name == ($name + "_win_path"))]' "$ledger_file") || return 1
+  if [[ $(jq length <<< "$rows") != 1 ]]; then
+    error "Deletion requires one inventory record with exclusive ownership of the name $clean_vps_name."
+    return 1
   fi
-  if ! fleet_purge_hypervisor "$clean_vps_name" "$target_host"; then
+  recorded_name=$(jq -er '.[0].name' <<< "$rows") || return 1
+  recorded_host=$(jq -er '.[0].host | strings' <<< "$rows") || return 1
+  if [[ ! "$recorded_host" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ || -n "$target_host" && "$target_host" != "$recorded_host" ]]; then
+    error "Target does not match the registered hypervisor for $recorded_name."
+    return 1
+  fi
+  target_host="$recorded_host"
+  if ! fleet_purge_hypervisor "$recorded_name" "$target_host"; then
     error "VPS destruction stopped because hypervisor cleanup could not be confirmed. Controller-side fleet and ledger state have been preserved."
     return 1
   fi
+  local name_pattern=${clean_vps_name//./[.]}
   local wg_config="/etc/wireguard/one-click.conf"
   local vps_ip=""
   local peer_key=""
@@ -15517,11 +15423,13 @@ fleet_vps_destroy() {
   if [[ -f "$wg_config" ]]; then
     vps_ip=$(awk -v name="$clean_vps_name" '
       $0 == "# ==== Peer Node: " name " ====" {flag=1; next}
+      flag && /^(#|$)/ {exit}
       flag && /^AllowedIPs[[:space:]]*=/ {print $3; exit}
     ' "$wg_config" | cut -d/ -f1)
 
     peer_key=$(awk -v name="$clean_vps_name" '
       $0 == "# ==== Peer Node: " name " ====" {flag=1; next}
+      flag && /^(#|$)/ {exit}
       flag && /^PublicKey[[:space:]]*=/ {print $3; exit}
     ' "$wg_config")
 
@@ -15529,7 +15437,18 @@ fleet_vps_destroy() {
       wg set one-click peer "$peer_key" remove 2>/dev/null || true
     fi
 
-    sed -i "/# ==== Peer Node: ${clean_vps_name} ====/,+7d" "$wg_config" 2>/dev/null || true
+    sed -Ei -e "/^# Peer IP Assignment: ${name_pattern}$/d" -e "/^# ==== Peer Node: ${name_pattern} ====$/{
+      :peer
+      $ d
+      N
+      /\n(\[Peer\]|[A-Za-z]+[[:space:]]*=.*)$/ {
+        s/.*\n//
+        b peer
+      }
+      s/.*\n//
+      P
+      D
+    }" "$wg_config" || return 1
 
     if ip link show dev one-click &>/dev/null; then
       wg syncconf one-click <(wg-quick strip one-click 2>/dev/null) &>/dev/null || true
@@ -15545,43 +15464,38 @@ fleet_vps_destroy() {
   fi
   if [[ -f "$port_state_file" ]]; then
     local assigned_port
-    assigned_port=$(grep -E "^(${clean_vps_name}|${clean_vps_name}_win_path):" "$port_state_file" | cut -d: -f2 | head -n 1 || true)
+    assigned_port=$(grep -E "^(${name_pattern}|${name_pattern}_win_path):" "$port_state_file" | cut -d: -f2 | head -n 1 || true)
     if [[ -n "$assigned_port" ]]; then
-      sed -i -E "/^(${clean_vps_name}|${clean_vps_name}_win_path):/d" "$port_state_file" 2>/dev/null || true
+      sed -i -E "/^(${name_pattern}|${name_pattern}_win_path):/d" "$port_state_file" 2>/dev/null || true
       if [[ -f "$port_pool_file" ]] && ! grep -q "^${assigned_port}$" "$port_pool_file"; then
         echo "$assigned_port" >> "$port_pool_file"
         info "Released proxy port $assigned_port back to $port_pool_file"
       fi
     fi
   fi
-  if [[ -f "$ledger_file" ]]; then
-    local tmp_json
-    tmp_json=$(mktemp "/etc/one-click/virtualization/inventory.XXXXXX.json" 2>/dev/null || echo "${ledger_file}.tmp")
-    if jq --arg name "$clean_vps_name" 'map(select(.name != $name and .name != ($name + "_win_path")))' "$ledger_file" > "$tmp_json" 2>/dev/null; then
-      mv -f "$tmp_json" "$ledger_file"
-      chmod 644 "$ledger_file"
-    else
-      rm -f "$tmp_json"
-      python3 -c "
-import json, os
-p = '$ledger_file'
-n = '$clean_vps_name'
-if os.path.exists(p):
-    try:
-        with open(p, 'r') as f: data = json.load(f)
-        filtered = [x for x in data if x.get('name') not in (n, f'{n}_win_path')]
-        with open(p + '.tmp', 'w') as f: json.dump(filtered, f, indent=2)
-        os.replace(p + '.tmp', p)
-    except Exception: pass
-" 2>/dev/null || true
-    fi
-  fi
   if [[ -f "$inventory_yaml" ]]; then
-    sed -i "/^[[:space:]]*${clean_vps_name}:/,+2d" "$inventory_yaml" 2>/dev/null || true
-    sed -i "/^[[:space:]]*${clean_vps_name}_win_path:/,+2d" "$inventory_yaml" 2>/dev/null || true
+    sed -Ei "/^    (${name_pattern}|${name_pattern}_win_path):[[:space:]]*$/{
+      :host
+      $ d
+      N
+      /\n      / {
+        s/.*\n//
+        b host
+      }
+      s/.*\n//
+      P
+      D
+    }" "$inventory_yaml" || return 1
   fi
-  if [[ -f "/etc/one-click/fleet/state/${clean_vps_name}.conf" ]]; then
-    fleet_remove "$clean_vps_name" &>/dev/null || true
+  if [[ -f "$fleet_root/state/$clean_vps_name.conf" || -f "$fleet_root/pending-removals/$clean_vps_name.key" ]]; then
+    fleet_remove "$clean_vps_name" || return 1
+  fi
+  local tmp_json
+  tmp_json=$(mktemp "${ledger_file}.XXXXXXXX") || return 1
+  if ! jq --arg name "$recorded_name" --arg host "$recorded_host" 'map(select(.name != $name or .host != $host))' "$ledger_file" > "$tmp_json" ||
+     ! chmod --reference="$ledger_file" "$tmp_json" || ! mv -T "$tmp_json" "$ledger_file"; then
+    rm -f "$tmp_json"
+    return 1
   fi
   rm -rf "/etc/one-click/virtualization/deployments/${clean_vps_name}" 2>/dev/null || true
   rm -rf "/etc/one-click/virtualization/staging/${clean_vps_name}" 2>/dev/null || true
@@ -15735,16 +15649,30 @@ if [[ -n "$expand_disk" ]]; then
   qemu-img resize "\$target_disk_path" "$expand_disk"
   virsh blockresize "$vps_name" "\$target_disk_path" "$expand_disk"
 fi
+virsh dumpxml --inactive "$vps_name" | python3 -c '
+import sys
+import xml.etree.ElementTree as ET
+root = ET.parse(sys.stdin).getroot()
+ram, cpu = sys.argv[1:]
+if ram and any(root.findtext(tag) != str(int(ram) * 1024) for tag in ("memory", "currentMemory")):
+    sys.exit(1)
+vcpu = root.find("vcpu")
+if cpu and (vcpu is None or vcpu.text != cpu or vcpu.get("current", cpu) != cpu):
+    sys.exit(1)
+' "$new_ram" "$new_cpu"
+if [[ -n "$expand_disk" ]]; then [[ \$(qemu-img info --output=json "\$target_disk_path" | jq -r '."virtual-size"') == \$requested_bytes ]] || exit 1; fi
+echo ONECLICK_MODIFY_CONFIRMED
 EOF
 )
-    if ! ANSIBLE_HOST_KEY_CHECKING=False \
+    local result
+    if ! result=$(ANSIBLE_HOST_KEY_CHECKING=False \
       ANSIBLE_SSH_TIMEOUT=5 \
       ANSIBLE_GATHERING=explicit \
       ANSIBLE_SSH_ARGS='-C -o IdentityFile=/home/oneclick/.ssh/id_ed25519 -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519' \
         ansible "$target_host" \
         -i /etc/one-click/fleet/inventory.yml \
         -u oneclick --become \
-        -m shell -a "${libvirt_cmds}" &>/dev/null; then
+        -m shell -a "${libvirt_cmds} executable=/bin/bash") || ! grep -Fxq ONECLICK_MODIFY_CONFIRMED <<< "$result"; then
       error "Remote configuration adjustment failed on compute target host [$target_host]."
       return 1
     fi
@@ -17360,7 +17288,7 @@ apply_node_firewall_transition() {
     fi
   fi
 }
-dry_run() (
+dry_run() {
   local cmds ns critical_ports broken check_list ssh_port used_ports=()
   local cmd port_num proto_type action key
   local -A expected_ports=()
@@ -17579,7 +17507,7 @@ dry_run() (
       return 1
     fi
   fi
-)
+}
 match_rule_handles() {
   local backend="$1" chain="${2:-INPUT}" action="$3" proto="$4" port="$5" src_ip="$6"
   local matches=()
@@ -18128,7 +18056,7 @@ backup_firewall() {
   case "$backend" in
     nft)       ext="nft-$timestamp.backup"; nft list ruleset > "${engine_backup_dir}${ext}" 2>/dev/null || return 1                ;;
     iptables)  ext="iptables-$timestamp.backup";${fw_bin:-iptables}-save > "${engine_backup_dir}${ext}" 2>/dev/null || return 1    ;;
-    ufw)       ext="ufw-$timestamp.backup"; ufw status verbose > "${engine_backup_dir}${ext}" 2>/dev/null || return 1              ;;
+    ufw)       ext="ufw-$timestamp.backup"; (umask 077; tar -C /etc -czf "${engine_backup_dir}${ext}" ufw default/ufw) 2>/dev/null || return 1              ;;
     firewalld) ext="firewalld-$timestamp.backup"; firewall-cmd --runtime-to-permanent >/dev/null 2>&1
                firewall-cmd --permanent --list-all --zone=public > "${engine_backup_dir}${ext}" 2>/dev/null || return 1            ;;
     *)         die "Unsupported firewall backend."                                                                                 ;;
@@ -18220,34 +18148,30 @@ restore_firewall() {
   [[ "${fw_confirm,,}" =~ ^(y|yes)$ ]] || { warn "Restore cancelled."; return 0; }
   case "$backend" in
     nft)
-      if nft --check -f "$selected" &>/dev/null; then
-        nft flush ruleset
-        if nft -f "$selected"; then
-          success "nftables ruleset restored successfully."
-        else
-          error "Failed to commit nftables ruleset."
-          return 1
-        fi
-      else
-        error "nftables backup contains syntax errors! Aborting restore."
-        nft --check -f "$selected"
+      local transaction
+      transaction=$(mktemp) || return 1
+      if ! printf '%s\n' 'flush ruleset' > "$transaction" || ! cat "$selected" >> "$transaction" ||
+         ! nft --check -f "$transaction" || ! nft -f "$transaction"; then
+        rm -f "$transaction"
+        error "Failed to restore nftables ruleset."
         return 1
       fi
+      rm -f "$transaction"
+      success "nftables ruleset restored successfully."
       ;;
     ufw)
-      ufw disable >/dev/null 2>&1
-      local skipped_rules=0
-      while IFS= read -r rule; do
-        [[ -z "$rule" || "$rule" =~ ^# ]] && continue
-        if ufw --dry-run $rule &>/dev/null; then
-          ufw $rule >/dev/null 2>&1
-        else
-          warn "Skipping corrupt UFW rule: $rule"
-          ((skipped_rules++))
-        fi
-      done < "$selected"
-      ufw enable >/dev/null 2>&1
-      success "UFW ruleset restored ($skipped_rules corrupt rules skipped)."
+      local saved
+      tar -tzf "$selected" >/dev/null && tar -xOzf "$selected" ufw/ufw.conf | grep '^ENABLED=' >/dev/null || { error "A configuration archive is required for UFW restore."; return 1; }
+      saved=$(mktemp) || return 1
+      tar -C /etc -czf "$saved" ufw default/ufw || return 1
+      if tar -C /etc -xzf "$selected" && {
+        if grep -qx ENABLED=yes /etc/ufw/ufw.conf; then ufw --force enable; else ufw --force disable; fi
+      }; then rm -f "$saved"; else
+        tar -C /etc -xzf "$saved" || return 1
+        if grep -qx ENABLED=yes /etc/ufw/ufw.conf; then ufw --force enable || return 1; else ufw --force disable || return 1; fi
+        rm -f "$saved"
+        return 1
+      fi
       ;;
     firewalld)
       if firewall-cmd --check-config &>/dev/null; then
@@ -19959,7 +19883,7 @@ parse_firewall_command() {
     die "ip6tables not available on this system."
   fi
   # ==== Duplicate Prevention ====
-  if [[ "$mode" == "-A" || "$mode" == "-I" ]]; then
+  if [[ "$firewall_backend" != iptables && "$firewall_backend" != ip6tables && ( "$mode" == "-A" || "$mode" == "-I" ) ]]; then
     local is_duplicate=0
     if (( ${#tcp_ports[@]} > 0 )); then
       for p in "${tcp_ports[@]}"; do
@@ -22036,9 +21960,12 @@ EOF
 }
 # ============================================== End Of Log Browser ======================================================
 create_service() {
-  rsync_cmd="${1:-}"
-  job="${2:-}"
-  cat << EOF > "$service_file"
+  local rsync_cmd="${1:?}" job="${2:-}" runner="${service_file}.sh"
+  (umask 077
+   printf '%s\n' 'set -e' "$rsync_cmd" > "$runner" &&
+   printf 'systemctl disable %q\nrm -f -- %q %q\nsystemctl daemon-reload\n' "$service_name" "$service_file" "$runner" >> "$runner"
+  ) || return 1
+  cat > "$service_file" <<EOF
 [Unit]
 Description=Resumable RSYNC Service
 After=network-online.target
@@ -22046,14 +21973,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/bin/bash -c '
-info "Resuming job: \$job"
-\$rsync_cmd
-rm -f "$service_file"
-systemctl daemon-reload
-success "Rsync job completed and service removed: \$job"
-'
-RemainAfterExit=no
+ExecStart=/bin/bash "$runner"
 
 [Install]
 WantedBy=multi-user.target
