@@ -10,7 +10,7 @@
 # grub + initramfs need *************************** reinstall OS' over network #
 # reinitalization after a migration.| *https://github.com/bin456789/reinstall* #
 # ============================================================================ #
-# === Build: Jan 2026 === # === Updated: Oct 2026 == # === Version#: 1.0.0 === #
+# === Build: Jan 2026 === # === Updated: Dec 2026 == # === Version#: 1.0.0 === #
 # ====== One-Click ====== #
 # ==== Firewall RuleEngine ==== 
 # ==== Helper: Ensure nftables IP Filter Base Chains Exist ====
@@ -148,7 +148,49 @@ _one_click_fw_split_clauses() {
   }
 }
 # ==== Rule Engine Helpers ====
-rule_engine() {
+_one_click_fw_lock_engine() {
+  local previous state
+  (umask 077; mkdir -p "$tx_base") || return 1
+  chmod 700 "$tx_base" || return 1
+  exec {engine_fd}>"$tx_base/engine.lock" || return 1
+  flock -n "$engine_fd" || { error "Another firewall operation is active."; return 1; }
+  for previous in "$tx_base"/tx.*/state; do
+    [[ -f "$previous" ]] || continue
+    state=$(<"$previous")
+    case "$state" in
+      COMMITTED|ROLLED_BACK) ;;
+      *) error "Firewall transaction requires resolution: ${previous%/state} ($state)"; return 1 ;;
+    esac
+  done
+}
+_one_click_fw_rule_exists() {
+  local index="$1" op chain position=1 current
+  local -a args=("${fw_argv[@]}")
+  op=${args[index]}
+  chain=${args[index+1]}
+  if [[ "$op" == -A ]]; then
+    args[index]=-C
+    "${args[@]}" >/dev/null 2>&1
+    return $?
+  fi
+  local start=$((index+2))
+  if [[ "${args[start]:-}" =~ ^[0-9]+$ ]]; then
+    position=${args[start]}
+    start=$((start+1))
+  fi
+  current=$("${args[@]:0:index}" -S "$chain" "$position" 2>/dev/null) || return 1
+  local -a expected=(-A "$chain" "${args[@]:start}")
+  local wanted="${expected[*]}" proto
+  for proto in tcp udp; do
+    if [[ " $wanted " == *" -p $proto "* && " $wanted " != *" -m $proto "* ]]; then
+      current=${current/ -m "$proto" / }
+    fi
+  done
+  [[ "$current" == "$wanted" ]]
+}
+rule_engine() (
+  local tx_base="/run/one-click/rule-engine/transactions" engine_fd raw_cmd=""
+  if [[ "${ONE_CLICK_FW_TEST_MODE:-}" == 1 ]]; then tx_base=${ONE_CLICK_FW_TEST_BASE:?}; fi
   declare -gA alerted_ports=()
   engine_dir="/etc/one-click/rule-engine/"
   alias_file=/etc/one-click/rule-engine/.alias.conf
@@ -185,7 +227,7 @@ rule_engine() {
   # ==== Persistent Alias System ====
   declare -A host_aliases
   load_host_aliases() {
-    [[ -f "$alias_file" ]] || return
+    [[ -f "$alias_file" ]] || return 0
     while IFS='=' read -r name ip; do
       [[ -z "$name" || "$name" =~ ^# ]] && continue
       host_aliases[$name]=$ip
@@ -196,8 +238,12 @@ rule_engine() {
       error "[DRY-RUN] Raw shell commands cannot be previewed safely."
       return 1
     fi
-    _one_click_fw_raw_dispatch "$rule"
-    return $?
+    raw_cmd=${rule#*:}
+    raw_cmd=${raw_cmd#"${raw_cmd%%[![:space:]]*}"}
+    if [[ ! "$raw_cmd" =~ ^(ip6tables|iptables)[[:space:]]+(-t[[:space:]]+[a-z]+[[:space:]]+)?-(A|I|D)[[:space:]]+ ]] || ! _one_click_fw_command_argv "$raw_cmd"; then
+      error "Expected an iptables or ip6tables rule addition, insertion or deletion."
+      return 1
+    fi
   fi
   rule_lower=${rule,,}
   rule_lower=$(sed -E 's/^[[:space:]]*(please|can you|could you|help me|how to)[[:space:]]+//; s/^[[:space:]]+//; s/[[:space:]]+$//' <<< "$rule_lower")
@@ -209,9 +255,11 @@ rule_engine() {
       error "[DRY-RUN] Direct management actions are not previewable; no changes made."
       return 1
     fi
+    _one_click_fw_lock_engine || return 1
     _one_click_fw_direct_dispatch "$direct_kind" "$rule"
     return $?
   fi
+  if (( dry_run == 0 )); then _one_click_fw_lock_engine || return 1; fi
   detect_firewall_backend
   if (( dry_run == 0 )); then
     _one_click_fw_require_prerequisites "${firewall_backend:-none}" || return 1
@@ -232,43 +280,51 @@ rule_engine() {
     fi
   fi
   load_host_aliases
-  _one_click_fw_split_clauses "$rule_lower" || return 1
-  local sub
-  for sub in "${rule_clauses[@]}"; do
-    if [[ -n "$(_one_click_fw_direct_kind "$sub")" ]]; then
-      error "Management commands must be issued separately, not in a rule batch."
-      return 1
-    fi
-    last_action=""
-    last_proto=""
-    parse_firewall_command "$sub" "" || {
-      error "Rule parsing failed; no firewall commands applied."
-      return 1
-    }
-  done
+  if [[ -n "$raw_cmd" ]]; then
+    generated_cmds=("$raw_cmd")
+  else
+    _one_click_fw_split_clauses "$rule_lower" || return 1
+    local sub
+    for sub in "${rule_clauses[@]}"; do
+      if [[ -n "$(_one_click_fw_direct_kind "$sub")" ]]; then
+        error "Management commands must be issued separately, not in a rule batch."
+        return 1
+      fi
+      last_action=""
+      last_proto=""
+      parse_firewall_command "$sub" "" || {
+        error "Rule parsing failed; no firewall commands applied."
+        return 1
+      }
+    done
+  fi
   # ==== Validate and safely deduplicate generated operations ====
   unique_cmds=()
-  local -a check_argv=()
-  local i can_check=0
+  local i addition is_dup kernel_view=1
+  local -A queued=()
   for cmd in "${generated_cmds[@]}"; do
-    if ! _one_click_fw_command_argv "$cmd"; then
-      error "Unsupported or unsafe generated command; refusing batch: $cmd"
-      return 1
-    fi
-    local is_dup=0
-    if [[ "${fw_argv[0]}" == iptables || "${fw_argv[0]}" == ip6tables ]]; then
-      check_argv=("${fw_argv[@]}")
-      can_check=0
-      for i in "${!check_argv[@]}"; do
-        if [[ "${check_argv[$i]}" == -I || "${check_argv[$i]}" == -A ]]; then
-          check_argv[$i]=-C
-          can_check=1
-          break
-        fi
-      done
-      if (( can_check == 1 )) && "${check_argv[@]}" &>/dev/null; then
-        is_dup=1
-      fi
+    _one_click_fw_command_argv "$cmd" || { error "Invalid firewall command: $cmd"; return 1; }
+    addition=0
+    is_dup=0
+    case "${fw_argv[0]}" in
+      iptables|ip6tables)
+        for i in "${!fw_argv[@]}"; do
+          case "${fw_argv[i]}" in
+            -A|-I)
+              addition=1
+              if (( kernel_view )) && _one_click_fw_rule_exists "$i"; then is_dup=1; fi
+              break ;;
+          esac
+        done ;;
+      nft) [[ "${fw_argv[1]}" != add ]] || addition=1 ;;
+      ufw|firewall-cmd) addition=1 ;;
+    esac
+    if (( addition )); then
+      if [[ -n "${queued[$cmd]:-}" ]]; then is_dup=1; fi
+      queued[$cmd]=1
+    else
+      queued=()
+      kernel_view=0
     fi
     if (( is_dup == 1 )); then
       info "Skipping duplicate rule already active in kernel: $cmd"
@@ -312,6 +368,7 @@ rule_engine() {
       warn "[DRY-RUN] Sandbox failed or application was declined; no live firewall changes attempted."
       return 1
     fi
+    _one_click_fw_lock_engine || return 1
     sandbox_approved=1
     _one_click_fw_require_prerequisites "${firewall_backend:-none}" || return 1
     mkdir -p "$engine_dir" "${engine_dir}guard/" || return 1
@@ -330,7 +387,7 @@ rule_engine() {
     warn "No changes applied."
     return 0
   fi
-  local exec_cmd tx_dir tx_base tx_unit tx_result=0 confirmed=0
+  local exec_cmd tx_dir tx_unit tx_result=0 confirmed=0
   local -a apply_cmds=() fail=()
   local -a runnable_cmds=()
   for cmd in "${unique_cmds[@]}"; do
@@ -344,10 +401,6 @@ rule_engine() {
   if (( ${#apply_cmds[@]} == 0 || ${#apply_cmds[@]} > 40 )); then
     error "Firewall transaction requires 1–40 executable rules; split larger batches."
     return 1
-  fi
-  tx_base="/run/one-click/rule-engine/transactions"
-  if [[ "${ONE_CLICK_FW_TEST_MODE:-}" == 1 ]]; then
-    tx_base="${ONE_CLICK_FW_TEST_BASE:?Missing test transaction base}"
   fi
   if (( EUID != 0 )); then
     error "Run One-Click as root to change firewall rules."
@@ -475,4 +528,4 @@ rule_engine() {
     error "CRITICAL: Firewall rollback failed; preserved snapshot at: $tx_dir"
   fi
   return 1
-}
+)
