@@ -10,7 +10,7 @@
 # grub + initramfs need *************************** reinstall OS' over network #
 # reinitalization after a migration.| *https://github.com/bin456789/reinstall* #
 # ======================= # ======================== # ======================= #
-# === Build: Jan 2026 === # === Updated: Nov 2026 == # == Version#: 1.0.0 ==== #
+# === Build: Jan 2026 === # === Updated: Dec 2026 == # == Version#: 1.0.0 ==== #
 # ====== One-Click ====== ## ==== NodeJS ==== ## ==== DNS ==== # ==== SSL ==== #
 # ==== WordPress ==== # ==== PHP ==== ## ==== NexCloud ==== # ==== Static ==== #
 . /etc/os-release
@@ -180,14 +180,48 @@ resolve_type() {
       ;;
   esac
 }
-# ==== Wordpress Backup ====
-wp_backup() {
+
+read_site_metadata() {
+  local file=$1 line key value parent mode
+  [[ -f "$file" && ! -L "$file" ]] || return 1
+  case "$file" in
+    /etc/one-click/wordpress/*/meta.conf)
+      parent=$file
+      while [[ "$parent" != / ]]; do
+        mode=$(stat -c %a -- "$parent") || return 1
+        if [[ -L "$parent" || $(stat -c %u -- "$parent") != 0 ]] || (( 8#$mode & 022 )); then
+          error "Review ownership and write permissions before using $parent."
+          return 1
+        fi
+        parent=${parent%/*}
+        [[ -n "$parent" ]] || break
+      done
+      ;;
+  esac
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" == *=* ]] || continue
+    key=${line%%=*}
+    value=${line#*=}
+    case "$key" in
+      ADMINER_FILE|ADMINER_VERSION|APP_DIR|DB_ENABLED|DB_ENGINE|DB_HOST|DB_INCLUDED|DB_NAME|DB_PASS|DB_PORT|DB_USER|DB_USER_LIST|DOMAIN|HOSTS_ENTRY|PHP_CLI_BIN|PHP_DIR|PHP_ENABLED|PHP_EXEC|PHP_FPM_BIN|PHP_FPM_CONF|PHP_INI_FILE|PHP_LIB_DIR|PHP_POOL_CONF|PHP_RUNTIME|PHP_SYSTEMD_ENABLED|PHP_SYSTEMD_SERVICE_NAME|PHP_SYSTEMD_VHOST|PHP_VERSION|POOL|PORT|REDIS_CONF|REDIS_DATA_DIR|REDIS_ENABLED|REDIS_ENGINE|REDIS_PASS_FILE|REDIS_SERVICE|REDIS_SOCK|REDIS_USER|SITE_DIR|SITE_GROUP|SITE_PHP_CLI_BIN|SITE_PHP_FPM_BIN|SITE_PHP_VERSION|SITE_USER|SLICE|SYSTEMD_ENABLED|SYSTEMD_SERVICE_NAME|SYSTEMD_VHOST|TIMESTAMP|TYPE|USER|WEBSERVER|WEBSERVER_SERVICE|WEBSERVER_USER|VHOST|NODE_VERSION|NC_USER|NC_PASS)
+        case "$value" in
+          \"*\") value=${value:1:-1} ;;
+          \'*\') value=${value:1:-1} ;;
+        esac
+        printf -v "$key" '%s' "$value"
+        ;;
+    esac
+  done < "$file"
+}
+wp_backup() (
+  umask 077
+  set -o pipefail
   local domain base site backup timestamp config_path
   domain="${1:-}"
   resolve_profile "$domain" || return 1
   base="/etc/one-click/wordpress"
   site="$base/$domain/www"
-  . "${base}/${domain}/meta.conf"
+  read_site_metadata "${base}/${domain}/meta.conf" || return 1
   config_path="$base/$domain/wp-config.php"
   timestamp=$(date +%Y%m%d-%H%M%S)
   web_user="$SITE_USER"
@@ -207,28 +241,40 @@ wp_backup() {
   if [[ -n "$snap" ]]; then
     backup="$base/rollback/$domain"
     info "Creating rollback snapshot"
-    mkdir -p "$backup/$timestamp"
     backup_role=Rollback
   else
     backup="$base/backups/$domain"
     info "Creating site backup for $domain"
-    mkdir -p "$backup/$timestamp"
     backup_role=Backup
   fi
   info "Creating WordPress backup for $domain"
-  mkdir -p "$backup/$timestamp"
+  [[ ! -L "${backup%/*}" ]] || return 1
+  install -d -m 0700 -o root -g root -- "${backup%/*}" || return 1
+  [[ ! -L "$backup" ]] || return 1
+  install -d -m 0700 -o root -g root -- "$backup" || return 1
+  local lock_fd
+  exec {lock_fd}<"$backup" || return 1
+  flock -x "$lock_fd" || return 1
+  while [[ -e "$backup/$timestamp" ]]; do
+    sleep 1
+    timestamp=$(date +%Y%m%d-%H%M%S)
+  done
+  local final="$backup/$timestamp"
+  local partial
+  partial=$(mktemp -d "$backup/.partial.XXXXXXXX") || return 1
+  trap 'rm -rf -- "$partial"' EXIT
   local db_name db_user db_pass
   db_name=$(grep DB_NAME "$config_path" | cut -d"'" -f4)
   db_user=$(grep DB_USER "$config_path" | cut -d"'" -f4)
   db_pass=$(grep DB_PASSWORD "$config_path" | cut -d"'" -f4)
   info "Dumping Database"
-  mysqldump -u"$db_user" -p"$db_pass" "$db_name" | pv | gzip > "$backup/$timestamp/db.sql.gz"
+  mysqldump -u"$db_user" -p"$db_pass" "$db_name" | gzip > "$partial/db.sql.gz" || return 1
   info "Archiving files."
-  tar -czf "$backup/$timestamp/files.tar.gz" -C "$site" . -C "$(dirname "$config_path")" "wp-config.php"
+  tar -czf "$partial/files.tar.gz" -C "$site" . -C "$(dirname "$config_path")" "wp-config.php" || return 1
   info "Building manifest"
-  # ==== Metadata ====
+
   info "Building metadata"
-  cat > "$backup/$timestamp/meta.conf" <<EOF
+  cat > "$partial/meta.conf" <<EOF
 DOMAIN=$domain
 DB_NAME=$db_name
 DB_USER=$db_user
@@ -236,78 +282,106 @@ TIMESTAMP=$timestamp
 POOL=enabled
 SLICE=enabled
 EOF
-  # ==== Manifest ====
-  cat > "$backup/$timestamp/manifest.txt" <<EOF
-TYPE=$( [[ -f "$backup/$timestamp/db.sql.gz" ]] && echo wordpress || echo static )
+
+  cat > "$partial/manifest.txt" <<EOF
+TYPE=$( [[ -f "$partial/db.sql.gz" ]] && echo wordpress || echo static )
 DOMAIN=$domain
 TIMESTAMP=$timestamp
 HOSTNAME=$(hostname)
 BACKUP_VERSION=1.0
 EOF
-  chown "$web_user":"$web_user" "$backup/$timestamp/meta.conf"
+  mv -T -- "$partial" "$final" || return 1
+  flock -u "$lock_fd" || return 1
+  if [[ -n "$snap" ]]; then success "Rollback stored at $final"; return 0; fi
   update_profile_field "$profile" "LAST_BACKUP" "$timestamp"
   if [[ "$remote_enabled" == "true" ]]; then
     mirror_backup "$domain" "$backup/$timestamp" "$timestamp"
   fi
   success "$backup_role stored at $backup/$timestamp"
   sleep 2
-}
-wp_restore() {
-  local domain base site_dir backup_dir db_name db_user db_pass
-  local loc dest
-  domain="${domain:-${1}}"
+)
+wp_restore() (
+  set -o pipefail
+  umask 077
+  local domain=$1 backup_dir=$2 base=/etc/one-click/wordpress
+  local root="$base/$domain" work confirm db_name db_user db_pass
   resolve_profile "$domain" || return 1
-  warn "Beginning WordPress restore"
-  create_rollback_snapshot "$domain" "wordpress"
-  backup_dir="${2:-${backup_dir}}"
-  base="/etc/one-click/wordpress"
-  site_dir="$base/$domain/www"
-  config_path="$base/$domain/wp-config.php"
-  loc="local"
-  dest="$HOSTNAME"
-  read -rp "${cyan}[USER]${yellow} This will overwrite the current $domain. Continue? (y|n): " confirm
-  [[ "$confirm" != "y" ]] && return 1
-  [[ -z "$backup_dir" ]] && {
-    die "Backup directory not provided"
-  }
-  [[ ! -d "$site_dir" ]] && {
-    die "Invalid site_dir"
-  }
-  if [[ "$remote_enabled" == "true" ]]; then
-    loc="remote"
-    dest="$profile_host"
-    info "Fetching remote backup from $profile_host."
-    run_rsync \
-      "${profile_user}@${profile_host}:${profile_base}/${domain}/" \
-      "$backup_dir/"
+  read_site_metadata "$root/meta.conf" || return 1
+  read -rp "Overwrite $domain with this backup? (y/n): " confirm
+  [[ "$confirm" == y ]] || return 1
+  [[ -d "$root/www" && -f "$root/wp-config.php" ]] || return 1
+  if [[ -f "$backup_dir/manifest.txt" ]]; then
+    grep -Fxq -- "DOMAIN=$domain" "$backup_dir/manifest.txt" || return 1
   fi
-  info "Loading metadata."
-  . "$backup_dir/meta.conf" 2>/dev/null
-  . "$base/$domain/meta.conf" 2>/dev/null
-
-  info "Clearing current site directory."
-  find "$site_dir" -mindepth 1 -delete
-  rm -f "$config_path"
-  info "Restoring from $loc ($dest) -> $backup_dir"
-  # ==== Restore files ====
-  tar -xzf "$backup_dir/files.tar.gz" -C "$site_dir"
-  # ==== Relocate wp-config ====
-  if [[ -f "$site_dir/wp-config.php" ]]; then
-    info "Relocating wp-config.php to secure parent directory."
-    mv "$site_dir/wp-config.php" "$config_path"
+  work=$(mktemp -d "$root/.restore.XXXXXXXX") || return 1
+  trap 'if [[ ! -e "$work/previous" ]]; then rm -rf -- "$work"; fi' EXIT
+  mkdir "$work/www" || return 1
+  gzip -dc -- "$backup_dir/db.sql.gz" > "$work/restore.sql" || return 1
+  [[ -s "$work/restore.sql" ]] || return 1
+  gzip -t -- "$backup_dir/files.tar.gz" || return 1
+  python3 - "$backup_dir/files.tar.gz" "$work/www" <<'PYTHON' || return 1
+import sys
+import tarfile
+try:
+    with tarfile.open(sys.argv[1], "r:gz") as archive:
+        archive.extractall(sys.argv[2], filter="data")
+except (OSError, tarfile.TarError) as exc:
+    sys.exit(f"Cannot restore file archive: {exc}")
+PYTHON
+  [[ -f "$work/www/wp-config.php" && ! -L "$work/www/wp-config.php" ]] || return 1
+  mv "$work/www/wp-config.php" "$work/config" || return 1
+  chmod 0600 "$work/config" || return 1
+  chown "$SITE_USER:$SITE_GROUP" "$work/config" || return 1
+  chown -Rh "$SITE_USER:$SITE_GROUP" "$work/www" || return 1
+  chmod --reference="$root/www" "$work/www" || return 1
+  db_name=$(grep DB_NAME "$root/wp-config.php" | cut -d"'" -f4) || return 1
+  db_user=$(grep DB_USER "$root/wp-config.php" | cut -d"'" -f4) || return 1
+  db_pass=$(grep DB_PASSWORD "$root/wp-config.php" | cut -d"'" -f4) || return 1
+  for field in DB_NAME DB_USER DB_PASSWORD DB_HOST; do
+    [[ "$(grep "$field" "$root/wp-config.php")" == "$(grep "$field" "$work/config")" ]] ||
+      { error "Backup database settings differ from the target site."; return 1; }
+  done
+  create_rollback_snapshot "$domain" wordpress || return 1
+  export MYSQL_PWD="$db_pass"
+  local schema_objects_sql
+  schema_objects_sql=$(cat <<'SQL'
+SELECT CONCAT('SET @stmt=CONVERT(0x',
+              HEX(CONCAT('DROP ', IF(TABLE_TYPE='VIEW','VIEW','TABLE'),
+                         ' IF EXISTS `', REPLACE(TABLE_NAME,'`','``'), '`')),
+              ' USING utf8mb4); PREPARE cleanup FROM @stmt; EXECUTE cleanup; DEALLOCATE PREPARE cleanup;')
+FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()
+SQL
+  )
+  mysql --batch --skip-column-names --raw -u"$db_user" "$db_name" -e "$schema_objects_sql" |
+    LC_ALL=C sort > "$work/original-objects" || return 1
+  mysqldump --single-transaction -u"$db_user" "$db_name" > "$work/previous.sql" || return 1
+  mv "$root/www" "$work/previous" || return 1
+  if ! mv "$root/wp-config.php" "$work/previous.config"; then
+    mv "$work/previous" "$root/www"
+    return 1
   fi
-  # ==== Restore database ====
-  info "Restoring database."
-  db_name=$(grep DB_NAME "$config_path" | cut -d"'" -f4)
-  db_user=$(grep DB_USER "$config_path" | cut -d"'" -f4)
-  db_pass=$(grep DB_PASSWORD "$config_path" | cut -d"'" -f4)
-  pv "$backup_dir/db.sql.gz" | gunzip | mysql -u"$db_user" -p"$db_pass" "$db_name"
-  # ==== Fix permissions ====
-  chown -R "$web_user":"$SITE_GROUP" "$site_dir"
-  chown "$web_user":"$SITE_GROUP" "$config_path"
-  chmod 644 "$config_path"
+  if ! mv "$work/www" "$root/www" || ! mv "$work/config" "$root/wp-config.php" ||
+     ! MYSQL_PWD="$db_pass" mysql -u"$db_user" "$db_name" < "$work/restore.sql"; then
+    if ! mysql --batch --skip-column-names --raw -u"$db_user" "$db_name" -e "$schema_objects_sql" |
+       LC_ALL=C sort > "$work/current-objects"; then
+      error "Could not inspect the database. Recovery files retained at $work."
+      return 1
+    fi
+    printf '%s\n' 'SET FOREIGN_KEY_CHECKS=0;' > "$work/recover.sql" || return 1
+    LC_ALL=C comm -13 "$work/original-objects" "$work/current-objects" >> "$work/recover.sql" || return 1
+    cat "$work/previous.sql" >> "$work/recover.sql" || return 1
+    if ! mysql -u"$db_user" "$db_name" < "$work/recover.sql"; then
+      error "Database recovery failed. Recovery files retained at $work."
+      return 1
+    fi
+    [[ ! -d "$root/www" ]] || mv "$root/www" "$work/rejected" || return 1
+    mv -f "$work/previous.config" "$root/wp-config.php" || return 1
+    mv "$work/previous" "$root/www" || return 1
+    return 1
+  fi
+  rm -rf -- "$work"
   success "Restore complete for $domain"
-}
+)
 wp_backup_scheduler() {
   local wp_domain="${1:-${domain:-}}"
   [[ "$wp_domain" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || {
@@ -315,8 +389,8 @@ wp_backup_scheduler() {
     return 1
   }
   cat <<EOF >"/etc/cron.d/one-click-wp-backups-$wp_domain"
-0 2 * * * root bash /var/cache/one-click/wordpress.sh -wpback $wp_domain    #One-Click WP Backup
-30 2 * * * root bash /var/cache/one-click/wordpress.sh -wprotate $wp_domain #One-Click WP Rotate
+0 2 * * * root bash /var/cache/one-click/wordpress.sh -wpback $wp_domain
+30 2 * * * root bash /var/cache/one-click/wordpress.sh -wprotate $wp_domain
 EOF
 }
 wp_backup_rotate() {
@@ -365,7 +439,7 @@ select_wp_domain() {
 wp_backup_interactive() {
   central_menu wordpress
 }
-################################### MENUS ####################################
+
 web_logs() {
   while true; do
     paste <(printf "${blue}%s${reset}\n" \
@@ -652,10 +726,10 @@ wp_restore_int() {
   backup_dir="${backups[$((choice-1))]}"
   wp_restore "$domain" "$backup_dir"
 }
-# ==== Install WP-CLI ====
+
 install_wp_cli() {
-  # The WP-CLI invocation in One-Click always uses this managed PHAR location.
-  # Do not treat a different `wp` executable in PATH as proof it exists here.
+
+
   local target="/usr/local/bin/wp" tmp=""
   if [[ -s "$target" ]]; then
     php "$target" --info >/dev/null 2>&1 || {
@@ -680,7 +754,6 @@ install_wp_cli() {
   rm -f -- "$tmp"
 }
 
-# ==== Configure DB ====
 install_db() {
   info "Updating System"
   "$pkg_mgr" -y update 2> /dev/null
@@ -726,8 +799,8 @@ configure_db() {
   provision_success=0
   local db="one_click:${domain}:$(openssl rand -hex 4):$dbuser"
   local user_exists="" sql_password="" meta="/etc/one-click/wordpress/$domain/meta.conf"
-  # Protect the SQL identifier and literal contexts without changing the
-  # existing One-Click database naming convention.
+
+
   if [[ ! "$dbuser" =~ ^[A-Za-z0-9_]+$ || -z "$dbpass" || ${#db} -gt 64 ]]; then
     error "Invalid database user/password or generated database name is longer than 64 characters."
     return 1
@@ -760,7 +833,7 @@ configure_db() {
     error "Could not grant WordPress database privileges."
     return 1
   fi
-  # Authentication must work before WP-CLI attempts the core installation.
+
   if ! MYSQL_PWD="$dbpass" mysql -h localhost -u "$dbuser" -Nse 'SELECT 1' "$db" >/dev/null; then
     error "WordPress database account cannot authenticate to its database."
     return 1
@@ -777,9 +850,8 @@ configure_db() {
   return 0
 }
 
-# ==== Download WP ====
 download_wp() {
-  . /etc/one-click/wordpress/$domain/meta.conf
+  read_site_metadata "/etc/one-click/wordpress/$domain/meta.conf" || return 1
   if [[ -f "${site}/wp-config.php" ]]; then
     warn "WordPress already exists at $site"
     read -rp "${cyan}[USER]${reset} Skip WP installation and continue (y|n)? " choice
@@ -798,14 +870,14 @@ download_wp() {
       return 1
     fi
   fi
-  # ==== Ensure mysqli in the isolated site runtime ====
+
   local site_php_cli
   site_php_cli="$(site_php_cli_bin "$domain")" || return 1
   if ! "$site_php_cli" -m | grep -qi '^mysqli$'; then
     error "The isolated PHP runtime for $domain does not provide mysqli."
     return 1
   fi
-  # ==== Configure WP ====
+
   if ! $wp_cmd config create \
     --dbname="$DB_NAME" \
     --dbuser="$dbuser" \
@@ -814,7 +886,7 @@ download_wp() {
     return 1
   fi
 }
-# ==== Install ====
+
 install_wp() {
   if $wp_cmd core is-installed >/dev/null 2>&1; then
     warn "WordPress already installed, skipping install"
@@ -834,7 +906,7 @@ install_wp() {
     return 1
   fi
 }
-# ==== Harden ====
+
 harden_wp() {
   $wp_cmd config set DISALLOW_FILE_EDIT true --raw
   $wp_cmd config shuffle-salts
@@ -842,7 +914,7 @@ harden_wp() {
   find /etc/one-click/wordpress/$domain/www -type d -exec chmod 755 {} \;
   find /etc/one-click/wordpress/$domain/www -type f -exec chmod 644 {} \;
 }
-####################### MOVE TO FUNCTIONS ############################
+
 draw_box() {
   local title line max_len lines width bar
   title="$1"
@@ -863,8 +935,8 @@ draw_box() {
   done
   echo -e "\e[34m╚${bar}╝\e[0m"
 }
-####################################
-# ==== Plugins ====
+
+
 wp_plugins() {
   if ! $wp_cmd plugin install wordfence wp-super-cache --activate; then
     warn "Failed to install one or more baseline WordPress plugins."
@@ -904,7 +976,7 @@ wp_plugins() {
   fi
   success "Isolated Redis/Valkey cache configured for $domain."
 }
-# ==== REDIS ====
+
 setup_redis() {
   local domain="$1"
   local meta=""
@@ -1096,7 +1168,7 @@ redis_menu() {
     error "Redis metadata not found for $domain."
     return 0
   fi
-  . "$meta"
+  read_site_metadata "$meta" || return 1
   instance_service="${REDIS_SERVICE:-$instance_service}"
   instance_sock="${REDIS_SOCK:-}"
   instance_conf="${REDIS_CONF:-}"
@@ -1184,9 +1256,9 @@ redis_menu() {
     esac
   done
 }
-# ==== WP Staging ====
-# Clone WordPress into a private temporary directory, then publish it only after
-# its database and core have been verified.  A pre-existing stage is never overwritten.
+
+
+
 wp_staging() (
   local domain="${1:-${domain:-}}"
   local prod="/etc/one-click/wordpress/$domain"
@@ -1208,8 +1280,8 @@ wp_staging() (
     error "Staging path already exists at $stage. It was left untouched; inspect or delete it using the staging menu before recreating."
     return 1
   fi
-  # Metadata is created by the original One-Click WordPress installer.
-  . "$meta"
+
+  read_site_metadata "$meta" || return 1
   user="${SITE_USER:-}"
   group="${SITE_GROUP:-${webserver_user:-}}"
   if [[ -z "$user" || -z "$group" ]] || ! id "$user" >/dev/null 2>&1; then
@@ -1232,8 +1304,8 @@ wp_staging() (
   fi
   mkdir -p "$staging_root" || return 1
   work_dir="$(mktemp -d "$staging_root/.${domain}.build.XXXXXXXX")" || return 1
-  # Only the temporary directory and database created in this invocation may
-  # be cleaned up on failure; production and existing staging are never deleted.
+
+
   trap 'if (( ! committed )); then
           [[ -z "$work_dir" || ! -d "$work_dir" ]] || rm -rf -- "$work_dir"
           if (( db_created )) && [[ "$stage_db" =~ ^stage_[a-f0-9]{12}$ ]]; then
@@ -1270,8 +1342,8 @@ wp_staging() (
     error "Staging database grant failed. Database will be removed."
     return 1
   fi
-  # Critical ordering: change the *cloned* wp-config.php before importing,
-  # otherwise WP-CLI would import into the production database.
+
+
   if ! wp_staging_cli "$domain" "$user" "$work_dir/www" config set DB_NAME "$stage_db" --type=constant; then
     error "Could not point the cloned WordPress configuration at the staging database."
     return 1
@@ -1289,7 +1361,7 @@ wp_staging() (
     error "Cloned WordPress did not pass the core installation check."
     return 1
   fi
-  # HTTP must be valid even when the staging DNS/ACME check is unavailable.
+
   if ! wp_staging_cli "$domain" "$user" "$work_dir/www" search-replace "https://$domain" "http://staging.$domain" --skip-columns=guid ||
      ! wp_staging_cli "$domain" "$user" "$work_dir/www" search-replace "http://$domain" "http://staging.$domain" --skip-columns=guid ||
      ! wp_staging_cli "$domain" "$user" "$work_dir/www" option update home "http://staging.$domain" ||
@@ -1297,7 +1369,7 @@ wp_staging() (
     error "Staging URL migration failed. Incomplete stage will not be published."
     return 1
   fi
-  # The managed WordPress configuration may pin its content URL separately.
+
   if grep -q 'WP_CONTENT_URL' "$work_dir/wp-config.php"; then
     if ! wp_staging_cli "$domain" "$user" "$work_dir/www" config set WP_CONTENT_URL "http://staging.$domain/wp-content" --type=constant; then
       error "Could not update the cloned content URL."
@@ -1315,10 +1387,10 @@ wp_staging() (
   return 0
 )
 wp_staging_push() {
-  # Previous implementation rsync --delete'd the stage over production and
-  # then exported/imported production's own DB, risking irreversible loss.
-  # No destructive action is allowed until push has a verified transaction.
-  error "Staging push is disabled: the legacy implementation can overwrite production with incomplete staging data."
+
+
+
+  error "Staging push is unavailable."
   warn "No production files or databases were changed. Use verified backup/restore procedures instead."
   return 0
 }
@@ -1400,7 +1472,7 @@ enable_staging_ssl() {
     warn "$staging_domain resolves through other IPs (possible proxy/NAT). Attempting ACME instead of incorrectly rejecting DNS."
   fi
   if [[ -z "$le_email" && -f "/etc/one-click/wordpress/$domain/meta.conf" ]]; then
-    . "/etc/one-click/wordpress/$domain/meta.conf"
+    read_site_metadata "/etc/one-click/wordpress/$domain/meta.conf" || return 1
     if [[ -n "${SITE_USER:-}" ]]; then
       local wp_cmd="$(site_wp_cli_command "$domain" "$SITE_USER" "/etc/one-click/wordpress/$domain/www")" || return 1
       le_email=$($wp_cmd option get admin_email 2>/dev/null || true)
@@ -1555,8 +1627,8 @@ EOF
   systemctl reload "$service" >/dev/null 2>&1 || return 1
   return 0
 }
-# Allow the WordPress staging document root through the *same site's*
-# open_basedir and systemd sandbox. Existing PHP isolation remains in place.
+
+
 wp_staging_runtime_access() {
   local domain="$1"
   local path="/etc/one-click/wordpress/staging/$domain"
@@ -1589,8 +1661,8 @@ wp_staging_runtime_access() {
     sed -i "s|^ReadWritePaths=|ReadWritePaths=-${path} |" "$unit" || return 1
     changed=1
   fi
-  # Restart also when a directory was newly created after the first FPM
-  # start; this refreshes systemd's read-only /etc bind-mount rules.
+
+
   if ! systemctl daemon-reload || ! systemctl restart "php-fpm@$domain" ||
      ! systemctl is-active --quiet "php-fpm@$domain"; then
     cp -a "$backup/pool.conf" "$pool"
@@ -1607,7 +1679,7 @@ wp_staging_runtime_access() {
 wp_staging_enable() {
   local domain="$1"
   local meta="/etc/one-click/wordpress/$domain/meta.conf"
-  [[ -f "$meta" ]] && . "$meta"
+  if [[ -f "$meta" ]]; then read_site_metadata "$meta" || return 1; fi
   webserver="${WEBSERVER:-${webserver:-}}"
   if [[ ! -d "/etc/one-click/wordpress/staging/$domain/www" ]]; then
     wp_staging "$domain" || return 0
@@ -1620,8 +1692,8 @@ wp_staging_enable() {
     error "Staging WordPress is incomplete. Refusing to activate a broken vhost."
     return 0
   fi
-  # FPM is sandboxed: stage/www must be allowed both in open_basedir and
-  # systemd ReadWritePaths before any staging PHP request can succeed.
+
+
   if ! wp_staging_runtime_access "$domain"; then
     error "Staging vhost was not activated because PHP-FPM cannot access the staging tree."
     return 0
@@ -1650,7 +1722,7 @@ wp_staging_disable() {
   local domain="$1"
   local meta="/etc/one-click/wordpress/$domain/meta.conf"
   local service=""
-  [[ -f "$meta" ]] && . "$meta"
+  if [[ -f "$meta" ]]; then read_site_metadata "$meta" || return 1; fi
   webserver="${WEBSERVER:-${webserver:-}}"
   rm -f \
     "/etc/nginx/sites-enabled/staging.${domain}.conf" \
@@ -1697,8 +1769,8 @@ wp_staging_disable() {
   success "Staging disabled for $domain"
   return 0
 }
-# The old menu referenced wp_staging_delete without implementing it.
-# Quarantine instead of permanently deleting an unverified stage/database.
+
+
 wp_staging_delete() {
   local domain="$1"
   local stage="/etc/one-click/wordpress/staging/$domain"
@@ -1737,7 +1809,7 @@ staging_status() {
   echo "OFF"
   return 0
 }
-# ===== WordPress main menu =====
+
 wp_menu() {
   select_wp_domain manage "WordPress site"
   config_dir="$base/wordpress/config"
@@ -1793,7 +1865,7 @@ wp_submenu() {
     esac
   done
 }
-# ===== Staging submenu =====
+
 wp_staging_menu() {
   local domain="$1"
   options=(
@@ -1838,7 +1910,7 @@ wp_rollback_menu() {
     esac
   done
 }
-# ==== Install Webserver ====
+
 install_webserver() {
   local mode="$1"
   local target_domain="${2:-}"
@@ -1917,7 +1989,7 @@ EOF
       case "$mode" in
         wordpress) nginx_conf "$enable_hsts" || return 1 ;;
         nextcloud) nc_nginx_conf "$enable_hsts" || return 1 ;;
-        nodejs) : ;; # Node.js installs its own reverse proxy after backend creation.
+        nodejs) : ;;
         *) nginx_static_conf "$domain" "$site_dir" "$enable_hsts" || return 1 ;;
       esac
       if [[ "$mode" == "nextcloud" && -f /etc/nginx/mime.types ]] && \
@@ -1941,7 +2013,7 @@ EOF
       case "$mode" in
         wordpress) apache_conf "$enable_hsts" || return 1 ;;
         nextcloud) nc_apache_conf "$enable_hsts" || return 1 ;;
-        nodejs) : ;; # Node.js installs its own reverse proxy after backend creation.
+        nodejs) : ;;
         *) apache_static_conf "$domain" "$site_dir" "$enable_hsts" || return 1 ;;
       esac
       if [[ "$pkg_mgr" == "apt" || "$pkg_mgr" == "apt-get" ]]; then
@@ -1969,7 +2041,6 @@ EOF
   return 0
 }
 
-# ==== Webservers Configs ====
 install_php_mods() {
   if [[ "$pkg_mgr" == "apt" || "$pkg_mgr" == "apt-get" ]]; then
     if ! "$pkg_mgr" install -y \
@@ -2013,7 +2084,7 @@ install_php_mods() {
   fi
   return 0
 }
-# ==== Nginx ====
+
 nginx_conf() {
   enable_hsts="${1:-}"
   mkdir -p /var/log/one-click/${domain}/nginx
@@ -2075,7 +2146,7 @@ EOF
   systemctl enable nginx --now
   systemctl reload nginx
 }
-# ==== NextCloud Nginx Conf ====
+
 nc_nginx_conf() {
   enable_hsts="${1:-no}"
   mkdir -p /var/log/one-click/${domain}/nginx
@@ -2205,7 +2276,7 @@ EOF
   systemctl enable nginx --now
   systemctl reload nginx
 }
-# ==== NextCloud Apache Conf ====
+
 nc_apache_conf() {
   local enable_hsts="${1:-no}"
   if [[ "$pkg_mgr" == "apt" ]]; then
@@ -2288,7 +2359,7 @@ EOF
     fi
   fi
 }
-# ==== Apache ====
+
 apache_conf() {
   enable_hsts="${1:-}"
   if [[ "$mode" == "static" ]]; then
@@ -2311,7 +2382,7 @@ apache_conf() {
 <VirtualHost *:80>
     ServerName $domain
     ServerAlias www.$domain
-    #Redirect permanent / https://$domain/
+
 
     DocumentRoot /etc/one-click/$mode_ver/$domain/www
 
@@ -2349,7 +2420,7 @@ install_self_signed_certificate() {
     return 1
   fi
   meta="$dir/meta.conf"
-  [[ -f "$meta" ]] && . "$meta"
+  if [[ -f "$meta" ]]; then read_site_metadata "$meta" || return 1; fi
   webserver="${WEBSERVER:-${webserver:-}}"
   cert_dir="$dir/cert"
   cert_file="$cert_dir/${domain}-oneclick_selfsigned-fullchain.pem"
@@ -2422,32 +2493,27 @@ webroot_nginx_template() {
   fi
   sed -Ei '/listen (\[::\]:)?80;|^\}/d;' "$nginx_conf_file"
   cat << EOF >> "$nginx_conf_file"
-    listen 443 ssl; # Managed By One-Click
-    listen [::]:443 ssl; # Managed By One-Click
-    ssl_certificate /etc/letsencrypt/live/$domain/fullchain.pem; # Managed By One-Click
-    ssl_certificate_key /etc/letsencrypt/live/$domain/privkey.pem; # Managed By One-Click
-
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    ssl_certificate /etc/letsencrypt/live/$domain/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/$domain/privkey.pem;
 }
 server {
     if (\$host = www.$domain) {
         return 301 https://\$host\$request_uri;
-    } # Managed By One-Click
-
-
+    }
     if (\$host = $domain) {
         return 301 https://\$host\$request_uri;
-    } # Managed By One-Click
-
-
+    }
     listen 80;
     listen [::]:80;
     server_name $domain www.$domain;
-    return 404; # Managed By One-Click
+    return 404;
 }
 EOF
 
 }
-# ==== Intro Message ====
+
 start_screen() {
   local mode default_site site
   clear
@@ -2511,7 +2577,7 @@ EOF
   export mode
   return 0
 }
-# ==== LetsEncrypt ====
+
 install_letsencrypt() {
   local mode="${1:-}"
   local site="" meta="" webroot="" plugin="" service=""
@@ -2545,7 +2611,7 @@ install_letsencrypt() {
       webroot="/etc/one-click/sites/$domain/www"
       ;;
   esac
-  [[ -f "$meta" ]] && . "$meta"
+  if [[ -f "$meta" ]]; then read_site_metadata "$meta" || return 1; fi
   webserver="${WEBSERVER:-${webserver:-}}"
   web_user="${SITE_USER:-${web_user:-}}"
   if [[ -z "${email:-}" && "$mode" == "wordpress" && -n "$web_user" ]]; then
@@ -2668,13 +2734,13 @@ install_letsencrypt() {
 letsencrypt_autorenew() {
   info "Configuring Let's Encrypt auto-renewal"
   cat > /etc/cron.d/one-click-letsencrypt <<'EOF'
-0 3 * * * root certbot renew --quiet --deploy-hook "systemctl reload nginx >/dev/null 2>&1 || systemctl reload apache2 >/dev/null 2>&1 || systemctl reload httpd >/dev/null 2>&1" # One-Click TLS renewal
+0 3 * * * root certbot renew --quiet --deploy-hook "systemctl reload nginx >/dev/null 2>&1 || systemctl reload apache2 >/dev/null 2>&1 || systemctl reload httpd >/dev/null 2>&1"
 EOF
   chmod 644 /etc/cron.d/one-click-letsencrypt
   success "Auto-renew enabled"
   return 0
 }
-# === Run Script ====
+
 run_script() {
   start_screen wordpress
   echo
@@ -2764,8 +2830,8 @@ run_script() {
     fi
     break
   done
-  # Never adopt an existing/partial installation and then run the cleanup
-  # trap over it. Recovery of an existing site is a separate, manual action.
+
+
   if [[ -e "/etc/one-click/wordpress/$domain" || -L "/etc/one-click/wordpress/$domain" ]]; then
     error "WordPress path already exists for $domain. Existing data was not changed."
     return 0
@@ -2773,9 +2839,9 @@ run_script() {
   web_user="${admin:4}_$(echo -n "$domain" | sha1sum | cut -c1-8)"
   export admin web_user
   site="/etc/one-click/wordpress/$domain/www"
-  # No site files, metadata or accounts are created before confirmation.
-  # Resolve WP-CLI only after create_isolated_php_runtime has selected the
-  # site's PHP version. Resolving before it captured the system PHP instead.
+
+
+
   echo
   if [[ "$centos_ver" -lt 10 ]]; then
     while true; do
@@ -2789,7 +2855,7 @@ run_script() {
     warn "CentOS $centos_ver does not support redis"
     enable_redis=n
   fi
-  #read -rp "${cyan}[USER]${reset} Enable Cloudflare (y|n): " enable_cloudflare
+
   while true; do
     read -rp "${cyan}[USER]${reset} Enable Staging? (y|n) " enable_staging
     if [[ "$enable_staging" =~ ^[Y|y|yes|Yes|n|N|no|No]$ ]]; then
@@ -2830,7 +2896,6 @@ run_script() {
     enable_hsts="yes"
   fi
 
-  # ==== Selection Summary Confirmation ====
   [[ "$enable_redis" == "n" ]] && redis=No || redis=Yes
   [[ "$enable_staging" == "n" ]] && staging_status=No || staging_status=Yes
   printf "${blue}%s${reset}\n" \
@@ -2860,7 +2925,7 @@ run_script() {
     exit 1
   fi
   trap "cleanup_failed_provision  $provision_success wordpress" EXIT INT TERM ERR
-  # Provisioning now begins; nothing is changed when the user cancels.
+
   if ! mkdir -p "$site" || ! touch "/etc/one-click/wordpress/$domain/meta.conf"; then
     error "Could not create the new WordPress site directory."
     return 1
@@ -2883,7 +2948,7 @@ DB_ENABLED=true
 TYPE=wordpress
 WEBSERVER_SERVICE=$webserver
 EOF
-  # ==== Install Dependancies ====
+
   if [[ "$proceed" == "y" || "$proceed" == "yes" ]]; then
     info "Updating System"
     "$pkg_mgr" -y update
@@ -2914,7 +2979,7 @@ EOF
   fi
   info "Enabling PHP"
   check_permissions "$domain"
-  # The matching site PHP CLI is available only after FPM runtime creation.
+
   wp_cmd="$(site_wp_cli_command "$domain" "$web_user" "$site")" || {
     error "Unable to resolve the installed site's PHP/WP-CLI runtime."
     return 1
@@ -2936,9 +3001,9 @@ EOF
     error "WordPress core install failed. Provisioning cannot continue."
     return 1
   fi
-  # Preserve the original One-Click config template and substitute BOTH
-  # placeholder forms. WP-CLI writes each constant before the normal
-  # wp-settings.php bootstrap instead of appending it at end-of-file.
+
+
+
   if ! wp_staging_cli "$domain" "$web_user" "$site" config set ONECLICK_PLATFORM_BOOTSTRAP true --raw --type=constant ||
      ! wp_staging_cli "$domain" "$web_user" "$site" config set FS_METHOD direct --type=constant ||
      ! wp_staging_cli "$domain" "$web_user" "$site" config set WP_CONTENT_DIR "ABSPATH . 'wp-content'" --raw --type=constant ||
@@ -2947,8 +3012,8 @@ EOF
     error "WordPress bootstrap configuration failed."
     return 1
   fi
-  # Substitute the long token first, so replacing the short token cannot
-  # corrupt ONECLICK-DOMAIN_REPLACE into ONECLICK-example.org.
+
+
   if ! sed -i -e "s|ONECLICK-DOMAIN_REPLACE|$domain|g" -e "s|DOMAIN_REPLACE|$domain|g" "$source_config"; then
     error "WordPress domain-template substitution failed."
     return 1
@@ -2975,17 +3040,17 @@ EOF
       exit 1
     fi
   fi
-  mkdir -p /etc/one-click/wordpress/backups
-  chmod -R 700 /etc/one-click/wordpress/backups
-  chown "$web_user":"$webserver_user" /etc/one-click/wordpress/backups
-  chown "$web_user":"$webserver_user" /etc/one-click/wordpress/$domain/meta.conf
-  # ==== Open Firewall ====
+  [[ ! -L /etc/one-click/wordpress/backups ]] || return 1
+  install -d -m 0700 -o root -g root /etc/one-click/wordpress/backups || return 1
+  chown root:root "/etc/one-click/wordpress/$domain/meta.conf" || return 1
+  chmod 0600 "/etc/one-click/wordpress/$domain/meta.conf" || return 1
+
   info "Opening firewall ports 80 and 443"
   one-click engine "allow $webserver" -y
   info "Installing Plugins"
   wp_plugins
   if ! $wp_cmd core is-installed >/dev/null 2>&1; then
-    error "WordPress could not be loaded after moving wp-config.php; refusing to report success."
+    error "WordPress could not load its configuration after wp-config.php was moved."
     return 1
   fi
   info "Configuring SSL"
@@ -3183,8 +3248,8 @@ check_permissions() {
   local bad=0 fixed=0 checked=0
 
   [[ -n "$domain" ]] || { error "No site selected for permissions check."; return 1; }
-  # The selected menu is authoritative. Do not depend on stale global variables
-  # or load unrelated Node.js metadata over WordPress/static metadata.
+
+
   case "$site_kind" in
     static|sites) site_kind="sites" ;;
     nodejs|apps/nodejs) site_kind="apps/nodejs" ;;
@@ -3221,8 +3286,8 @@ check_permissions() {
     error "Site metadata does not exist: $meta"
     return 1
   fi
-  # Parse only the three metadata fields needed. Sourcing the whole metadata
-  # file overwrote shell state and could select the wrong site's directory.
+
+
   while IFS='=' read -r key value || [[ -n "${key:-}" ]]; do
     case "$key" in
       SITE_DIR) site_dir="$value" ;;
@@ -3238,7 +3303,7 @@ check_permissions() {
     error "Directory does not exist: $site_dir"
     return 1
   fi
-  # Avoid recursive ownership changes outside the selected site's own tree.
+
   local trusted_root="/etc/one-click/$site_kind/$domain" resolved_root resolved_dir
   resolved_root="$(realpath -e -- "$trusted_root")" || return 1
   resolved_dir="$(realpath -e -- "$site_dir")" || return 1
@@ -3265,8 +3330,8 @@ check_permissions() {
         bad=$((bad + 1))
       fi
     fi
-  # Only repair website files. DB registry and password files must remain under
-  # their own protected ownership, and symlinks must not lead outside the site.
+
+
   done < <(find "$site_dir" -type l -prune -o -print0)
   echo
   warn "Permissions scan complete"
@@ -3280,7 +3345,7 @@ check_permissions() {
   fi
   sleep 10
 }
-############################## APPS (NODEjs) #############################################
+
 app_exists() {
   local runtime="$1"
   local domain="$2"
@@ -3291,7 +3356,7 @@ app_user_from_domain() {
   tmp="$(mktemp)" || return 1
   suffix="${tmp##*.}"
   rm -f -- "$tmp"
-  # Linux account names may be length-limited: keep unique prefix and domain hint.
+
   printf '%s-%s\n' "$suffix" "${domain//./-}" | tr -cd 'a-zA-Z0-9-\n' | cut -c 1-32
 }
 app_runtime_path() {
@@ -3301,7 +3366,7 @@ app_runtime_path() {
 }
 app_allocate_port() {
   local used port reserved="" meta allocated
-  # Listening sockets alone are insufficient: stopped apps still own their port.
+
   used="$(ss -lnt | awk 'NR>1 {split($4,a,":"); print a[length(a)]}')" || return 1
   for meta in "${app_dir}/nodejs/"*/meta.conf; do
     [[ -f "$meta" ]] || continue
@@ -3730,7 +3795,7 @@ ensure_isolated_nodejs() {
   fi
   success "Isolated Node.js engine placed at ${node_dir}/bin/node"
 }
-# Keep app data writable, but control metadata, binaries and backups admin-owned.
+
 app_fix_permissions() {
   local domain="$1" root meta user group dir
   root="$(app_runtime_path nodejs "$domain")"
@@ -3742,7 +3807,7 @@ app_fix_permissions() {
   id "$user" >/dev/null 2>&1 && getent group "$group" >/dev/null 2>&1 || { error "Missing Node.js user/group"; return 1; }
   for dir in app logs env run config releases .npm; do
     mkdir -p "$root/$dir" || return 1
-    # Do not traverse symlinks into another application's files.
+
     find "$root/$dir" -type l -prune -o -exec chown "$user:$group" {} + || return 1
   done
   mkdir -p "$root/backups" || return 1
@@ -3793,7 +3858,7 @@ app_create_nodejs_steps() {
   app_create_directories "$runtime" "$domain" || return 1
   ensure_isolated_nodejs "$root" "$domain" || return 1
   if [[ -n "$git_repo" ]]; then
-    # An existing but empty target is valid for git clone.
+
     git clone -- "$git_repo" "$root/app" || { error "Git clone failed"; return 1; }
   fi
   if [[ ! -f "${root}/app/package.json" && -n "$git_repo" ]]; then
@@ -3884,7 +3949,7 @@ EOF
   app_write_runtime "$runtime" "$domain" "$port" "npm start" "$user" || return 1
   app_generate_systemd "$runtime" "$domain" || return 1
   one-click engine "allow $webserver" -y || return 1
-  # SSL is optional in this product: preserve its retry/skip behavior.
+
   install_letsencrypt nodejs
 }
 app_create_nodejs() {
@@ -3917,7 +3982,7 @@ app_create_nodejs() {
   [[ -n "$webserver_user" ]] && id "$webserver_user" >/dev/null 2>&1 || { error "Webserver account missing"; return 1; }
   read -rp "${cyan}[USER]${blue} Enable HSTS: ${reset}" enable_hsts
   [[ "${enable_hsts,,}" =~ ^(y|yes)$ ]] && enable_hsts=yes || enable_hsts=no
-  # A domain can belong to only one One-Click site type or existing vhost.
+
   local other
   for other in "${app_dir}/nodejs/$domain" "/etc/one-click/sites/$domain" "/etc/one-click/wordpress/$domain" "/etc/one-click/nextcloud/$domain"; do
     [[ ! -e "$other" && ! -L "$other" ]] || { error "Domain is already managed: $other"; return 1; }
@@ -3925,7 +3990,7 @@ app_create_nodejs() {
   app_nodejs_vhost_available "$domain" || return 1
   port="$(app_allocate_port)" || { error "No free Node.js backend port"; return 1; }
   root="$(app_runtime_path "$runtime" "$domain")"
-  # No filesystem/user mutations occur before all the preflight checks above.
+
   mkdir -p -- "$root" || return 1
   user="$(app_user_from_domain "$domain")"
   if id "$user" >/dev/null 2>&1; then
@@ -3938,7 +4003,7 @@ app_create_nodejs() {
   fi
   user_created=1
   app_provision_active=1
-  # EXIT safeguard applies only to this new Node.js application's resources.
+
   trap 'if [[ "${app_provision_active:-0}" == 1 ]]; then app_nodejs_cleanup_partial "$domain" "$root" "$user" "$webserver" "$user_created"; fi' EXIT
   cat > "$root/meta.conf" <<EOF
 USER=$user
@@ -3959,7 +4024,7 @@ EOF
     error "Node.js installation failed; partial resources removed"
     return 1
   fi
-  # Routing entry only after successful provisioning.
+
   if ! grep -Fq $'127.0.0.1\t'"$domain" /etc/hosts 2>/dev/null; then
     grep -q '^# One-Click Routing$' /etc/hosts 2>/dev/null || echo '# One-Click Routing' >> /etc/hosts
     sed -i.one-click_bak "/^# One-Click Routing$/a 127.0.0.1\t${domain}\t# One-Click Entry" /etc/hosts || warn "Local hosts entry could not be added"
@@ -3969,7 +4034,7 @@ EOF
   printf "${magenta}[NODEjs]${reset} %s\n" "=================================================" "NODEJS APPLICATION CREATED" "=================================================" " " "Domain:  $domain" "Runtime: nodejs" "Port:    $port" "Path:    $root" " "
   success "Node.js hosting successfully configured and proxied"
 }
-# Node-specific removal does not call the PHP/database/Redis teardown function.
+
 app_delete() {
   local domain="$1" root user webserver service confirm
   root="$(app_runtime_path nodejs "$domain")"
@@ -3995,7 +4060,7 @@ app_delete() {
     rm -f -- "/etc/apache2/sites-enabled/$domain.conf" "/etc/apache2/sites-available/$domain.conf" "/etc/httpd/conf.d/$domain.conf"
     systemctl reload apache2 >/dev/null 2>&1 || systemctl reload httpd >/dev/null 2>&1 || warn "Apache reload failed after removal"
   fi
-  # Remove only the exact hosts entry created by One-Click.
+
   sed -i "/^127[.]0[.]0[.]1[[:space:]]\+${domain//./[.]}[[:space:]]*# One-Click Entry$/d" /etc/hosts 2>/dev/null || true
   rm -rf -- "$root"
   rm -rf -- "/var/log/one-click/$domain/apps/nodejs"
@@ -4006,7 +4071,7 @@ app_delete() {
   warn "Check for remaining SSL certificates and firewall rules before reusing $domain."
   success "Node.js application deleted: $domain"
 }
-# Node-specific backups never use static-site PHP/database restore handlers.
+
 app_backup() {
   local domain="$1" root dest timestamp
   root="$(app_runtime_path nodejs "$domain")"
@@ -4027,7 +4092,7 @@ app_restore() {
   root="$(app_runtime_path nodejs "$domain")"
   service="$(app_service_name nodejs "$domain")"
   [[ -d "$root/app" && -f "$root/runtime.json" ]] || { error "Node.js application not found"; return 1; }
-  # Latest first, including multiple backups taken in the same second.
+
   mapfile -d '' -t backups < <(find "$root/backups" -mindepth 2 -maxdepth 2 -type f -name app.tar.gz -printf '%T@ %p\0' 2>/dev/null | sort -z -nr | cut -z -d ' ' -f 2-)
   ((${#backups[@]})) || { warn "No Node.js app backups found"; return 0; }
   printf '%s\n' "Available Node.js application backups (source files only):"
@@ -4037,7 +4102,7 @@ app_restore() {
   [[ "$choice" == 0 ]] && return 0
   [[ "$choice" =~ ^[0-9]+$ ]] && ((choice>=1 && choice<=${#backups[@]})) || { error "Invalid backup selection"; return 1; }
   archive="${backups[choice-1]}"
-  # Never extract a backup with absolute, traversal or unexpected paths.
+
   while IFS= read -r rel; do
     [[ "$rel" == "app" || "$rel" == "app/" || "$rel" == app/* ]] || { error "Unexpected archive path: $rel"; return 1; }
     [[ "$rel" != *'/../'* && "$rel" != '../'* && "$rel" != *'/..' ]] || { error "Unsafe archive path: $rel"; return 1; }
@@ -4067,9 +4132,9 @@ app_restore() {
   rm -rf -- "$stage"
   success "Node.js application files restored; environment and runtime settings left intact"
 }
-# Node.js management. These helpers do not mutate WordPress, Nextcloud or static sites.
-# Migrate a previously installed Node.js service to the root-owned launcher.
-# Backup and restore the unit if systemd rejects the replacement.
+
+
+
 app_nodejs_ensure_service_launcher() {
   local domain="$1" root unit dropin
   root="$(app_runtime_path nodejs "$domain")"
@@ -4078,7 +4143,7 @@ app_nodejs_ensure_service_launcher() {
   [[ -f "$unit" && ! -L "$unit" ]] || { error "Node.js systemd unit is missing"; return 1; }
   app_nodejs_write_launcher "$root" || return 1
   if grep -Fqx "ExecStart=/bin/bash $root/.oneclick-start.sh" "$unit"; then return 0; fi
-  # Preserve the original unit: use a dedicated Node.js drop-in instead.
+
   mkdir -p -- "$(dirname "$dropin")" || return 1
   cat > "$dropin" <<EOF
 [Service]
@@ -4174,7 +4239,7 @@ app_nodejs_redeploy() {
   user="$(app_nodejs_owner "$domain")" || return 1
   read -rp "Update $domain, reinstall dependencies and restart? [y/N]: " choice
   [[ "$choice" =~ ^([yY]|[yY][eE][sS])$ ]] || { info "Cancelled"; return 0; }
-  # Admin-only rollback snapshot; no global cleanup and no other site's resources.
+
   stage="$(mktemp -d "$root/.node-redeploy.XXXXXXXX")" || return 1
   chmod 0700 "$stage" || { rm -rf "$stage"; return 1; }
   if ! cp -a "$root/app" "$stage/app"; then rm -rf "$stage"; error "Unable to create deployment rollback snapshot"; return 1; fi
@@ -4242,7 +4307,7 @@ app_nodejs_runtime_upgrade() {
   if ! tar -xJf "$stage/$tarball" -C "$stage/new" --strip-components=1 || [[ ! -x "$stage/new/bin/node" || ! -x "$stage/new/bin/npm" ]]; then
     rm -rf "$stage"; error "Downloaded Node.js runtime is incomplete"; return 1
   fi
-  # Keep previous engine until new engine is confirmed working.
+
   if ! mv "$root/node_bin" "$stage/previous"; then rm -rf "$stage"; return 1; fi
   if ! mv "$stage/new" "$root/node_bin" || ! systemctl restart "$service" || ! systemctl is-active --quiet "$service"; then
     rm -rf "$root/node_bin"
@@ -4339,8 +4404,8 @@ app_nodejs_ssl_menu() {
         fi
         ;;
       2)
-        # Reuse the global installer and its retry/skip behavior. Dynamic scoping
-        # keeps the selected domain local to this wrapper.
+
+
         ( install_letsencrypt nodejs )
         ;;
       3)
@@ -4496,7 +4561,7 @@ nodejs_board() {
       *) error 'Invalid option' ;;
     esac
     [[ -d "$root" ]] || return 0
-    # Back from a submenu means immediate return to this menu.
+
     case "$choice" in 12|15|17|19) continue ;; esac
     read -rp 'Press ENTER to return to the Node.js menu...' _
   done
@@ -4513,7 +4578,7 @@ apps_menu() {
     mkdir -p "$config_dir" && touch "$map_file" "$profiles_file"
   fi
 }
-############################## STATIC SITES ##############################################
+
 create_static_site() {
   local domain site_dir webserver_choice
   start_screen static
@@ -4589,8 +4654,8 @@ create_static_site() {
   if [[ "$robots" == "y" || "$robots" == "yes" ]]; then
     sitemap_robots $domain $site_dir
     cat <<EOF >/etc/cron.d/one-click-sitemap_robots
-# ==== Crawl site at 2am every week for changes to be submitted ====
-0 2 * * 0 root bash /var/cache/one-click/wordpress.sh --crawler $domain $site_dir       # One-Click $domain Crawler
+
+0 2 * * 0 root bash /var/cache/one-click/wordpress.sh --crawler $domain $site_dir
 EOF
   else
     info "Automated crawler can be set up from web-admin at a later time if preferred"
@@ -4623,7 +4688,7 @@ clone_static_site() {
   old_domain="$1"
   read -rp "${cyan}[USER]${reset} New cloned domain name: " new_domain
   echo
-  source /etc/one-click/sites/$old_domain/meta.conf
+  read_site_metadata "/etc/one-click/sites/$old_domain/meta.conf" || return 1
   old_site_dir="/etc/one-click/sites/${old_domain}/www"
   new_site_dir="/etc/one-click/sites/${new_domain}/www"
   [[ ! -d "$old_site_dir" ]] && {
@@ -4636,7 +4701,7 @@ clone_static_site() {
     error "$new_site_dir"
     return 1
   fi
-  # ==== Begin cloning ====
+
   info "Creating cloned website directory."
   mkdir -p "$new_site_dir"
   info "Copying website files."
@@ -4803,7 +4868,7 @@ static_backup() {
   domain="${1:-}"
   snap="${2:-}"
   resolve_type "$domain"
-  . /etc/one-click/${type}/${domain}/meta.conf
+  read_site_metadata "/etc/one-click/${type}/${domain}/meta.conf" || return 1
   base="/etc/one-click/${type}"
   if [[ -d "$base/$domain/www" ]]; then
     site="$base/$domain/www"
@@ -4836,7 +4901,7 @@ static_backup() {
   webserver="$WEBSERVER"
   info "Archiving files."
   tar -czf "$backup/$timestamp/files.tar.gz" -C "$site" .
-  # ==== Save vhost config ====
+
   info "Saving webserver configuration."
   case "$webserver" in
     nginx)
@@ -4848,7 +4913,7 @@ static_backup() {
       cp /etc/httpd/conf.d/$domain.conf "$backup/$timestamp/apache.conf"
       ;;
   esac
-  # ==== Database Backup ===
+
   if resolve_site_database "$domain"; then
     info "Backing up database $db_name"
     db_pass=$(<"${db_password_file:-${db_pass}}")
@@ -4863,7 +4928,7 @@ static_backup() {
   else
     db_included=false
   fi
-  # ==== Metadata ====
+
   cat > "$backup/$timestamp/meta.conf" <<EOF
 DOMAIN=$domain
 WEBSERVER=$webserver
@@ -4873,7 +4938,7 @@ TIMESTAMP=$timestamp
 POOL=enabled
 SLICE=enabled
 EOF
-  # ==== Manifest ====
+
   cat > "$backup/$timestamp/manifest.txt" <<EOF
 TYPE="$type"
 DOMAIN=$domain
@@ -4914,14 +4979,14 @@ static_restore() {
     die "Invalid site directory: $site_dir"
   }
   info "Loading metadata."
-  . "$base/$domain/meta.conf"
-  . "$backup_dir/meta.conf"
+  read_site_metadata "$base/$domain/meta.conf" || return 1
+  read_site_metadata "$backup_dir/meta.conf" || return 1
   . "$backup_dir/manifest.txt"
-  # ==== Restore files ====
+
   info "Restoring files."
   find "$site_dir" -mindepth 1 -delete
   tar -xzf "$backup_dir/files.tar.gz" -C "$site_dir"
-  # ==== Restore webserver ====
+
   info "Restoring webserver configuration."
   case "$WEBSERVER" in
     nginx)
@@ -4967,7 +5032,7 @@ static_restore() {
       fi
       ;;
   esac
-  # ==== Restore Database ====
+
   if [[ "$DB_INCLUDED" == "true" ]]; then
     if [[ -f "$backup_dir/db.sql.gz" ]]; then
       db_password_file=$(cat /etc/one-click/db-manager/secrets/db/${domain}.pass)
@@ -5019,8 +5084,8 @@ static_backup_scheduler() {
   local domain="${1:-}"
   [[ -z "$domain" ]] && { echo "[ERROR] No domain specified"; return 1; }
   cat <<EOF >/etc/cron.d/one-click-static-backups
-0 3 * * * root bash /var/cache/one-click/sites.sh -staticback $domain       # One-Click Static Backup
-30 3 * * * root bash /var/cache/one-click/sites.sh -staticrotate $domain    # One-Click Static Rotate
+0 3 * * * root bash /var/cache/one-click/sites.sh -staticback $domain
+30 3 * * * root bash /var/cache/one-click/sites.sh -staticrotate $domain
 EOF
     success "Cron jobs created for static site $domain"
 }
@@ -5060,7 +5125,7 @@ static_restore_int() {
   backup_dir="${backups[$((choice-1))]}"
   static_restore "$domain" "$backup_dir"
 }
-######################################## PHP MANAGER ##########################################
+
 detect_env() {
   passed_arg="${1:-}"
   if [[ -f /etc/debian_version ]]; then
@@ -5460,8 +5525,8 @@ site_wp_cli_command() {
   printf 'sudo -u %s %s -c /etc/one-click/php/%s/php.ini -d memory_limit=1024M /usr/local/bin/wp --path=%s\n' \
     "$user" "$cli" "$domain" "$path"
 }
-# Execute WP-CLI with the PHP version assigned to this site, without a
-# word-split command string. Only staging-related paths use this helper.
+
+
 wp_staging_cli() {
   local domain="$1" user="$2" path="$3" cli=""
   shift 3
@@ -5829,8 +5894,8 @@ create_isolated_php_runtime() {
   local user_ini_line='php_admin_value[user_ini.filename] = ""'
   if [[ "$type" == 'wordpress' ]]; then
     staging_allowed="/etc/one-click/wordpress/staging/${domain}/:"
-    # The staging path does not exist until after installation.  systemd's
-    # leading '-' makes it an optional read-write path at first start.
+
+
     staging_rw=" -/etc/one-click/wordpress/staging/${domain}"
   fi
   [[ -n "$domain" && -n "$site_user" && -n "$type" ]] || {
@@ -5968,12 +6033,13 @@ EOF
 create_rollback_snapshot() {
   local domain type ts base backup_source rollback_dir latest
   domain="$1"
-  resolve_type "$domain"
+  resolve_type "$domain" || return 1
   ts=$(date +%Y%m%d-%H%M%S)
   info "Creating rollback snapshot for $domain"
   if [[ "$type" == "wordpress" ]]; then
     base="/etc/one-click/wordpress"
     wp_backup "$domain" "ran" snap
+    return $?
   else
     base="/etc/one-click/${type}"
     static_backup "$domain" snap
@@ -6038,7 +6104,7 @@ rollback_restore() {
     read -rp "${cyan}[USER]${blue} Select snapshot ID to restore (0 to cancel): ${reset}" choice
     if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 0 && choice <= ${#snapshots[@]} )); then
       [[ "$choice" -eq 0 ]] && { error "Rollback cancelled"; return 1; }
-      #tmp="${backup_dir}/${snapshots[$((choice-1))]}"
+
       break
     else
       error "Invalid selection, try again"
@@ -6047,7 +6113,7 @@ rollback_restore() {
   local selected_snapshot="${snapshot_root}/${snapshots[$((choice-1))]}"
   info "Restoring rollback snapshot: ${snapshots[$((choice-1))]}"
   if [[ "$type" == "wordpress" ]]; then
-    wp_restore "$domain" "$selected_snapshot"
+    wp_restore "$domain" "$selected_snapshot" || return 1
   else
     static_restore "$domain" "$selected_snapshot"
   fi
@@ -6142,9 +6208,9 @@ web_log_view() {
     (color_error < "$log" | less -R) || true
   fi
 }
-##################################### SECURITY (GUARD) ##################################
+
 declare -gA offense_count
-# ==== Do Not Monitor IPs In Whitelist ====
+
 WHITELIST=("127.0.0.1")
 guard_dir="/etc/one-click/rule-engine/guard"
 monitor_history_file="$guard_dir/history"
@@ -6252,9 +6318,9 @@ monitor_web_logs() {
 submit_sitemap() {
   sitemap="$1"
   warn "${yellow}[*]${reset} Submitting sitemap: $sitemap"
-  # ==== Submit to Bing ====
+
   curl -s "https://www.bing.com/ping?sitemap=$sitemap" &> /dev/null && info "${green}[+]${reset} Bing submitted"
-  # ==== Submit to Yandex ====
+
   curl -s "https://webmaster.yandex.com/ping?sitemap=$sitemap" &> /dev/null && info "${green}[+]${reset} Yandex submitted"
   success "${green}[✓]${reset} Submission cycle complete"
 }
@@ -6343,7 +6409,7 @@ h1 {
 EOF
   while IFS= read -r file; do
     base="$(basename "$file")"
-    # ==== Ignore Hidden ====
+
     [[ "$base" =~ ^\. ]] && continue
     ext="${file##*.}"
     include=0
@@ -6353,7 +6419,7 @@ EOF
     esac
     [[ "$include" -eq 0 ]] && continue
     rel="${file#$site_dir}"
-    # ==== Normalize index files ====
+
     rel="$(sed 's/index\.\(html\|htm\|php\)$//' <<< "$rel")"
     rel="$(sed 's,//*,/,g' <<< "$rel")"
     url="${domain}${rel}"
@@ -6409,7 +6475,7 @@ EOF
 </body>
 </html>
 EOF
-# ==== Robots ====
+
   info "Generating robots page."
   cat > "$robots" <<EOF
 User-agent: *
@@ -6428,11 +6494,11 @@ EOF
     " - $html" \
     " - $robots"
   submit_sitemap "$sitemap"
-  # ==== Configure cron to crawl every week ====
+
   if [[ ! -f /etc/cron.d/one-click-sitemap_robots ]];then
     cat <<EOF >/etc/cron.d/one-click-sitemap_robots
-# Crawl site at 2am every week for changes to be submitted to Google
-0 2 * * 0 root bash /var/cache/one-click/wordpress.sh --crawler $domain $site_dir       # One-Click $domain Crawler
+
+0 2 * * 0 root bash /var/cache/one-click/wordpress.sh --crawler $domain $site_dir
 EOF
   fi
 }
@@ -6493,7 +6559,7 @@ view_security() {
   done < "$history"
   printf "${blue}└───────────────┴──────────────────────┴───────────────┴───────────────┴───────────────┘${reset}\n"
 }
-######################################## REMOTE BACKUP & RESTORE ##################################
+
 remote_backup() {
   local domain="$1"
   local type="$2"
@@ -6766,8 +6832,8 @@ get_current_profile() {
     echo -e "${blue}└──────────────────┴───────────────────────────────────────┘${reset}"
   fi
 }
-####################### PROFILES MANAGEMENT ################################
-# ==== Delete Profile ====
+
+
 profile_delete() {
   local profiles choice selected tmpfile current_profile
   mapfile -t profiles < <(
@@ -6801,12 +6867,12 @@ profile_delete() {
     error "Invalid selection"
   done
   validate_profile_integrity "$selected"
-  # ==== Protect defaults ====
+
   if [[ "$selected" == "local-default" ]]; then
     error "Cannot delete protected profile"
     return 1
   fi
-  # ==== Prevent deletion if assigned ====
+
   if grep -qE "^[^=]+=${selected}$" "$map_file" 2>/dev/null; then
     error "Profile '$selected' is still assigned to one or more domains"
     return 1
@@ -6823,7 +6889,7 @@ profile_delete() {
     !f
   ' "$profiles_file" > "$tmpfile"
   mv "$tmpfile" "$profiles_file"
-  # ==== Clear stale active profile ====
+
   if [[ -f "$current_profile_file" ]]; then
     current_profile=$(<"$current_profile_file")
     if [[ "$current_profile" == "$selected" ]]; then
@@ -6832,7 +6898,7 @@ profile_delete() {
   fi
   success "Profile '$selected' deleted"
 }
-# ==== Test Profile Connection ====
+
 remote_profile_test() {
   local profile ret
   [[ -f "$current_profile_file" ]] || {
@@ -7151,7 +7217,7 @@ run_rsync() {
       "$@"
   fi
 }
-###################################### DNS ###################################
+
 dns_verify_dependencies() {
   local dependencies=(curl jq openssl dig)
   local missing=()
@@ -7701,7 +7767,7 @@ dns_delete_zone() {
       fi
       ;;
     *)
-      warn "Provider-side automated zone deletion not implemented for '$PROVIDER'."
+      warn "Automatic zone deletion is unavailable for '$PROVIDER'."
       ;;
   esac
   rm -rf "$(dns_domain_path "$domain")"
@@ -7761,7 +7827,7 @@ dns_delete_record_backend() {
   success "Record '${record_id_or_host}' removed from $domain."
 }
 dns_bind_zone_file() {
-  echo "/etc/bind/zones/db.$1"  # Adjust path to match your BIND directory layout
+  echo "/etc/bind/zones/db.$1"
 }
 dns_menu() {
   if ! command -v select_fqdn &>/dev/null; then
@@ -7797,14 +7863,14 @@ dns_menu() {
     esac
   done
 }
-################################### NEXTCLOUD ################################
+
 install_nextcloud() {
   start_screen nextcloud
   local version="latest"
   local provision_success=0
   local php_ver="$(nextcloud_select_php_version)"
   local site_php_cli=""
-  # ==== Meta Data ====
+
   while true; do
     local br=0
     read -rp "${cyan}[USER]${reset} Please provide the domain name you would like to use for this installation: " domain
@@ -7906,7 +7972,7 @@ install_nextcloud() {
   web_user="${nc_user:4}_$(echo -n "$domain" | sha1sum | cut -c1-8)"
   id "$web_user" &>/dev/null || useradd -r -m -s /usr/sbin/nologin "$web_user"
   echo
-  # ==== REDIS / VALKEY? ====
+
   while true; do
     read -rp "${cyan}[USER]${reset} Enable Redis/Valkey cache (y|n): " enable_redis
     if [[ "$enable_redis" =~ ^([Yy](es)?|[Nn](o)?)$ ]]; then
@@ -7949,7 +8015,7 @@ install_nextcloud() {
   echo "NC_USER=$nc_user" >> "$nc_root/meta.conf"
   echo "DB_ENABLED=true" >> "$nc_root/meta.conf"
   echo "DB_USER=$nc_db_user" >> "$nc_root/meta.conf"
-  # ==== Selection Summary Confirmation ====
+
   [[ "$enable_redis" =~ ^[Nn] ]] && redis=No || redis=Yes
   printf "${blue}%s${reset}\n" \
     "┌──────────────────────────────────────────────────────┐" \
@@ -8023,7 +8089,7 @@ install_nextcloud() {
   configure_nc_db || return 1
   dns_check "$domain" || warn "DNS is not ready yet; SSL setup will require it before issuance."
   info "Configuring Nextcloud"
-  . "$nc_root/meta.conf"
+  read_site_metadata "$nc_root/meta.conf" || return 1
   nc_db="$DB_NAME"
   $PHP_EXEC "$nc_webroot/occ" maintenance:install \
     --database "mysql" \
@@ -8143,7 +8209,7 @@ toggle_maintenance() {
   success "Maintenance mode $new_state."
 }
 occ_console() {
-  . /etc/one-click/nextcloud/${domain}/meta.conf
+  read_site_metadata "/etc/one-click/nextcloud/${domain}/meta.conf" || return 1
   web_user="$SITE_USER"
   nc_webroot="$SITE_DIR"
   info "Enter OCC command"
@@ -8151,7 +8217,7 @@ occ_console() {
   site_php_exec_as "$domain" "$web_user" "$nc_webroot/occ" $occ_cmd
 }
 reset_nextcloud_password() {
-  . /etc/one-click/nextcloud/${domain}/meta.conf
+  read_site_metadata "/etc/one-click/nextcloud/${domain}/meta.conf" || return 1
   web_user="$SITE_USER"
   nc_user="$NC_USER"
   site_php_exec_as "$domain" "$web_user" "$nc_webroot/occ" \
@@ -8166,7 +8232,7 @@ backup_nextcloud_instance() {
     error "Nextcloud metadata missing for $domain."
     return 1
   }
-  . "$meta"
+  read_site_metadata "$meta" || return 1
   web_user="$SITE_USER"
   nc_webroot="$SITE_DIR"
   nc_db="$DB_NAME"
@@ -8238,7 +8304,7 @@ restore_nextcloud_backup() {
     error "Nextcloud metadata missing for $domain."
     return 1
   }
-  . "$meta"
+  read_site_metadata "$meta" || return 1
   web_user="$SITE_USER"
   nc_webroot="$SITE_DIR"
   nc_db="$DB_NAME"
@@ -8307,7 +8373,7 @@ restore_nextcloud_backup() {
   success "Nextcloud restore completed from $(basename "$backup")."
 }
 tail_nextcloud_logs() {
-  . "/etc/one-click/nextcloud/${domain}/meta.conf" || {
+  read_site_metadata "/etc/one-click/nextcloud/${domain}/meta.conf" || {
     echo "Failed to load metadata"
     return 1
   }
@@ -8356,7 +8422,7 @@ restart_nextcloud_services() {
     error "Nextcloud metadata missing for $domain."
     return 1
   }
-  . "$meta"
+  read_site_metadata "$meta" || return 1
   info "Restarting Nextcloud services for $domain."
   if systemctl cat "$php_unit" >/dev/null 2>&1; then
     systemctl restart "$php_unit" || failed=1
@@ -8406,7 +8472,7 @@ repair_nextcloud_instance() {
     error "Nextcloud metadata missing for $domain."
     return 1
   }
-  . "$meta"
+  read_site_metadata "$meta" || return 1
   web_user="$SITE_USER"
   nc_webroot="$SITE_DIR"
   php_cli="$(site_php_cli_bin "$domain")" || return 1
@@ -8434,7 +8500,7 @@ harden_nextcloud() {
     error "Nextcloud metadata missing for $domain."
     return 1
   }
-  . "$meta"
+  read_site_metadata "$meta" || return 1
   nc_root="$SITE_DIR"
   nc_user="$SITE_USER"
   nc_group="$SITE_GROUP"
@@ -8499,7 +8565,7 @@ update_nextcloud_instance() {
     error "Nextcloud metadata missing for $domain."
     return 1
   }
-  . "$meta"
+  read_site_metadata "$meta" || return 1
   web_user="$SITE_USER"
   nc_webroot="$SITE_DIR"
   php_cli="$(site_php_cli_bin "$domain")" || return 1
@@ -8577,7 +8643,7 @@ nextcloud_status() {
     error "Nextcloud metadata missing for $domain."
     return 1
   }
-  . "$meta"
+  read_site_metadata "$meta" || return 1
   web_user="$SITE_USER"
   nc_webroot="$SITE_DIR"
   data="/etc/one-click/nextcloud/${domain}/data"
@@ -8605,7 +8671,7 @@ nextcloud_menu() {
   select_domain
   domain="$(normalize_domain "$domain")"
   type="nextcloud"
-  . /etc/one-click/nextcloud/${domain}/meta.conf
+  read_site_metadata "/etc/one-click/nextcloud/${domain}/meta.conf" || return 1
   web_user="$SITE_USER"
   nc_webroot="$SITE_DIR"
   while true; do
@@ -8643,11 +8709,36 @@ nextcloud_menu() {
     esac
   done
 }
-################################# SITE REMOVAL ###############################
+
+remove_site_host() {
+  python3 - "$1" <<'PYTHON'
+import sys
+from pathlib import Path
+hosts = Path("/etc/hosts")
+target = sys.argv[1].lower()
+lines = []
+for line in hosts.read_text().splitlines(keepends=True):
+    record, marker, comment = line.partition("#")
+    fields = record.split()
+    if target not in [name.lower() for name in fields[1:]]:
+        lines.append(line)
+        continue
+    aliases = [name for name in fields[1:] if name.lower() != target]
+    if aliases:
+        lines.append(" ".join([fields[0], *aliases]) + (" " + marker + comment if marker else "\n"))
+    elif marker:
+        lines.append(marker + comment)
+with hosts.open("r+") as stream:
+    stream.write("".join(lines))
+    stream.truncate()
+PYTHON
+}
 delete_site() {
   local domain="$1"
-  [[ -z "$domain" ]] && { error "No domain provided"; return 1; }
-  # All Node.js deletion entry points must use the isolated app teardown.
+  [[ "$domain" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || { error "Invalid site name."; return 1; }
+  local SITE_USER="" SITE_GROUP="" DB_USER="" DB_NAME="" DB_ENABLED=false VHOST="" HOSTS_ENTRY=""
+  local PHP_DIR="" PHP_RUNTIME="" PHP_LIB_DIR="" PHP_SYSTEMD_SERVICE_NAME="" PHP_SYSTEMD_VHOST="" WEBSERVER=""
+
   if [[ -d "/etc/one-click/apps/nodejs/$domain" ]]; then
     resolve_type "$domain" || return 1
     [[ "$type" == "apps/nodejs" ]] || { error "Ambiguous Node.js domain: $domain"; return 1; }
@@ -8655,21 +8746,21 @@ delete_site() {
     return $?
   fi
   detect_env
-  resolve_type "$domain"
+  resolve_type "$domain" || return 1
   if [[ -z "${type:-}" ]]; then
     error "Could not resolve site type for domain '$domain'."
     return 1
   fi
   local meta_file="/etc/one-click/${type}/${domain}/meta.conf"
-  # ==== Load Site Metadata ====
+
   if [[ -f "$meta_file" ]]; then
     info "Loading site metadata from $meta_file"
-    . "$meta_file"
+    read_site_metadata "$meta_file" || return 1
   else
     warn "meta.conf not found at $meta_file. Falling back to dynamic detection."
   fi
   local site_user="${SITE_USER:-$(get_site_user "$domain" 2>/dev/null || stat -c '%U' "/etc/one-click/${type}/$domain" 2>/dev/null || true)}"
-  local service_name="${PHP_SYSTEMD_SERVICE_NAME:-php-fpm@${domain}.service}"
+  local service_name="php-fpm@${domain}.service"
   local slice_name="one-click_${domain}.slice"
   local db_name="${DB_NAME:-}"
   local db_user="${DB_USER:-}"
@@ -8680,10 +8771,6 @@ delete_site() {
   systemctl disable --now "$service_name" 2>/dev/null || true
   systemctl disable --now "redis-${domain}" 2>/dev/null || true
   systemctl stop "$slice_name" 2>/dev/null || true
-  find /etc/systemd/system /usr/lib/systemd/system -type f -name "*${domain}*.service" 2>/dev/null | while read -r unit; do
-    systemctl disable --now "$(basename "$unit")" 2>/dev/null || true
-    rm -f "$unit"
-  done
   if [[ "$DB_ENABLED" == "true" || -n "$db_name" ]]; then
     read -rp "${cyan}[USER]${blue} Delete DB '$db_name'? (y|n): ${reset}" db_confirm
     if [[ "$db_confirm" == "y" ]]; then
@@ -8693,9 +8780,12 @@ delete_site() {
       fi
       if [[ -n "$db_user" ]]; then
         info "Checking if other sites share DB user: $db_user"
-        local user_occ
-        user_occ=$(grep -r -l "DB_USER=$db_user" /etc/one-click/*/meta.conf 2>/dev/null | wc -l || echo 1)
-        if [[ "$user_occ" -le 1 ]]; then
+        local other shared=0
+        for other in /etc/one-click/{wordpress,sites,nextcloud,apps/nodejs}/*/meta.conf; do
+          [[ -f "$other" && "$other" != "$meta_file" ]] || continue
+          if grep -Fxq -- "DB_USER=$db_user" "$other"; then shared=1; break; fi
+        done
+        if (( ! shared )); then
           info "Dropping unused DB user: $db_user"
           mysql -e "DROP USER IF EXISTS '$db_user'@'localhost';" 2>/dev/null || true
         else
@@ -8716,7 +8806,7 @@ delete_site() {
     systemctl reload apache2 2>/dev/null || systemctl reload httpd 2>/dev/null || true
   fi
   if [[ -n "${HOSTS_ENTRY:-}" ]]; then
-    sed -i "/${domain}/d" /etc/hosts 2>/dev/null || true
+    remove_site_host "$domain" || return 1
   fi
   info "Deleting site directories and PHP runtime for $domain..."
   rm -rf "${PHP_DIR:-/etc/one-click/php/$domain}" 2>/dev/null || true
@@ -8730,13 +8820,13 @@ delete_site() {
   rm -f "/etc/one-click/db-manager/secrets/db/${domain}.pass" 2>/dev/null || true
   rm -f "/var/log/one-click/${domain}/php/error.log" 2>/dev/null || true
   rm -f "/var/log/one-click/${domain}"*.log 2>/dev/null || true
-  rm -f "${PHP_SYSTEMD_VHOST:-/etc/systemd/system/$service_name}" \
+  rm -f "/etc/systemd/system/$service_name" \
         "/etc/systemd/system/$slice_name" \
         "/etc/systemd/system/redis-${domain}.service" 2>/dev/null || true
   rm -rf "/etc/letsencrypt/live/$domain" \
          "/etc/letsencrypt/archive/$domain" \
          "/etc/letsencrypt/renewal/$domain.conf" 2>/dev/null || true
-  if [[ -n "$site_user" ]] && id "$site_user" &>/dev/null; then
+  if [[ -n "$site_user" ]] && id "$site_user" &>/dev/null && [[ $(id -u "$site_user") != 0 ]]; then
     info "Removing isolated system user: $site_user"
     printf "${orange}[DEL]:${reset} "
     gpasswd -d "${SITE_GROUP:-www-data}" "$site_user" 2>/dev/null || true
@@ -8752,7 +8842,7 @@ get_monitor_stats() {
     | while read -r site_mon; do
       if [[ "$site_mon" =~ \. ]]; then
         mon=$(basename $site_mon)
-        #monitor "$mon"
+
         echo $mon
       fi
     done
@@ -8817,13 +8907,13 @@ monitor() {
     echo "$current_state $last_ts" > "$status_file"
   fi
 }
-############################### DATABASE MANAGEMENT ############################
+
 resolve_site_database() {
   local domain="$1"
   local registry="/etc/one-click/db-manager/sites/${domain}.json"
   local meta="/etc/one-click/${type}/${domain}/meta.conf"
   db_enabled=false
-  # ==== Registry (authoritative) ====
+
   if [[ -f "$registry" ]]; then
     db_enabled=$(jq -r '.database.enabled // false' "$registry")
     if [[ "$db_enabled" == "true" ]]; then
@@ -8836,10 +8926,10 @@ resolve_site_database() {
       [[ -n "$db_name" && -n "$db_user" ]] && return 0
     fi
   fi
-  # ==== Fallback meta ====
+
   if [[ -f "$meta" ]]; then
     unset db_name db_user db_password_file
-    source "$meta"
+    read_site_metadata "$meta" || return 1
     [[ -n "${db_name:-}" ]] || return 1
     [[ -n "${db_user:-}" ]] || return 1
     [[ -n "${db_password_file:-}" ]] || return 1
@@ -8884,7 +8974,7 @@ registry_create() {
     error "Meta file is missing: $meta"
     return 0
   }
-  . "$meta"
+  read_site_metadata "$meta" || return 1
   site_dir="${SITE_DIR:-${root}/www}"
   if [[ -f "$registry" ]] && jq empty "$registry" >/dev/null 2>&1; then
     existing_ui="$(jq -r '.database.ui_enabled // false' "$registry")"
@@ -9084,7 +9174,7 @@ registry_create() {
   else
     echo -e "HOSTS_ENTRY=\"127.0.0.1\t${domain}\"" >> "$meta"
   fi
-  # ==== Prepare the DB web surface ====
+
   case "$type" in
     wordpress|sites|nextcloud)
       local db_web_dir="${root}/www/db"
@@ -9675,7 +9765,7 @@ db_write_password() {
     error "Site metadata missing for $domain."
     return 1
   }
-  . "$meta"
+  read_site_metadata "$meta" || return 1
   site_user="${SITE_USER:-}"
   [[ -n "$site_user" ]] && id "$site_user" >/dev/null 2>&1 || {
     error "Unable to resolve the isolated site user for $domain."
@@ -9702,7 +9792,7 @@ db_write_user_password() {
     error "Site metadata missing for $domain."
     return 1
   }
-  . "$meta"
+  read_site_metadata "$meta" || return 1
   site_user="${SITE_USER:-}"
   [[ -n "$site_user" ]] && id "$site_user" >/dev/null 2>&1 || {
     error "Unable to resolve the isolated site user for $domain."
@@ -9839,7 +9929,7 @@ db_write_adminer_wrapper() {
     error "Site metadata missing for $domain."
     return 1
   }
-  . "$meta"
+  read_site_metadata "$meta" || return 1
   adminer_path="${ADMINER_FILE:-${root}/private/adminer.php}"
   [[ -f "$adminer_path" ]] || {
     error "Private Adminer runtime missing for $domain."
@@ -9988,10 +10078,6 @@ function adminer_object() {
     return new OneClickAdminer();
 }
 
-/*
- * Bootstrap through Adminer's own login path on the first authenticated request.
- * Later Adminer requests keep the session created by Adminer itself.
- */
 if (!isset(\$_GET['username']) && \$_SERVER['REQUEST_METHOD'] === 'GET') {
     \$_GET['username'] = \$dbUser;
     \$_GET['db'] = \$dbName;
@@ -10150,7 +10236,7 @@ db_create_login_token() {
   }
   resolve_type "$domain" || return 1
   meta="/etc/one-click/${type}/${domain}/meta.conf"
-  . "$meta"
+  read_site_metadata "$meta" || return 1
   site_user="${SITE_USER:-}"
   [[ -n "$site_user" ]] && id "$site_user" >/dev/null 2>&1 || {
     error "Unable to resolve the site runtime user."
@@ -10230,7 +10316,7 @@ wp_detect() {
 registry_detect_wordpress() {
   local domain="$1"
   domain="$(normalize_domain "$domain")"
-  . /etc/one-click/${type}/${domain}/meta.conf || . /etc/one-click/apps/${type}/${domain}/meta.conf
+  read_site_metadata "/etc/one-click/${type}/${domain}/meta.conf" || read_site_metadata "/etc/one-click/apps/${type}/${domain}/meta.conf" || return 1
   local root
   wp_base="/etc/one-click/wordpress/$domain"
   if [[ -f "$wp_base" ]]; then
@@ -10617,7 +10703,7 @@ db_entry() {
   fi
   db_manager_menu "$domain" "$type"
 }
-############################ CLEANUP ###############################
+
 cleanup_failed_provision() {
   local exit_code=$?
   provision_success=$1
@@ -10640,7 +10726,7 @@ cleanup_failed_provision() {
   rm -f "/etc/systemd/system/one-click_${domain}.slice" \
     "/etc/systemd/system/redis-${domain}.service" 2>/dev/null || true
   if [[ "$type" == "wordpress" ]]; then
-    # Only resources created in THIS provisioning attempt may be dropped.
+
     if [[ -n "${ONECLICK_WP_CREATED_DB:-}" ]]; then
       mysql -e "DROP DATABASE IF EXISTS \`$ONECLICK_WP_CREATED_DB\`;" 2>/dev/null || true
     fi
@@ -10663,7 +10749,7 @@ cleanup_failed_provision() {
     systemctl reload "${WEBSERVER:-nginx}" 2>/dev/null || true
   fi
   if [[ -n "${HOSTS_ENTRY:-}" ]]; then
-    sed -i "/${domain}/d" /etc/hosts 2>/dev/null || true
+    remove_site_host "$domain" || return 1
   fi
   rm -rf "${PHP_DIR:-/etc/one-click/php/$domain}" 2>/dev/null || true
   rm -rf "${PHP_RUNTIME:-/run/one-click/$domain}" 2>/dev/null || true
@@ -10682,7 +10768,7 @@ cleanup_failed_provision() {
   error "${type^} cleanup complete for '$domain'."
   return "$exit_code"
 }
-################################# CRON NAVIGATION ##############################
+
 if [[ "${1:-}" == "-remoteback" ]]; then
   cron_domain="${2:-}"
   cron_type="${3:-}"
