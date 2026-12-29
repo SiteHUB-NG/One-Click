@@ -10,12 +10,12 @@
 # grub + initramfs need *************************** reinstall OS' over network #
 # reinitalization after a migration.| *https://github.com/bin456789/reinstall* #
 # ============================================================================ #
-# === Build: Jan 2026 === # === Updated: Dec 2026 == # === Version#: 1.0.0 === #
+# === Build: Jan 2026 === # === Updated: Dec 2026 == # === Version#: 1.3.1 === #
 # ====== One-Click ====== #
 # ==== OCB Module ====
 mkdir -p /etc/one-click/ocb/benchmarks || return 1
 ocb_setup() {
-  collect_sysinfo
+  collect_sysinfo || return 1
   if ! command -v iperf3 &> /dev/null; then
     if command -v apt &> /dev/null; then
       sudo apt -y update &> /dev/null
@@ -37,15 +37,22 @@ ocb_setup() {
   start=$(date +%s)
   disk=($(ls -1 /sys/block/))
   cpu_model=$(awk -F: '$1 ~ /^Model name/{gsub("  ","");print $2}' <(lscpu))
-  size="$ram"
-  read_ram=$(sysbench memory --memory-block-size=1M --memory-total-size="$size" --memory-oper=read run)
-  write_ram=$(sysbench memory --memory-block-size=1M --memory-total-size="$size" --memory-oper=write run)
+  local size
+  size=$(awk '/^MemTotal:/ {printf "%dM", int($2/1024)}' /proc/meminfo)
+  [[ "$size" =~ ^[1-9][0-9]*M$ ]] || return 1
+  read_ram=$(sysbench memory --memory-block-size=1M --memory-total-size="$size" --memory-oper=read --time=0 run) || return 1
+  write_ram=$(sysbench memory --memory-block-size=1M --memory-total-size="$size" --memory-oper=write --time=0 run) || return 1
   throughput=($(awk -F'[)(]' '/MiB/{print $2}' <<< "$read_ram"))
   total=$(awk '/transferred/{print $1}' <<< "$read_ram")
-  ops=$(awk '/operations:/{print $3}' <<< "$read_ram")
+  ops=$(awk '/operations:/{sub(/^.*\([[:space:]]*/,"");print $1;exit}' <<< "$read_ram")
   write_throughput=($(awk -F'[)(]' '/MiB/{print $2}' <<< "$write_ram"))
   write_total=$(awk '/transferred/{print $1}' <<< "$write_ram")
-  write_ops=$(awk '/operations:/{print $3}' <<< "$write_ram")
+  write_ops=$(awk '/operations:/{sub(/^.*\([[:space:]]*/,"");print $1;exit}' <<< "$write_ram")
+  if [[ -z "${throughput[0]:-}" || -z "${write_throughput[0]:-}" ||
+        ! "$ops" =~ ^[0-9]+([.][0-9]+)?$ || ! "$write_ops" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    error "Sysbench returned incomplete memory statistics."
+    return 1
+  fi
   if [[ -n "$sys_ip" ]]; then
     isp_response=$(curl -s --max-time 5 http://ip-api.com/line?fields=isp,country,as,location,countryCode,query || true)
     isp=$(awk 'NR==3' <<< "$isp_response")
@@ -62,26 +69,11 @@ ocb_setup() {
   fi
 }
 init() {
-if [[ "${#ram}" -eq 4 ]]; then
-  ram="$(awk '/Mem/{print $2}' <(free -h))B"
-elif [[ "${#ram}" -eq 5 ]]; then
-  ram="$(awk '/Mem/{print $2}' <(free -h))B"
-elif [[ "${#ram}" -eq 6 ]]; then
-  ram="$(awk '/Mem/{print $2}' <(free -h))B"
-elif [[ "${#ram}" -eq 7 ]]; then
-  ram="$(awk '/Mem/{print $2}' <(free -h))B"
+if [[ "$ram" == *BB ]]; then
+  ram="${ram%B}"
 fi
-if [[ "${#swap}" -eq 4 ]]; then
-  swap="$(awk '/Swap/{print $2}' <(free -h))B"
-elif [[ "${#swap}" -eq 5 ]]; then
-  swap="$(awk '/Swap/{print $2}' <(free -h))B"
-elif [[ "${#swap}" -eq 6 ]]; then
-  swap="$(awk '/Swap/{print $2}' <(free -h))B"
-elif [[ "${#swap}" -eq 7 ]]; then
-  swap="$(awk '/Swap/{print $2}' <(free -h))B"
-fi
-if [[ "${#uptime}" -eq 19 ]]; then
-  uptime="${uptime}"
+if [[ "$swap" == *BB ]]; then
+  swap="${swap%B}"
 fi
 if command -v systemd-detect-virt &>/dev/null; then
   virt=$(systemd-detect-virt || true)
@@ -216,7 +208,7 @@ gb_check() {
   fi
 }
 iperf_run() {
-  if ping -4 -c1 google.com &> /dev/null; then
+  if ping -4 -c1 -W 3 google.com &> /dev/null; then
     iperf_table "IPv4"
   else
     printf "${red}%s${reset}\n" \
@@ -224,7 +216,7 @@ iperf_run() {
       "│ No IPv4 connectivity detected. Skipping IPv4 iperf tests.                                        │" \
       "└──────────────────────────────────────────────────────────────────────────────────────────────────┘"
   fi
-  if ping -6 -c1 google.com &>/dev/null; then
+  if ping -6 -c1 -W 3 google.com &>/dev/null; then
     iperf_table "IPv6"
   else
     printf "${red}%s${reset}\n" \
@@ -250,7 +242,7 @@ run_sysbench() {
   timestamp=$(date '+%F %T')
   # ==== Config ====
   [[ "$single_rate" =~ ^[0-9]+([.][0-9]+)?$ && "$events_sec" =~ ^[0-9]+([.][0-9]+)?$ ]] || return 1
-  printf 'single=%s\nmulti=%s\n' "$single_rate" "$events_sec" > /etc/one-click/ocb/meta.conf || return 1
+  jq -n --arg s "$single_rate" --arg m "$events_sec" '{single:($s|tonumber),multi:($m|tonumber)}' > "$work/measurement.json" || return 1
   # ==== PRINT TABLE ====
   printf "${blue}%s${reset}\n" \
     "┌──────────────────────────────────────────────────────────────────────────────────────────────────┐"
@@ -302,89 +294,278 @@ geek() {
     geekbench_table "${version}" "$gb_path"
   fi
 }
-ocb_request() {
-  local path="$1" body="$2" field="$3" response value attempt family=-4
-  local -a headers=(-H 'Content-Type: application/json')
-  if [[ "$path" == publish ]]; then headers+=(-H "x-ocb-token: $ocb_key"); fi
-  for ((attempt=1; attempt<=10; attempt++)); do
-    if response=$(curl "$family" -fsS --connect-timeout 3 --max-time 5 "${headers[@]}" --data-binary "@$body" "$api/$path") &&
-       value=$(jq -er --arg key "$field" '.[$key] | strings | select(length>0 and (test("[[:cntrl:]]")|not))' <<< "$response"); then
-      if [[ "$field" != url || "$value" =~ ^https?://[^/[:space:]]+(/[^[:space:]]*)?$ ]]; then
-        printf '%s' "$value"
-        return 0
-      fi
-    fi
-    if [[ "$family" == -4 ]]; then family=-6; else family=-4; fi
-    if (( attempt < 10 )); then sleep 1; fi
-  done
-  return 1
+ocb_config() {
+  local config=/etc/one-click/ocb/api.json json='{}'
+  if [[ -e "$config" || -L "$config" ]]; then
+    [[ -f "$config" && ! -L "$config" && "$(stat -c %u "$config")" == 0 && -z "$(find "$config" -perm /022 -print)" ]] ||
+      { error "The benchmark API configuration must be root-owned and writable only by root."; return 1; }
+    json=$(jq -cse 'if length==1 then .[0] | select(type=="object") |
+       select(all(.[];type=="string" and length>0 and (test("[[:cntrl:]]")|not))) |
+       select(keys-["score_url","publication_base","signing_key"]==[])
+       else empty end' "$config") || { error "Invalid One-Click benchmark API configuration."; return 1; }
+  fi
+  local legacy="http://api.oneclick.i.ng:3000/v1/geekbench/score"
+  score_url="${OCB_SCORE_URL:-$(jq -r --arg url "$legacy" '.score_url // $url' <<< "$json")}"
+  api="${OCB_API_BASE_URL:-$(jq -r '.publication_base // "https://api.oneclick.i.ng:4000/v1"' <<< "$json")}"
+  api="${api%/}"
+  signing_key=$(jq -r '.signing_key // "/etc/one-click/ocb/ocb.pem"' <<< "$json")
+  [[ "$signing_key" == /* ]] && ocb_https_endpoint "$api" &&
+    { [[ "$score_url" == "$legacy" ]] || ocb_https_endpoint "$score_url"; } ||
+    { error "Invalid API endpoint or signing key path. Custom endpoints require HTTPS."; return 1; }
 }
-ocb_publish() {
-  local api="${OCB_API_BASE_URL:-https://api.oneclick.i.ng:4000/v1}" challenge challenged ocb_key
-  [[ "$api" == https://* ]] || return 1
+ocb_https_endpoint() {
+  local re='^https://([a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?|\[[a-fA-F0-9:.]+\])(:([0-9]{1,5}))?(/[A-Za-z0-9._~/%+-]*)?$'
+  [[ "$1" =~ $re ]] || return 1
+  local host="${BASH_REMATCH[1]}" port="${BASH_REMATCH[4]:-443}"
+  [[ "$host" != *..* && "$host" != *.-* && "$host" != *-.* ]] && (( 10#$port > 0 && 10#$port <= 65535 ))
+}
+ocb_post() {
+  local endpoint="$1" payload="$2" dest="$3" code
+  shift 3
+  if ! code=$(curl -q --globoff --silent --show-error --connect-timeout 8 --max-time 30 --max-filesize 65536 \
+      --proto '=http,https' --output "$dest" --write-out '%{http_code}' \
+      -H 'Content-Type: application/json' "$@" --data-binary "@$payload" "$endpoint"); then
+    error "Benchmark API connection failed for $endpoint"
+    return 1
+  fi
+  if [[ ! "$code" =~ ^2[0-9][0-9]$ ]]; then
+    error "Benchmark API returned HTTP $code for $endpoint"
+    return 1
+  fi
+  [[ -s "$dest" ]] || { error "Benchmark API returned an empty response."; return 1; }
+}
+ocb_score_lookup() {
+  local id="$1" version="$2" scores
+  [[ "$id" =~ ^[1-9][0-9]{0,18}$ && "$version" =~ ^[567]$ ]] || return 1
+  if [[ "$score_url" == http://* ]]; then
+    warn "The legacy score service uses HTTP. The result cannot be authenticated. Configure score_url for HTTPS."
+  fi
+  jq -n --arg id "$id" --argjson v "$version" '{id:$id,version:$v}' > "$work/lookup" || return 1
+  ocb_post "$score_url" "$work/lookup" "$work/score.json" || return 1
+  scores=$(jq -ces --arg id "$id" --arg v "$version" '
+    def score:
+      if type=="string" and test("^[1-9][0-9]{0,8}$") then tonumber else . end
+      | select(type=="number" and .>=1 and .<=999999999 and floor==.);
+    select(length==1) | .[0] | select(type=="object" and (.error==null) and .success!=false) |
+    select((has("id")|not) or (.id|tostring)==$id) |
+    select((has("version")|not) or (.version|tostring)==$v) |
+    .benchmark | {single:(.single|score),multi:(.multi|score)}' "$work/score.json") ||
+    { error "The score service did not return two valid scores for Geekbench $version result $id."; return 1; }
+  printf '%s\n' "$scores"
+}
+ocb_request() {
+  local path="$1" body="$2" field="$3" value attempt
+  local -a headers=()
+  if [[ "$path" == publish ]]; then
+    printf 'x-ocb-token: %s\n' "$ocb_key" > "$work/token.header" || return 1
+    headers=(-H "@$work/token.header")
+  fi
+  for attempt in 1 2; do
+    if ocb_post "$api/$path" "$body" "$work/response" "${headers[@]}"; then
+      value=$(jq -ers --arg key "$field" 'select(length==1) | .[0] |
+        select(type=="object" and .error==null and .success!=false) |
+        .[$key] | strings | select(length>0 and (test("[[:cntrl:]]")|not))' "$work/response") ||
+        { error "Missing or invalid $field in $path response."; return 1; }
+      if [[ "$field" == url && ! "$value" =~ ^https?://[^/@[:space:]]+(/[^[:space:]]*)?$ ]]; then
+        error "Invalid benchmark report URL."
+        return 1
+      fi
+      printf '%s' "$value"
+      return 0
+    fi
+    [[ "$path" == request-challenge && "$attempt" == 1 ]] || return 1
+    sleep 1
+  done
+}
+ocb_check_api() (
+  set -eo pipefail
+  umask 077
+  local work score_url api signing_key ocb_key scores rc=0
+  [[ $# == 2 && "$1" =~ ^[567]$ && "$2" =~ ^[1-9][0-9]{0,18}$ ]] ||
+    { error "Usage: one-click bench --check-api <5|6|7> <public CPU result ID>"; return 1; }
+  work=$(mktemp -d /etc/one-click/ocb/benchmarks/.check.XXXXXXXX) || return 1
+  trap 'rm -rf -- "$work"' EXIT
+  ocb_config || return 1
+  printf 'Score lookup at %s\n' "$score_url"
+  if scores=$(ocb_score_lookup "$2" "$1"); then
+    jq -r '"PASS  Single-core \(.single)  Multi-core \(.multi)"' <<< "$scores"
+  else
+    printf 'FAIL  Score lookup\n' >&2
+    rc=1
+  fi
+  printf 'Publication authentication at %s\n' "$api"
+  if ocb_authenticate; then
+    printf 'PASS  Challenge signed and token received\n'
+  else
+    printf 'FAIL  Publication authentication\n' >&2
+    rc=1
+  fi
+  printf 'No benchmark was run or published.\n'
+  return "$rc"
+)
+ocb_authenticate() {
+  local challenge challenged
+  [[ -r "$signing_key" && -f "$signing_key" ]] || { error "Publication signing key unavailable."; return 1; }
   challenge=$(ocb_request request-challenge /dev/null challenge) || return 1
   printf '%s' "$challenge" > "$work/challenge" || return 1
-  challenged=$(openssl pkeyutl -sign -inkey /etc/one-click/ocb/ocb.pem -rawin -in "$work/challenge" | base64 -w0) || return 1
+  challenged=$(openssl pkeyutl -sign -inkey "$signing_key" -rawin -in "$work/challenge" | base64 -w0) || return 1
   jq -n --arg c "$challenge" --arg s "$challenged" '{challenge:$c,signature:$s}' > "$work/request" || return 1
   ocb_key=$(ocb_request request-token "$work/request" token) || return 1
+}
+ocb_publish() {
+  local ocb_key
+  ocb_authenticate || return 1
   base64 -w0 "$bench_result" > "$work/raw" || return 1
   jq -n --arg id "${gb_id:-${bench_result##*/}}" --arg metric "$metric" --rawfile raw "$work/raw" \
-    --argjson single "$single" --argjson multi "$multi"     '{id:$id,version:"1",tool:"One-Click Bench",provider:"One-Click Bench",benchmark:{single:$single,multi:$multi,metric:$metric},raw_output:$raw}' > "$work/request" || return 1
+    --argjson single "$single" --argjson multi "$multi" \
+    '{id:$id,version:"1",tool:"One-Click Bench",provider:"One-Click Bench",benchmark:{single:$single,multi:$multi,metric:$metric},raw_output:$raw}' > "$work/request" || return 1
   ocb_request publish "$work/request" url
+}
+ocb_commit() {
+  mkdir -p "$bench_dir/history" &&
+    cp "$work/latest" "$work/snapshot" &&
+    mv -f "$work/snapshot" "$bench_dir/history/$job_id.json" &&
+    mv -f "$work/latest" "$bench_dir/latest.json" &&
+    printf '%s\n' "$1" > "$work/state" &&
+    mv -f "$work/state" "$bench_dir/job.state" &&
+    touch "$bench_dir/COMPLETE"
 }
 ocb_finish_job() {
   local status="$1"
   jq -n --arg status "$status" --arg published "$publication" --arg url "$url" --arg gb "$gb_url" \
     --arg single "$single" --arg multi "$multi" --arg metric "$metric" --arg elapsed "$((SECONDS-start_seconds))" \
-    --arg host "$(hostname)" --arg stamp "$(date -u +%FT%TZ)"     '{status:$status,publication:$published,metric:$metric,"Single Core Score":$single,"Multi Core Score":$multi,
+    --arg id "$job_id" --arg version "${sysbench_version:-$version}" --arg gb_id "$gb_id" --arg hash "$report_hash" \
+    --arg report "${bench_result##*/}" --arg host "$(hostname)" --arg stamp "$(date -u +%FT%TZ)" \
+    '{status:$status,publication:$published,metric:$metric,"Single Core Score":$single,"Multi Core Score":$multi,
+      job_id:$id,version:$version,gb_id:$gb_id,report:$report,sha256:$hash,
       "GeekBench Results":$gb,"One-Click Results":$url,"Total Time Taken":$elapsed,hostname:$host,timestamp:$stamp}' > "$work/latest" &&
-    mv -f "$work/latest" "$bench_dir/latest.json" &&
-    printf '%s\n' "$status" > "$work/state" && mv -f "$work/state" "$bench_dir/job.state" &&
-    touch "$bench_dir/COMPLETE"
+    ocb_commit "$status"
 }
-ocb_job() {
+ocb_close() {
+  local rc=$1
+  trap - EXIT INT TERM HUP
+  if (( ! saved )); then
+    ocb_finish_job FAILED || error "Could not record failed benchmark."
+    (( rc != 0 )) || rc=1
+  fi
+  if [[ "$swap_active" == yes ]] && ! swapoff "$work/swap"; then
+    error "Temporary swap is still active at $work/swap. The file was retained."
+    find "$work" -mindepth 1 -maxdepth 1 ! -name swap -exec rm -rf -- {} + || :
+    exit 1
+  fi
+  rm -rf -- "$work"
+  exit "$rc"
+}
+ocb_retry_publish() (
   set -eo pipefail
+  umask 077
+  local bench_dir=/etc/one-click/ocb/benchmarks work job_id latest report bench_result report_hash
+  local api score_url signing_key metric single multi gb_id url
+  exec 8>"$bench_dir/job.lock" || return 1
+  flock -n 8 || { error "A benchmark is already running."; return 1; }
+  latest="$bench_dir/latest.json"
+  [[ -f "$bench_dir/COMPLETE" && -s "$latest" ]] && jq -e '
+    .status=="COMPLETE" and .publication=="FAILED" and .["One-Click Results"]==""
+    and (.job_id|test("^[a-f0-9]{32}$")) and (.sha256|test("^[a-f0-9]{64}$"))
+    and (.report|test("^bench(-only)?_[0-9T_:-]+[.](gb[567]|sysbench)$"))
+    and (.metric=="events_per_second" or .metric=="geekbench_score")
+    and (.["Single Core Score"]|tonumber>0) and (.["Multi Core Score"]|tonumber>0)' "$latest" >/dev/null ||
+    { error "No completed result awaiting publication."; return 1; }
+  job_id=$(jq -r .job_id "$latest")
+  report=$(jq -r .report "$latest")
+  bench_result="$bench_dir/$report"
+  report_hash=$(jq -r .sha256 "$latest")
+  [[ "$report" != */* && ! -L "$bench_result" && -s "$bench_result" && "$(sha256sum "$bench_result" | cut -d' ' -f1)" == "$report_hash" ]] ||
+    { error "Saved report missing or changed. Publication cancelled."; return 1; }
+  metric=$(jq -r .metric "$latest")
+  single=$(jq -r '."Single Core Score"' "$latest")
+  multi=$(jq -r '."Multi Core Score"' "$latest")
+  gb_id=$(jq -r .gb_id "$latest")
+  work=$(mktemp -d "$bench_dir/.run.XXXXXXXX") || return 1
+  trap 'rm -rf -- "$work"' EXIT
+  ocb_config || return 1
+  url=$(ocb_publish) || { error "Publication failed. Your saved report is unchanged."; return 2; }
+  jq --arg url "$url" '.publication="PUBLISHED" | .["One-Click Results"]=$url' "$latest" > "$work/latest" || return 1
+  ocb_commit COMPLETE || return 1
+  printf 'Published %s\n' "$url"
+)
+ocb_job() (
+  set -eo pipefail
+  umask 077
   local mode="$1" version="${2:-7}" bench_dir=/etc/one-click/ocb/benchmarks
   local work start_seconds=$SECONDS publication=NOT_ATTEMPTED metric="" url="" gb_url="" gb_id="" single="" multi=""
-  local start end bench_result suffix
+  local api score_url signing_key job_id="${OCB_DISPATCH_ID:-}" saved=0 swap_active=no
+  local start end bench_result="" report_hash="" suffix measurement prefix=bench
+  [[ "$version" =~ ^[567]$ ]] || { error "Choose Geekbench 5, 6 or 7."; return 1; }
+  if [[ -z "$job_id" ]]; then job_id=$(tr -d '-' </proc/sys/kernel/random/uuid); fi
+  [[ "$job_id" =~ ^[a-f0-9]{32}$ ]] || return 1
   exec 8>"$bench_dir/job.lock" || return 1
   flock -n 8 || { error "A benchmark is already running."; return 1; }
   work=$(mktemp -d "$bench_dir/.run.XXXXXXXX") || return 1
-  trap 'rc=$?; trap - EXIT; if ((rc)); then ocb_finish_job FAILED || :; fi; rm -rf "$work"; exit "$rc"' EXIT
+  trap 'ocb_close "$?"' EXIT
   trap 'exit 1' INT TERM HUP
-  rm -f "$bench_dir/COMPLETE" "$bench_dir/latest.json" /etc/one-click/ocb/meta.conf
-  echo RUNNING > "$bench_dir/job.state"
-  ocb_setup
+  printf 'RUNNING\n' > "$work/state" && mv -f "$work/state" "$bench_dir/job.state" || return 1
+  rm -f "$bench_dir/COMPLETE" "$bench_dir/latest.json" || return 1
+  ocb_config || return 1
+  if [[ -n "${OCB_DISPATCH_ID:-}" ]]; then
+    printf '%s\n' "$job_id" > "$work/ack" && mv "$work/ack" "$bench_dir/.ack-$job_id" || return 1
+  fi
+  ocb_setup || return 1
   avail_mem=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
   avail_disk=$(df -BG --output=avail / | awk 'NR==2 {print int($1)}')
   gb_check
   if (( no_gb )); then
+    local sysbench_version
+    sysbench_version=$(sysbench --version 2>/dev/null | awk 'NR==1{print $2}') || sysbench_version=unknown
     metric=events_per_second
     suffix=sysbench
   else
-    [[ "$version" =~ ^[567]$ ]] || return 1
     metric=geekbench_score
     suffix="gb$version"
-    mkdir -p "/etc/one-click/ocb/geekbench_$version"
+    mkdir -p "/etc/one-click/ocb/geekbench_$version" || return 1
+    if (( avail_mem < 3500 )); then
+      if fallocate -l 2G "$work/swap" && chmod 600 "$work/swap" &&
+          mkswap "$work/swap" >/dev/null && swapon "$work/swap"; then
+        swap_active=yes
+      else
+        rm -f "$work/swap"
+        warn "Temporary swap unavailable. Continuing with existing memory."
+      fi
+    fi
   fi
-  local prefix=bench
   if [[ "$mode" == cpu && "$no_gb" == 0 ]]; then prefix=bench-only; fi
-  bench_result="$bench_dir/${prefix}_$(date +'%F-%T').$suffix"
+  bench_result="$bench_dir/${prefix}_$(date +'%F-%T-%N').$suffix"
   if [[ "$mode" == cpu ]]; then
     geek "$version" | tee "$bench_result" || return 1
   else
     run_ocb "$version" | tee "$bench_result" || return 1
   fi
-  sed -Ei 's/\x1B\[[0-9;]*[mK]//g;s/\x0F|\r//g;/Preparing Geekbench|Initializing Fio|Running (read|write) test/d;s/(hostname[^│]*│ ).*/\1ONE-CLICK REDACTED/I' "$bench_result"
-  . /etc/one-click/ocb/meta.conf
-  [[ "$single" =~ ^[0-9]+([.][0-9]+)?$ && "$multi" =~ ^[0-9]+([.][0-9]+)?$ ]] &&
-    awk -v s="$single" -v m="$multi" 'BEGIN {exit !(s>0 && m>0)}' || return 1
-  if url=$(ocb_publish); then publication=PUBLISHED; else publication=FAILED; warn "Benchmark completed; publication failed."; fi
+  sed -Ei 's/\x1B\[[0-9;]*[mK]//g;s/\x0F|\r//g;/Preparing Geekbench|Initializing Fio|Running (read|write) test/d;s/(hostname[^│]*│ ).*/\1ONE-CLICK REDACTED/I' "$bench_result" || return 1
+  measurement=$(jq -ces 'select(length==1) | .[0] |
+    select(all(.single,.multi; type=="number" and .>0 and .<1e12))' "$work/measurement.json") ||
+    { error "Benchmark did not produce a valid result."; return 1; }
+  single=$(jq -r .single <<< "$measurement")
+  multi=$(jq -r .multi <<< "$measurement")
+  if [[ "$metric" == geekbench_score ]]; then
+    gb_id=$(jq -er '.gb_id' <<< "$measurement") || return 1
+    gb_url=$(jq -er '.gb_url' <<< "$measurement") || return 1
+    [[ "$gb_id" =~ ^[1-9][0-9]{0,18}$ && "${gb_url%/}" == "https://browser.geekbench.com/v$version/cpu/$gb_id" ]] || return 1
+    printf '%s|%s|%s|%s|GB%s\n' "$(date '+%F %T')" "$single" "$multi" "$gb_url" "$version" >> /etc/one-click/ocb/ocb_results.txt || return 1
+  fi
+  report_hash=$(sha256sum "$bench_result" | cut -d' ' -f1) || return 1
+  if url=$(ocb_publish); then publication=PUBLISHED
+  else
+    url=""
+    publication=FAILED
+    warn "Report saved locally. Publication failed. Retry with one-click bench --retry-publish."
+  fi
   end=$(date +%s)
   total_time "$start" "$end" "$url" "$url"
   ocb_finish_job COMPLETE || return 1
-  rm -f /etc/one-click/ocb/meta.conf
-}
+  saved=1
+  [[ "$publication" == PUBLISHED ]] || return 2
+  return 0
+)
 run_ocb_pipe() {
   ocb_job full "${1:-7}";
 }
