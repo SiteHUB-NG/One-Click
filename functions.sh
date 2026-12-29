@@ -10,7 +10,7 @@
 # grub + initramfs need *************************** reinstall OS' over network #
 # reinitalization after a migration.| *https://github.com/bin456789/reinstall* #
 # ============================================================================ #
-# === Build: Jan 2026 === # === Updated: Dec 2026 == # == Version#: 1.2.0 ==== #
+# === Build: Jan 2026 === # === Updated: Dec 2026 == # == Version#: 1.3.1 ==== #
 # ====== One-Click ====== #
 if [[ -f "$log_dir" ]]; then
   mkdir -p "${log_dir:-}"
@@ -31,7 +31,6 @@ build_vars() {
   sys_ipv6=$(awk '/inet6/ && $NF=="global" || $(NF-1)=="global" {split($2,arr,"/");print arr[1]}' <(ip -6 a s "$nic") | head -1)
   ipv6_gw="$(awk '$1=="default" {print $3}' <(ip -6 r))"
   path="$(realpath "$0")"
-  os_ping_cmd="$(ping -c2 -W2 8.8.8.8 2>/dev/null || ping -c2 -W2 2606:4700:4700::1111 2>/dev/null || true)"
   net_config="/root/migration_network_config.sh"
   wg_file="/etc/wireguard/wg0.conf"
   net_repair="/etc/systemd/system/net-reconfigure.service"
@@ -65,21 +64,6 @@ build_vars() {
   cron_banner="ONE#CLICK#CRON#AUTOMATION"
   log_banner="ONE#CLICK#LOG#BROWSER"
   ocb_banner="ONE#CLICK#SYSTEM#PERFORMANCE#BENCHMARK"
-  trap=(
-    $(basename "$reinstall")
-    reinstall.log
-    $net_config
-    all_dirs.txt
-    /root/rsync-services-running.txt
-    all_dirs.txt
-    /root/rsync-etc-exclude.txt
-    /root/rsync-services-exclude.txt
-    /etc/fstab.migrator-backup
-    /etc/resolv.conf.migrator-backup
-    /etc/hosts.migrator-backup
-    one-click.sh
-	/tmp/net-test.txt
-  )
   os_title=$(cat <<'EOF'
   ___                ____ _ _      _       ___  ____
  / _ \ _ __   ___   / ___| (_) ___| | __  / _ \/ ___|
@@ -219,16 +203,16 @@ collect_sysinfo() {
     ip_asn=''
     location=''
   elif [[ -n "$sys_ip" ]]; then
-    api_response=$(curl -sL https://ipinfo.io/${whois_ip}/json || true)
-    api_response2=$(curl -sL https://ip-api.com/json/${whois_ip} || true)
-    ip_upstream="$(jq -r '.org' <<< $api_response)"
-    ip_country="$(jq -r '.country' <<< $api_response)"
-    ip_asn="$(awk '{print $1}' <(jq -r '.org' <<< $api_response))"
+    api_response=$(curl -fsSL --connect-timeout 2 --max-time 4 "https://ipinfo.io/${whois_ip}/json" 2>/dev/null || true)
+    api_response2=$(curl -fsSL --connect-timeout 2 --max-time 4 "https://ip-api.com/json/${whois_ip}" 2>/dev/null || true)
+    ip_upstream="$(jq -r '.org // empty' <<< "$api_response" 2>/dev/null || :)"
+    ip_country="$(jq -r '.country // empty' <<< "$api_response" 2>/dev/null || :)"
+    ip_asn="$(awk '{print $1}' <(jq -r '.org // empty' <<< "$api_response" 2>/dev/null || :))"
   else
-    api_response=$(curl -sL curl -s "https://ip.guide/${whois_ip}" || true)
-    ip_upstream="$(jq -r '.network.autonomous_system.organization' <<< $api_response)"
-    ip_country="$(jq -r '.network.autonomous_system.country' <<< $api_response)"
-    ip_asn="$(jq -r '.network.autonomous_system.asn' <<< $api_response)"
+    api_response=$(curl -fsSL --connect-timeout 2 --max-time 4 "https://ip.guide/${whois_ip}" || :)
+    ip_upstream="$(jq -r '.network.autonomous_system.organization // empty' <<< "$api_response" 2>/dev/null || :)"
+    ip_country="$(jq -r '.network.autonomous_system.country // empty' <<< "$api_response" 2>/dev/null || :)"
+    ip_asn="$(jq -r '.network.autonomous_system.asn // empty' <<< "$api_response" 2>/dev/null || :)"
   fi
   sys_gw="$(awk '$1 == "default" && $2 == "via" {print $3; exit}' <(ip -4 route show default 2>/dev/null))"
   drive_cap="$(awk 'NR==2' <(lsblk -o size))"
@@ -238,7 +222,7 @@ collect_sysinfo() {
   cpu_cores=$(nproc)
   freq=$(awk -F: '/cpu MHz/ {freq=$2} END {print freq " MHz"}' /proc/cpuinfo | sed 's/^[ \t]*//')
   if [[ "${1:-}" != local-only ]]; then
-    location=$(jq -r '.region' <<< $api_response)
+    location=$(jq -r '.region // empty' <<< "$api_response" 2>/dev/null || :)
   fi
   magenta=$(tput setaf 5)
   country="$ip_country"
@@ -250,27 +234,35 @@ collect_sysinfo() {
   disk=($(awk -v blue="$blue" -v yellow=$(tput setaf 11) -v reset="$reset" 'NR != 1 && $1 ~ /vd|sd|nvme|xvd|mmcblk/{sub("/.*/","",$1);print yellow $1 blue " - " $2"iB#"}' <(df -h) | column -t))
   HOSTNAME="$(hostname)"
 }
-_log_write() { printf "[%s] %s\n" "${yellow}[${reset}$(date '+%F %T')${yellow}]${reset}" "$*" >> "$log_file"; }
-_log_write_error() { printf "${red}[${reset}%s${red}]${reset} %s\n" "${yellow}[${red}$(date '+%F %T')${yellow}]${reset}" "$*" >> "$log_error_file"; }
+_log_record() {
+  local path=$1 entry=$2
+  case "$entry" in
+    *'Session Token:'*|*'Access Live Console Here:'*|*'/__oneclick_netdata/'*|*'/db/?token='*)
+      entry='Temporary access link issued' ;;
+  esac
+  printf '[%(%F %T)T] %s\n' -1 "$entry" | LC_ALL=C sed -E 's/\x1B\[[0-9;]*[[:alpha:]]//g; s/[[:cntrl:]]//g' >> "$path"
+}
+_log_write() { _log_record "$log_file" "$*"; }
+_log_write_error() { _log_record "$log_error_file" "$*"; }
 info() {
-  printf "$blue[INFO]:$reset %s\n" "$@" >&2;
-  _log_write "$blue[INFO]$reset $*" >&2;
+  printf "${blue}[INFO]:$reset %s\n" "$@" >&2;
+  _log_write "${blue}[INFO]$reset $*" >&2;
 }
 success() {
-  printf "$green[SUCCESS]:$reset %s\n" "$@" >&2;
-  _log_write "$green[SUCCESS]$reset $*" >&2;
+  printf "${green}[SUCCESS]:$reset %s\n" "$@" >&2;
+  _log_write "${green}[SUCCESS]$reset $*" >&2;
 }
 warn() {
-  printf "$yellow[WARN]:$reset %s\n" "$@" >&2;
-  _log_write "$yellow[WARN]$reset $*" >&2;
+  printf "${yellow}[WARN]:$reset %s\n" "$@" >&2;
+  _log_write "${yellow}[WARN]$reset $*" >&2;
 }
 error() {
-  printf "$red[ERROR]:$reset  %s\n" "$@" >&2
-  _log_write_error "$red[ERROR]$reset $*" >&2;
+  printf "${red}[ERROR]:$reset  %s\n" "$@" >&2
+  _log_write_error "${red}[ERROR]$reset $*" >&2;
 }
 die() {
   error "${1:-}"
-  _log_write_error "$red[FATAL]$reset $*"
+  _log_write_error "${red}[FATAL]$reset $*"
   printf '%s' "Now Exiting"
   for n in {1..13}; do
     printf '%s' '.'
@@ -343,12 +335,7 @@ dir_contents() {
 }
 # ==== Trap Cleanup ====
 cleanup() {
-  rm -f "${trap[@]}"
-  rm -rf /etc/one-click/ocb/geekbench_*
-  if [[ -S /run/dbus/system_bus_socket ]]; then
-    systemctl daemon-reexec &> /dev/null
-    systemctl daemon-reload &> /dev/null
-  fi
+  [[ -t 1 ]] || return 0
   if [[ -n "${TMUX:-}" ]]; then
     printf '%s\n' "To exit from TMUX, please type $(tput setab 4)exit${reset:-}"
     return
@@ -609,9 +596,9 @@ expand_country() {
 # =========================================== End Country Mapping ====================================================== #
 # ============================================= ONE CLICK BENCH ==========================================================
 fio_cpu_benchmark() {
-  local duration threads output usr_cpu sys_cpu
+  local duration threads output usr_cpu sys_cpu metrics
   duration=10
-  threads=$(nproc)
+  threads=$(nproc) || return 1
   printf "${blue}%s${reset}\n" \
     "┌──────────────────────────────────────────────────────────────────────────────────────────────────┐"
   printf "${blue}%-20s %-15s %-15s %-15s${reset}\n" \
@@ -629,9 +616,17 @@ fio_cpu_benchmark() {
     --time_based \
     --runtime="$duration" \
     --group_reporting \
-    --output-format=json)
-  usr_cpu=$(echo "$output" | awk -F: '/"usr_cpu"/ {gsub(/[ ,]/, "", $2); print $2; exit}')
-  sys_cpu=$(echo "$output" | awk -F: '/"sys_cpu"/ {gsub(/[ ,]/, "", $2); print $2; exit}')
+    --output-format=json) || { error "fio CPU workload failed."; return 1; }
+  output=$(sed '/^cpu-test (noop): ioengine=cpuio,/d' <<< "$output")
+  metrics=$(jq -er '
+    select((.jobs | length) > 0 and all(.jobs[]; .error == 0)) |
+    .jobs[0] | select((.usr_cpu | type) == "number" and (.sys_cpu | type) == "number") |
+    select(.usr_cpu >= 0 and .sys_cpu >= 0 and (.usr_cpu + .sys_cpu) > 0) |
+    [.usr_cpu, .sys_cpu] | @tsv' <<<"$output") || {
+      error "fio CPU workload returned invalid results."
+      return 1
+    }
+  read -r usr_cpu sys_cpu <<<"$metrics"
   printf "${blue}%-20s %-15s %-15s %-15s${reset}\n" \
     "│CPU workload" "$threads" "${usr_cpu}%" "${sys_cpu}%                                       │"
   printf "${blue}%s${reset}\n" \
@@ -642,9 +637,9 @@ install_geekbench() {
   url="$1"
   path="$2"
   version="$3"
-  archive="/tmp/geekbench_${version}.tar.gz"
+  archive="$work/geekbench_${version}.tar.gz"
   mkdir -p "$path" || exit 1
-  curl -fSL "$url" -o "$archive" &> /dev/null || {
+  curl -fSL "$url" -o "$archive" --proto "=https" --connect-timeout 10 --max-time 300 &> /dev/null || {
     error "Download failed"
     exit 1
   }
@@ -668,7 +663,7 @@ get_latest_gb() {
   for ((minor=9; minor>=0; minor--)); do
     for ((patch=9; patch>=0; patch--)); do
       url="https://cdn.geekbench.com/Geekbench-${major}.${minor}.${patch}-${arch_suffix}.tar.gz"
-      if curl -fsI --connect-timeout 3 "$url" >/dev/null 2>&1; then
+      if curl -fsI --connect-timeout 3 --max-time 8 "$url" >/dev/null 2>&1; then
         echo "$url"
         return 0
       fi
@@ -677,242 +672,305 @@ get_latest_gb() {
   return 1
 }
 geekbench_results() {
-  local target_arg="${1:-all}"
-  local result_file="/etc/one-click/ocb/ocb_results.txt"
-  local inventory_file="/etc/one-click/fleet/inventory.yml"
-  [ -f "/etc/one-click/fleet/controller.env" ] && . "/etc/one-click/fleet/controller.env"
-  local controller_host="${CONTROLLER_NAME}"
-  local ssh_key=""
-  if [ -f "/etc/one-click/fleet/keys/id_ed25519" ]; then
-    ssh_key="/etc/one-click/fleet/keys/id_ed25519"
-  elif [ -f "/home/oneclick/.ssh/id_ed25519" ]; then
-    ssh_key="/home/oneclick/.ssh/id_ed25519"
-  fi
-  local ssh_opts=("-o" "ConnectTimeout=5" "-o" "StrictHostKeyChecking=no")
-  [ -n "$ssh_key" ] && ssh_opts+=("-i" "$ssh_key")
-  local targets=()
-  if [[ "$target_arg" == "all" ]]; then
-    if [ -f "$inventory_file" ]; then
-      mapfile -t targets < <(awk '/hosts:/,/^[^ ]/' "$inventory_file" | awk -F':' '/^    [a-zA-Z0-9_-]+:/ {gsub(/[ :]/, "", $1); print $1}')
-    else
-      targets=("$controller_host")
-    fi
-  else
-    targets=("$target_arg")
-  fi
-  local int_cl
-  for target_host in "${targets[@]}"; do
-    local target_ip="$target_host"
-    if [ -f "$inventory_file" ]; then
-      local inv_ip
-      inv_ip="$(grep -A 5 "$target_host:" "$inventory_file" | grep "ansible_host" | head -n 1 | awk '{print $2}')"
-      [ -n "$inv_ip" ] && target_ip="$inv_ip"
-    fi
-    local results=""
-    if [[ "$target_host" == "$controller_host" ]]; then
-      int_cl=$(tput setaf 250)
-      t_cl="${cyan}"
-      results=$(cat "$result_file" 2>/dev/null)
-    else
-      int_cl="$lime"
-      t_cl="${blue}"
-      results=$((ssh -tt "${ssh_opts[@]}" "oneclick@${target_ip}" "cat $result_file 2>/dev/null" 2>/dev/null | tr -d '\r')||true)
-    fi
-    if [[ "$target_host" == "$CONTROLLER_NAME" ]]; then
-      target_host=Controller
-    fi
-    printf "${int_cl}%s\n" \
-      "========================================================================================================" \
-      "                        ${orange}GEEKBENCH RESULTS: ${t_cl}${target_host^^}${int_cl}                        " \
-      "========================================================================================================"
-    if [ -z "$results" ]; then
-      echo -e "${yellow}No benchmark results found on $target_host ($target_ip).${reset}\n"
-      continue
-    fi
-    (
-      echo "TIMESTAMP | SINGLE-CORE | MULTI-CORE | VER | BENCHMARK URL"
-      echo "--------- | ----------- | ---------- | --- | -------------"
-      echo "$results" | awk -F'|' 'NF==5 {sub(" .*","",$1); sub(".*/","https://results.oneclick.i.ng/results/",$(NF-1));sub("$",".html",$(NF-1)); printf "%s | %s | %s | %s | %s\n", $1, $2, $3, $5, $4}'
-    ) | column -t -s '|'
-  done
+  _one_click_benchmark_report history "${1:-all}"
+}
+_one_click_benchmark_report() {
+  python3 - "$1" "${2:-all}" "${fleet_root:-/etc/one-click/fleet}" <<'OCB_FLEET_REPORT'
+import concurrent.futures, hashlib, json, os, re, socket, subprocess, sys, tempfile
+from pathlib import Path
+from urllib.parse import urlsplit
+
+mode, target = sys.argv[1:3]
+root = Path(sys.argv[3])
+cache = root / 'benchmarks'
+local = socket.gethostname().split('.')[0]
+host_re = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,252}')
+def fields(path):
+    if not path.is_file():
+        return {}
+    return {k.strip(): v.strip().strip('"\'') for k, sep, v in
+            (line.partition('=') for line in path.read_text().splitlines()) if sep}
+
+controller = fields(root / 'controller.env')
+primary = controller.get('CONTROLLER_NAME') or local
+is_controller = primary.split('.')[0] == local or controller.get('IS_MASTER') == 'true'
+nodes = {local: ('localhost', '22')}
+if not is_controller and controller.get('CONTROLLER_IP'):
+    nodes[primary] = (controller['CONTROLLER_IP'], controller.get('CONTROLLER_PORT', '22'))
+inventory = root / 'inventory.yml'
+if inventory.is_file():
+    try:
+        raw = subprocess.run(['ansible-inventory', '-i', str(inventory), '--list'],
+                             capture_output=True, check=True, timeout=10, text=True)
+        hosts = json.loads(raw.stdout)['_meta']['hostvars']
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        hosts, name = {}, None
+        for line in inventory.read_text().splitlines():
+            match = re.fullmatch(r'    ([A-Za-z0-9_.-]+):\s*', line)
+            if match:
+                name = match[1]
+                hosts[name] = {}
+            elif name:
+                item = re.fullmatch(r'      (ansible_host|ansible_port):\s*(\S+)\s*', line)
+                if item:
+                    hosts[name][item[1]] = item[2].strip('"\'')
+else:
+    hosts = {p.stem: {} for p in (root / 'state').glob('*.conf')}
+for name, host in hosts.items():
+    if not host_re.fullmatch(name) or name in (local, 'localhost') or (is_controller and name == primary):
+        continue
+    conf = fields(root / 'state' / (name+'.conf'))
+    nodes[name] = (str(host.get('ansible_host') or conf.get('IP') or name),
+                   str(host.get('ansible_port') or conf.get('PORT') or 22))
+if target in ('localhost', 'local') or (is_controller and target == primary):
+    target = local
+if target == 'controller':
+    target = local if is_controller else primary
+if target != 'all':
+    if target not in nodes:
+        sys.exit('Unknown Fleet host.')
+    nodes = {target: nodes[target]}
+
+reader = r'''
+import fcntl, json, os, sys
+from pathlib import Path
+base = Path('/etc/one-click/ocb')
+directory = base / 'benchmarks'
+def read(path):
+    try:
+        return path.read_text()
+    except FileNotFoundError:
+        return ''
+def load(path):
+    try:
+        obj = json.loads(read(path))
+        return obj if isinstance(obj, dict) else {}
+    except ValueError:
+        return {}
+state_file = directory / 'job.state'
+state = read(state_file).strip()
+raw = read(directory / 'latest.json')
+try:
+    latest = json.loads(raw)
+    if not isinstance(latest,dict):
+        latest = {}
+except ValueError:
+    latest = {}
+complete = (directory / 'COMPLETE').is_file()
+if state != read(state_file).strip():
+    state, latest = 'CHANGING', {}
+if not state:
+    state = latest.get('status', 'UNKNOWN') if complete else 'IDLE'
+if state in ('RUNNING', 'STARTED') and (directory / 'job.lock').exists():
+    try:
+        with (directory / 'job.lock').open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            if state == 'RUNNING':
+                state = 'INTERRUPTED'
+    except BlockingIOError:
+        pass
+current = raw if complete and state in ('COMPLETE','FAILED') and latest.get('status') == state else ''
+history, legacy = [], ''
+if sys.argv[1] == 'history':
+    for path in sorted((directory/'history').glob('*.json')):
+        if path.is_file() and not path.is_symlink():
+            item = load(path)
+            if item.get('status') in ('COMPLETE', 'FAILED'):
+                history.append(item)
+    legacy = read(base / 'ocb_results.txt')
+print(json.dumps([state, current, history, legacy]))
+'''
+def query(name):
+    address, port = nodes[name]
+    if name == local:
+        command = [sys.executable, '-', mode]
+    else:
+        if not re.fullmatch(r'[A-Za-z0-9_:][A-Za-z0-9_.:%-]*', address) or not re.fullmatch(r'[0-9]{1,5}', port) or not 1 <= int(port) <= 65535:
+            return 'INVALID HOST', {}, [], '', ''
+        command = ['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=5','-o','StrictHostKeyChecking=accept-new','-p', port]
+        for identity in [root / 'keys/id_ed25519', Path('/home/oneclick/.ssh/id_ed25519')]:
+            if identity.is_file():
+                command.extend(['-i', str(identity)])
+        command.extend(['oneclick@'+address, 'sudo -n python3 - '+mode])
+    try:
+        p = subprocess.run(command, input=reader, text=True, capture_output=True, timeout=25)
+        if p.returncode == 255:
+            return 'OFFLINE', {}, [], '', ''
+        if p.returncode:
+            return 'UNAVAILABLE', {}, [], '', ''
+        state, raw, history, legacy = json.loads(p.stdout)
+        current = json.loads(raw) if raw else {}
+        if not (isinstance(current, dict) and isinstance(history, list) and isinstance(legacy, str)):
+            raise ValueError()
+        return state, current, history, legacy, raw
+    except subprocess.TimeoutExpired:
+        return 'OFFLINE', {}, [], '', ''
+    except (OSError, ValueError):
+        return 'UNAVAILABLE', {}, [], '', ''
+
+def store(name, raw):
+    if not is_controller or not host_re.fullmatch(name):
+        return
+    cache.mkdir(exist_ok=True, parents=True, mode=0o700)
+    dest = cache/(name+'.json')
+    if dest.is_symlink():
+        raise OSError('unexpected cache link')
+    if dest.is_file():
+        old = dest.read_bytes()
+        if old == raw.encode():
+            return
+        archive = cache/'archive'
+        archive.mkdir(exist_ok=True, mode=0o700)
+        filename = name+'-'+hashlib.sha256(old).hexdigest()+'.json'
+        try:
+            with (archive / filename).open('xb') as out:
+                out.write(old)
+        except FileExistsError:
+            pass
+    with tempfile.NamedTemporaryFile('w', dir=cache, delete=False) as out:
+        try:
+            out.write(raw)
+            out.close()
+            os.replace(out.name, dest)
+        finally:
+            if os.path.exists(out.name):
+                os.unlink(out.name)
+
+def plain(value):
+    text = str(value or '')
+    return text if text and len(text) <= 128 and text.isprintable() else '-'
+def link(value, geek=False):
+    if not isinstance(value,str) or not value.isprintable() or re.search(r'\s',value):
+        return '-'
+    try:
+        url = urlsplit(value)
+        if url.scheme not in ('https','http') or not url.hostname or url.username is not None:
+            return '-'
+        if geek and url.hostname != 'browser.geekbench.com':
+            return '-'
+        return value
+    except ValueError:
+        return '-'
+def score(value):
+    text = str(value)
+    return text if re.fullmatch(r'\d{1,15}(?:\.\d{1,12})?',text) and float(text)>0 else '-'
+def row(name, state, result):
+    if state not in ('COMPLETE','FAILED','RUNNING','STARTED','IDLE','OFFLINE','UNAVAILABLE','INTERRUPTED','CHANGING','INVALID HOST'):
+        state = 'UNKNOWN'
+    a,b = [score(result.get(k+' Core Score')) for k in ('Single','Multi')]
+    if state == 'COMPLETE' and '-' in (a,b):
+        state = 'INVALID'
+    if state != 'COMPLETE':
+        a,b = '-','-'
+    publication = plain(result.get('publication'))
+    url = link(result.get('One-Click Results')) if publication == 'PUBLISHED' else '-'
+    gb = link(result.get('GeekBench Results'),True)
+    if state != 'COMPLETE':
+        gb = url = '-'
+    if publication == 'PUBLISHED' and url == '-':
+        publication = 'INVALID URL'
+    return [name,state,publication,plain(result.get('metric')),plain(result.get('version')),
+            a,b,plain(result.get('Total Time Taken')),plain(result.get('timestamp')),url,gb]
+
+rows = [['HOST','STATUS','PUBLICATION','METRIC','VERSION','SINGLE','MULTI','SECONDS','TIMESTAMP','ONE-CLICK URL','GEEKBENCH URL']]
+with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+    for name, (state, current, history, legacy, raw) in zip(nodes, pool.map(query,nodes)):
+        if current and current.get('status') == state and state in ('COMPLETE','FAILED'):
+            try:
+                store(name,raw)
+            except (OSError,ValueError):
+                print('Could not cache benchmark for '+name,file=sys.stderr)
+        else:
+            current = {}
+        if mode == 'status' or state in ('OFFLINE','UNAVAILABLE','INVALID HOST'):
+            rows.append(row(name,state,current))
+            continue
+        seen, records = set(), []
+        for item in history + ([current] if current else []):
+            if not isinstance(item,dict) or item.get('status') not in ('COMPLETE','FAILED'):
+                continue
+            line = row(name,item['status'],item)
+            uid = plain(item.get('job_id'))
+            key = uid if uid != '-' else tuple(line)
+            if key in seen:
+                continue
+            seen.add(key)
+            records.append(line)
+        for entry in legacy.splitlines():
+            parts = entry.split('|')
+            if len(parts) != 5:
+                continue
+            stamp, a, b, url, version = parts
+            if '-' in (score(a),score(b),link(url,True)) or not re.fullmatch(r'GB[567]',version):
+                continue
+            if any(line[-1] == url for line in records):
+                continue
+            records.append([name,'LEGACY','UNKNOWN','geekbench_score',version,a,b,'-',plain(stamp),'-',url])
+        rows.extend(sorted(records,key=lambda r:r[8],reverse=True) or [row(name,state,{})])
+print('Fleet benchmark '+mode)
+widths = [max(map(len,col)) for col in zip(*rows)]
+for line in rows:
+    print('  '.join(value.ljust(width) for value,width in zip(line,widths)).rstrip())
+OCB_FLEET_REPORT
 }
 geekbench_table() {
-  local version gb_path url gb_url gb_run gb_cmd local_curl test_url scores single multi dl_cmd
-  if command -v curl >/dev/null 2>&1; then
-    dl_cmd="curl -sL"
-  elif command -v wget >/dev/null 2>&1; then
-    dl_cmd="wget -qO-"
-  else
-    error "Neither curl nor wget found."
-    return
-  fi
-  version="$1"
-  gb_path="$2"
-  gb_url=""
-  gb_cmd=""
-  gb_run="False"
-  results_file="/etc/one-click/ocb/ocb_results.txt"
-  # ==== Detect package ====
-  if [[ $version == "7" ]]; then
-    gb_url=$(get_latest_gb "$version") || return
-    gb_cmd="geekbench7"
-    gb_run="True"
-  elif [[ $version == "6" ]]; then
-    gb_url=$(get_latest_gb "$version") || return
-    gb_cmd="geekbench6"
-    gb_run="True"
-  elif [[ $version == "5" ]]; then
-    gb_url=$(get_latest_gb "$version") || return
-    if [[ -f "$gb_path/geekbench_x86_64" ]]; then
-        gb_cmd="geekbench_x86_64"
-    else
-        gb_cmd="geekbench5"
-    fi
-    gb_run="True"
-  else
-    return
-  fi
-  [[ "${gb_run:-}" != "True" ]] && return
-  # ==== Print table header ====
-  printf "${blue}%s${reset}\n" \
-    "┌──────────────────────────────────────────────────────────────────────────────────────────────────┐"
-  printf "${blue}%-20s %-20s %-54s${reset}\n" \
-    "│Benchmark" "Version" "Result                                                     │"
-  printf "${yellow}%s${reset}\n" \
-    "├──────────────────────────────────────────────────────────────────────────────────────────────────┤" \
-    "│ Geekbench Benchmark $version                                                                            │" \
-    "├──────────────────────────────────────────────────────────────────────────────────────────────────┤"
-  printf "${green}│ %-96s${reset}\r" "Preparing Geekbench $version."
-  install_geekbench "$gb_url" "$gb_path" "$version"
-  if [[ ! -x "$gb_path/$gb_cmd" ]]; then
-    printf "${red}%s${reset}\n" \
-      "│ Geekbench binary missing or not executable: $gb_path/$gb_cmd                                     │"
-	printf "${yellow}%s${reset}\n" \
-      "└──────────────────────────────────────────────────────────────────────────────────────────────────┘"
-    return
-  fi
-  gb_log=$(mktemp)
-  printf "${yellow}│ %-96s${reset}\r" "${green}Running GB$version benchmark.${yellow}"
-  echo
-  set +e
-  bash -c "$gb_path/$gb_cmd" > "$gb_log" 2> /gb_error || true
-  output=$(< "$gb_log")
-  rm -f $gb_log
-  set -e
-  if [[ -z "$output" || ! "$output" =~ succeeded ]]; then
-    sed -E "s/[^:]*:(.*)/${red}[ERROR]${magenta} \1${reset}/" gb_error
-    rm -f gb_error
-    printf "${blue}%s${reset}\n" \
-      "└──────────────────────────────────────────────────────────────────────────────────────────────────┘"
+  local version="$1" gb_path="$2" url gb_cmd gb_log test_url gb_id scores single multi
+  local old_date old_single old_multi old_url gb_version old_row results_file
+  local blue="${blue:-}" reset="${reset:-}"
+  [[ "$version" =~ ^[567]$ ]] || return 1
+  results_file=/etc/one-click/ocb/ocb_results.txt
+  url=$(get_latest_gb "$version") || { error "Cannot locate the Geekbench $version package."; return 1; }
+  printf '%s\n' "Preparing Geekbench $version."
+  install_geekbench "$url" "$gb_path" "$version" || return 1
+  gb_cmd="$gb_path/geekbench$version"
+  if [[ "$version" == 5 && -x "$gb_path/geekbench_x86_64" ]]; then gb_cmd="$gb_path/geekbench_x86_64"; fi
+  [[ -x "$gb_cmd" ]] || { error "Geekbench $version executable is unavailable."; return 1; }
+  gb_log="$work/geekbench.log"
+  printf '%s\n' "Running Geekbench $version."
+  if ! "$gb_cmd" > "$gb_log" 2>&1; then
+    error "Geekbench $version did not finish successfully."
     return 1
   fi
-  test_url=$(grep -Eom1 'https://browser\.geekbench\.com[^[:space:]]+' <<< "$output" || true)
-  if [[ -z "$test_url" ]]; then
-    printf "${blue}%-20s %-20s %-54s${reset}\n" \
-      "│Geekbench" "GB${version}" "${red}Failed${blue}                                                    │"
-    printf "${blue}%s${reset}\n" \
-      "└──────────────────────────────────────────────────────────────────────────────────────────────────┘"
-    return 1
-  fi
+  test_url=$(grep -Eom1 'https://browser\.geekbench\.com/v[567]/cpu/[0-9]+[^[:space:]]*' "$gb_log" || :)
+  [[ "$test_url" =~ ^https://browser\.geekbench\.com/v([567])/cpu/([1-9][0-9]{0,18})/?$ &&
+     "${BASH_REMATCH[1]}" == "$version" ]] || { error "Missing or invalid Geekbench $version CPU result URL."; return 1; }
+  gb_id="${BASH_REMATCH[2]}"
   sleep 2
-  gb_id=$(sed 's/.*\///' <<< "$test_url")
-  api_response=$(curl -s \
-    -X POST http://api.oneclick.i.ng:3000/v1/geekbench/score \
-    -H "Content-Type: application/json" \
-    -d "{\"id\":\"$gb_id\",\"version\":$version}")
-  if [[ -z "$api_response" ]]; then
-    error "API error: empty response"
-    return 1
-  fi
-  single=$(jq -r '.benchmark.single' <<< "$api_response")
-  multi=$(jq -r '.benchmark.multi' <<< "$api_response")
-  if [[ "$single" == "null" ]]; then
-    single=0
-  fi
-  if [[ "$multi" == "null" ]]; then
-    multi=0
-  fi
-  timestamp=$(date '+%F %T')
-  # ==== Build Config File ====
-  echo "single=$single" > /etc/one-click/ocb/meta.conf
-  echo "multi=$multi" >> /etc/one-click/ocb/meta.conf
-  echo "gb_id=$gb_id" >> /etc/one-click/ocb/meta.conf
-  echo "gb_url=$test_url" >> /etc/one-click/ocb/meta.conf
-  echo "timestamp=\"$timestamp\"" >> /etc/one-click/ocb/meta.conf
-  if [[ ! -f "$results_file" || ! -s "$results_file" ]]; then
-    first_run=1
-    echo "$timestamp|$single|$multi|$test_url|GB$version" >> "$results_file"
-    printf "${blue}│${yellow}%-20s %-20s %-56s${blue}│${reset}\n" \
-      "Benchmark Status" "GB$version" "First benchmark run recorded"
-  else
-    first_run=0
-    last_line=$(tail -1 "$results_file")
-    IFS='|' read -r old_date old_single old_multi old_url gb_version <<< "$last_line"
-    single_diff=$((single - old_single))
-    multi_diff=$((multi - old_multi))
-	if [[ "$old_single" -ne 0 ]]; then
-      single_pct=$(awk -v single="$single" -v old="$old_single" "BEGIN {
-        if (old == 0)
-          print 0;
-        else
-          printf \"%.2f\", ((single - old) / old) * 100
-      }")
-	else
-	  single_pct=0
-	fi
-	if [[ "$old_multi" -ne 0 ]]; then
-      multi_pct=$(awk -v multi="$multi" -v old="$old_multi" "BEGIN {
-        if (old == 0)
-          print 0;
-        else
-          printf \"%.2f\", ((multi - old) / old) * 100
-      }")
-	else
-	  multi_pct=0
-	fi
-    if (( single_diff > 0 )); then
-      single_trend="Improved"
-      single_symbol="+"
-    elif (( single_diff < 0 )); then
-      single_trend="Degraded"
-      single_symbol=""
-    else
-      single_trend="No Change"
-      single_symbol=""
-    fi
-    if (( multi_diff > 0 )); then
-      multi_trend="Improved"
-      multi_symbol="+"
-    elif (( multi_diff < 0 )); then
-      multi_trend="Degraded"
-      multi_symbol=""
-    else
-      multi_trend="No Change"
-      multi_symbol=""
-    fi
-    echo "$timestamp|$single|$multi|$test_url|GB$version" >> "$results_file"
-  fi
-  if [[ "$single" -le 0 ]]; then
-    single="Results blocked by Cloudflare"
-  fi
-  if [[ "$multi" -le 0 ]]; then
-    multi="Results blocked by Cloudflare"
-  fi
-  printf "${blue}│${green}%-20s %-20s %-56s${blue}│${reset}\n" \
+  scores=$(ocb_score_lookup "$gb_id" "$version") || return 1
+  single=$(jq -er '.single' <<< "$scores") || return 1
+  multi=$(jq -er '.multi' <<< "$scores") || return 1
+  jq -n --arg id "$gb_id" --arg url "$test_url" --argjson scores "$scores" \
+    '$scores + {gb_id:$id,gb_url:$url}' > "$work/measurement.json" || return 1
+  printf '%s\n' "${blue}┌──────────────────────────────────────────────────────────────────────────────────────────────────┐${reset}"
+  printf '│%-20s %-20s %-56s│\n' \
+    "Benchmark" "Version" "Result" \
     "Single Core" "GB$version" "$single" \
     "Multi Core" "GB$version" "$multi" \
     "Result URL" "GB$version" "$test_url"
-  if (( first_run == 0 )); then
-    printf "${blue}│${magenta}%-20s %-20s %-56s${blue}│${reset}\n" \
+  old_row=""
+  if [[ -s "$results_file" ]]; then
+    old_row=$(awk -F'|' -v v="GB$version" 'NF==5 && $5==v && $1~/^[0-9: -]+$/ &&
+       $2~/^[1-9][0-9]*$/ && $3~/^[1-9][0-9]*$/ && length($2)<=9 && length($3)<=9 {row=$0} END {print row}' "$results_file")
+  fi
+  if [[ -n "$old_row" ]]; then
+    IFS='|' read -r old_date old_single old_multi old_url gb_version <<< "$old_row"
+    printf '│%-20s %-20s %-56s│\n' \
       "Previous Test" "$gb_version" "$old_date" \
       "Prev Single Core" "$gb_version" "$old_single" \
       "Prev Multi Core" "$gb_version" "$old_multi" \
-      "Single Trend" "$gb_version" \
-      "$single_trend (${single_symbol}${single_diff}, ${single_symbol}${single_pct}%)" \
-      "Multi Trend" "$gb_version" "$multi_trend (${multi_symbol}${multi_diff}, ${multi_symbol}${multi_pct}%)"
+      "Single Trend" "$gb_version" "$(ocb_trend "$single" "$old_single")" \
+      "Multi Trend" "$gb_version" "$(ocb_trend "$multi" "$old_multi")"
+  else
+    printf '│%-20s %-20s %-56s│\n' "Benchmark Status" "GB$version" "First valid result"
   fi
-  printf "${blue}%s${reset}\n" \
-    "└──────────────────────────────────────────────────────────────────────────────────────────────────┘"
+  printf '%s\n' "${blue}└──────────────────────────────────────────────────────────────────────────────────────────────────┘${reset}"
+}
+ocb_trend() {
+  awk -v now="$1" -v previous="$2" 'BEGIN {
+    diff=now-previous
+    if (diff==0) print "No Change"
+    else printf "%s (%+d, %+.2f%%)", (diff>0?"Improved":"Degraded"), diff, 100*diff/previous
+  }'
 }
 detect_disk_type() {
   local file dev base bw rotational type
@@ -1000,14 +1058,14 @@ score_iops() {
   esac
 }
 fio_disk_benchmark() {
-  local fio_file size duration real disk_type
-  fio_file="/var/cache/one-click/fio-test.img"
+  (
+  local fio_file size duration disk_type
   size="512M"
   duration=10
-  mkdir -p /var/cache/one-click
-  truncate -s "$size" "$fio_file"
-  real=$(df -P "$fio_file" | awk 'NR==2 {print $1}')
-  disk_type=$(detect_disk_type "$real")
+  mkdir -p /var/cache/one-click || return 1
+  fio_file=$(mktemp /var/cache/one-click/fio-test.XXXXXXXX) || return 1
+  trap 'rm -f -- "$fio_file"' EXIT
+  disk_type=$(detect_disk_type "$fio_file") || disk_type=Unknown
   printf "${blue}%s${reset}\n" \
     "┌──────────────────────────────────────────────────────────────────────────────────────────────────┐"
   printf "${blue}%-12s %-22s %-22s %-22s %-22s${reset}\n" \
@@ -1032,7 +1090,7 @@ fio_disk_benchmark() {
     printf "%s %s" "$value" "$unit"
   }
   human_iops() {
-    local raw num multiplier value
+    local raw num multiplier value suffix
     raw="$1"
     num=$(printf '%s' "$raw" | sed -E 's/[^0-9.].*//')
     suffix=$(printf '%s' "$raw" | sed -E 's/[0-9.]+//')
@@ -1054,59 +1112,34 @@ fio_disk_benchmark() {
     fi
   }
   format_cell() {
-    local mb iops bw_color iops_color k_iops human
+    local mb iops bw_color iops_color iops_human human
     mb="$1"
     iops="$2"
     bw_color=$(score_bw "$disk_type" "$mb")
     iops_color=$(score_iops "$disk_type" "$iops")
     human=$(human_bw "$mb")
-    k_iops=$(awk "BEGIN {printf \"%.1fk\", $iops/1000}")
-    iops_human=$(human_iops "$k_iops")
+    iops_human=$(human_iops "$iops")
     printf "%b%10s%b %b(%6s)%b" \
       "${!bw_color}" "$human" "$reset" \
       "${!iops_color}" "$iops_human" "$reset"
   }
   get_vals() {
-  local bs mode json bw iops mb ioengine direct
-  bs="$1"
-  mode="$2"
-  ioengine="libaio"
-  direct=1
-  json=$(fio \
-    --name=test \
-    --filename="$fio_file" \
-    --size="$size" \
-    --bs="$bs" \
-    --rw="$mode" \
-    --iodepth=64 \
-    --ioengine="$ioengine" \
-    --direct="$direct" \
-    --runtime="$duration" \
-    --time_based \
-    --group_reporting \
-    --output-format=json 2>/dev/null | sed -n '/^{/,$p')
-  if [[ -z "$json" ]]; then
-    json=$(fio \
-      --name=test \
-      --filename="$fio_file" \
-      --size="$size" \
-      --bs="$bs" \
-      --rw="$mode" \
-      --iodepth=1 \
-      --ioengine=sync \
-      --direct=0 \
-      --runtime="$duration" \
-      --time_based \
-      --group_reporting \
-      --output-format=json 2>/dev/null | sed -n '/^{/,$p')
-  fi
-  bw=$(jq -r ".jobs[0].$mode.bw_bytes // 0" <<< "$json" 2>/dev/null)
-  iops=$(jq -r ".jobs[0].$mode.iops // 0" <<< "$json" 2>/dev/null)
-  [[ -z "$bw" || "$bw" == "null" ]] && bw=0
-  [[ -z "$iops" || "$iops" == "null" ]] && iops=0
-  mb=$(awk -v b="$bw" 'BEGIN {printf "%.2f", b/1048576}')
-  printf "%s %s" "$mb" "$iops"
-}
+    local bs="$1" mode="$2" json values
+    local -a args=(--name=test --filename="$fio_file" --size="$size" --bs="$bs"
+      --rw="$mode" --fallocate=none --runtime="$duration" --time_based
+      --group_reporting --output-format=json)
+    if ! json=$(fio "${args[@]}" --iodepth=64 --ioengine=libaio --direct=1); then
+      warn "Direct fio $mode ($bs) failed. Retrying with buffered synchronous I/O." >&2
+      json=$(fio "${args[@]}" --iodepth=1 --ioengine=sync --direct=0) || return 1
+    fi
+    values=$(jq -er --arg op "$mode" '
+      select((.jobs | length) > 0 and all(.jobs[]; .error == 0)) |
+      .jobs[0][$op] |
+      select((.bw_bytes | type) == "number" and .bw_bytes > 0 and
+             (.iops | type) == "number" and .iops > 0) |
+      [.bw_bytes, (.iops | round)] | @tsv' <<<"$json") || return 1
+    awk '{printf "%.2f %s", $1 / 1048576, $2}' <<<"$values"
+  }
   fio_status() {
     local msg="$1"
     local dots=("." ".." "..." "...." ".....")
@@ -1115,38 +1148,22 @@ fio_disk_benchmark() {
     tput cuu1
     printf "${yellow}│$green %-96s ${blue}│${reset}\n" "${msg}${dots[$int]}"
   }
-  sanitize_int() {
-    local val="$1"
-    val=$(printf '%s\n' "$val" | grep -oE '[0-9]+' | head -n1)
-    [[ -z "$val" ]] && val=0
-    echo "$val"
-  }
+  local mode bs values prefix
+  local r4_bw r64_bw r512_bw r1m_bw w4_bw w64_bw w512_bw w1m_bw
+  local r4_iops r64_iops r512_iops r1m_iops w4_iops w64_iops w512_iops w1m_iops
+  local t4_bw t64_bw t512_bw t1m_bw t4_iops t64_iops t512_iops t1m_iops
   printf "\r${yellow}│$green %-96s${reset}\n" "Initializing Fio Benchmark.                                                                    ${yellow}│$reset"
-  sleep 2
-  fio_status "Running read test (4k)."
-  read r4_bw r4_iops <<< "$(get_vals 4k read)"
-  r4_iops=$(sanitize_int "$r4_iops")
-  fio_status "Running read test (64k)."
-  read r64_bw r64_iops <<< "$(get_vals 64k read)"
-  r64_iops=$(sanitize_int "$r64_iops")
-  fio_status "Running read test (512k)."
-  read r512_bw r512_iops <<< "$(get_vals 512k read)"
-  r512_iops=$(sanitize_int "$r512_iops")
-  fio_status "Running read test (1m)."
-  read r1m_bw r1m_iops <<< "$(get_vals 1m read)"
-  r1m_iops=$(sanitize_int "$r1m_iops")
-  fio_status "Running write test (4k)."
-  read w4_bw w4_iops <<< "$(get_vals 4k write)"
-  w4_iops=$(sanitize_int "$w4_iops")
-  fio_status "Running write test (64k)."
-  read w64_bw w64_iops <<< "$(get_vals 64k write)"
-  w64_iops=$(sanitize_int "$w64_iops")
-  fio_status "Running write test (512k)."
-  read w512_bw w512_iops <<< "$(get_vals 512k write)"
-  w512_iops=$(sanitize_int "$w512_iops")
-  fio_status "Running write test (1m)."
-  read w1m_bw w1m_iops <<< "$(get_vals 1m write)"
-  w1m_iops=$(sanitize_int "$w1m_iops")
+  for mode in read write; do
+    for bs in 4k 64k 512k 1m; do
+      fio_status "Running $mode test ($bs)."
+      if ! values=$(get_vals "$bs" "$mode"); then
+        error "fio $mode workload ($bs) failed or returned invalid metrics."
+        return 1
+      fi
+      prefix="${mode:0:1}${bs%k}"
+      read -r "${prefix}_bw" "${prefix}_iops" <<<"$values"
+    done
+  done
   # ==== Totals ====
   t4_bw=$(awk "BEGIN {print $r4_bw + $w4_bw}")
   t64_bw=$(awk "BEGIN {print $r64_bw + $w64_bw}")
@@ -1180,10 +1197,9 @@ fio_disk_benchmark() {
     "$(format_cell "$t1m_bw" "$t1m_iops")"
   printf "${blue}%s${reset}\n" \
     "└──────────────────────────────────────────────────────────────────────────────────────────────────┘"
-  rm -f "$fio_file"
+  )
 }
 iperf_locs=( \
-  #"1500.mtu.he.net" "5201-5205" "HE Net" "San Jose, CA, US (10G)" "IPv4|IPv6" \
   "la.speedtest.clouvider.net" "5200-5209" "Clouvider" "Los Angeles, CA, US (10G)" "IPv4|IPv6" \
   "speedtest.nyc1.us.leaseweb.net" "5201-5210" "Leaseweb" "NYC, NY, US (10G)" "IPv4|IPv6" \
   "lon.speedtest.clouvider.net" "5200-5209" "Clouvider" "London, UK (10G)" "IPv4|IPv6" \
@@ -1199,27 +1215,49 @@ iperf_locs=( \
 iperf_locs_num=$((${#iperf_locs[@]} / 5))
 iperf_cmd=$(command -v iperf3 || echo "iperf3")
 iperf_test() {
-  local host ports flags mode port out val unit
-  host=$1
-  ports=$2
-  flags=$3
-  mode=$4
-  port=$(shuf -i "$ports" -n 1)
-  if [[ "$mode" == "recv" ]]; then
-    out=$(timeout 15 "$iperf_cmd" $flags -c "$host" -p "$port" -P 8 -R 2>/dev/null)
-  else
-    out=$(timeout 15 "$iperf_cmd" $flags -c "$host" -p "$port" -P 8 2>/dev/null)
+  local host="$1" ports="$2" flags="$3" mode="$4" port out speed rc=0
+  local -a opts=()
+  if ! command -v "$iperf_cmd" >/dev/null; then
+    echo "iperf3 missing"
+    return 127
   fi
-  val=$(echo "$out" | grep SUM | awk '/receiver/{print $6}')
-  unit=$(echo "$out" | grep SUM | awk '/receiver/{print $7}')
-  [[ -z $val || "$val" == "0.00" ]] && val="busy" && unit=""
-  echo "$val $unit"
+  if ! command -v timeout >/dev/null; then
+    echo "timeout missing"
+    return 127
+  fi
+  port=$(shuf -i "$ports" -n 1) || { echo "invalid port"; return 1; }
+  [[ $mode != recv ]] || opts+=(-R)
+  out=$(LC_ALL=C timeout -k 2 15 "$iperf_cmd" "$flags" -c "$host" -p "$port" -P 8 "${opts[@]}" 2>&1) || rc=$?
+  case "$rc" in
+    124|137) echo "timeout"; return 124 ;;
+    127) echo "iperf3 missing"; return 127 ;;
+  esac
+  case "${out,,}" in
+    *"server is busy"*|*"server busy"*) echo "busy"; return 1 ;;
+    *"timed out"*|*"timeout"*) echo "timeout"; return 124 ;;
+    *"unable to connect"*|*"connection refused"*|*"unreachable"*|*"no route"*|\
+    *"name or service not known"*|*"name resolution"*|*"unknown host"*)
+      echo "unreachable"; return 1 ;;
+  esac
+  if (( rc != 0 )); then echo "failed ($rc)"; return 1; fi
+  speed=$(awk '$1 == "[SUM]" && $NF == "receiver" && $6 ~ /^[0-9]+([.][0-9]+)?$/ &&
+      $7 ~ /^[KMGT]?bits\/sec$/ {value=$6 " " $7} END {if (value) print value}' <<<"$out")
+  [[ -n $speed ]] || { echo "no result"; return 1; }
+  printf '%s\n' "$speed"
 }
 iperf_table() {
-  local mode flags host portsprovider loc send recv test_clr
-  mode=$1
-  test_clr=$(tput setaf 206)
-  [[ "$mode" == "IPv6" ]] && flags="-6" || flags="-4"
+  local mode="$1" flags host ports provider loc send recv test_clr i families
+  local ping_val send_color recv_color
+  case "$mode" in
+    IPv4) flags=-4 ;;
+    IPv6) flags=-6 ;;
+    *) error "Unknown iperf3 address family: $mode"; return 1 ;;
+  esac
+  if ! command -v "$iperf_cmd" >/dev/null; then
+    error "iperf3 missing. Cannot run $mode tests."
+    return 1
+  fi
+  test_clr=$(tput setaf 206 2>/dev/null || true)
   printf "${blue}%s${reset}\n" \
     "┌──────────────────────────────────────────────────────────────────────────────────────────────────┐"
   printf "${blue}%-15s %-30s %-20s %-20s %-15s${reset}\n" \
@@ -1233,35 +1271,22 @@ iperf_table() {
     ports="${iperf_locs[i*5+1]}"
     provider="${iperf_locs[i*5+2]}"
     loc="${iperf_locs[i*5+3]}"
+    families="${iperf_locs[i*5+4]}"
+    [[ "|$families|" == *"|$mode|"* ]] || continue
+    if [[ $mode == IPv6 && $host =~ ^[0-9]+([.][0-9]+){3}$ ]]; then continue; fi
+    if [[ $mode == IPv4 && $host == *:* ]]; then continue; fi
     printf "\r${green}│ Running iperf3 test to %-70s${reset}" "$loc"
-    send=$(iperf_test "$host" "$ports" "$flags" "send")
-    recv=$(iperf_test "$host" "$ports" "$flags" "recv")
-    ping_val=$(awk '/time=/{gsub(/.*time=/,""); print}' <(ping -c1 "$host" 2>/dev/null))
-    [[ -z $ping_val ]] && ping_val="--- "
-    print_row() {
-      printf "\r${blue}%-15s ${test_clr}%-30s ${blue}%-20s %-20s %-15s${reset}\n" \
-        "│$provider" "$loc" "$send" "$recv" "${ping_val:0:4}ms      │"
-    }
-    if [[ "$send" =~ "busy" && "$recv" =~ "busy" ]]; then
-      print_row() {
-        printf "\r${blue}%-15s ${test_clr}%-30s ${red}%-20s %-20s ${blue}%-15s${reset}\n" \
-          "│$provider" "$loc" "$send" "$recv" "${ping_val:0:4}ms      │"
-      }
-    elif [[ "$send" =~ "busy" ]]; then
-      print_row() {
-        printf "\r${blue}%-15s ${test_clr}%-30s ${red}%-20s ${blue}%-20s %-15s${reset}\n" \
-          "│$provider" "$loc" "$send" "$recv" "${ping_val:0:4}ms      │"
-      }
-    elif [[ "$recv" =~ "busy" ]]; then
-      print_row() {
-        printf "\r${blue}%-15s ${test_clr}%-30s ${blue}%-20s ${red}%-20s ${blue}%-15s${reset}\n" \
-          "│$provider" "$loc" "$send" "$recv" "${ping_val:0:4}ms      │"
-      }
-    fi
-    print_row
+    send_color=$blue
+    recv_color=$blue
+    send=$(iperf_test "$host" "$ports" "$flags" send) || send_color=$red
+    recv=$(iperf_test "$host" "$ports" "$flags" recv) || recv_color=$red
+    ping_val=$(LC_ALL=C timeout 4 ping "$flags" -n -c 1 -W 2 "$host" 2>/dev/null |
+      awk 'match($0, /time[=<][0-9.]+/) {print substr($0,RSTART+5,RLENGTH-5) "ms"; exit}' || true)
+    printf "\r${blue}%-15s ${test_clr}%-30s ${send_color}%-20s ${recv_color}%-20s ${blue}%-15s${reset}\n" \
+      "│$provider" "$loc" "$send" "$recv" "${ping_val:----}      │"
   done
   printf "${blue}%s${reset}\n" \
-      "└──────────────────────────────────────────────────────────────────────────────────────────────────┘"
+    "└──────────────────────────────────────────────────────────────────────────────────────────────────┘"
 }
 is_online() {
   if ping -4 -c 1 -W 2 8.8.8.8 &>/dev/null; then
@@ -1289,7 +1314,6 @@ total_time() {
   inner_width=$((total_width - 2))
   border=$(printf '─%.0s' $(seq 1 "$inner_width"))
   time_taken=$(( end_time - start_time ))
-  echo "time_taken=$time_taken" >> /etc/one-click/ocb/meta.conf
   msg1="One-Click Bench completed in ${time_taken} sec"
   msg2="Publish URL: $result"
   if (( ${time_taken} > 60 )); then
@@ -1317,17 +1341,18 @@ total_time() {
 fleet_init() {
   build_vars
   install_dep "bc" "command -v bc" "bc" "$pkg_mgr" true
+  if [[ -f "$fleet_root/.initialized" && -s "$fleet_root/inventory.yml" ]]; then return 0; fi
   local_host=$(hostname -s)
   local inventory_json="/etc/one-click/virtualization/inventory.json"
-  build_vars
-  info "Initialising Fleet and dependancies."
+  info "Initialising Fleet and dependencies."
   mkdir -p \
     "$fleet_root/state" \
     "$fleet_root/playbooks" \
     "$fleet_root/keys" \
     "$fleet_root/audits" \
     "$fleet_root/benchmarks"
-  fleet_write_inventory
+  chmod 700 "$fleet_root/state" "$fleet_root/keys" || return 1
+  fleet_write_inventory || return 1
   if [[ ! -f "$fleet_root/controller.env" ]]; then
     # ==== I must be the controller ====
     info "First-run setup detected. Establishing this machine as the central Fleet Controller."
@@ -1347,7 +1372,7 @@ EOF
     info "Installing Ansible"
     if command -v apt-get >/dev/null 2>&1; then
       apt-get update
-      apt-get install -y ansible
+      apt-get install -y ansible-core || return 1
     elif command -v dnf >/dev/null 2>&1; then
       if [[ -f /etc/os-release ]]; then
         source /etc/os-release
@@ -1358,11 +1383,11 @@ EOF
             local major_ver=$(echo "$VERSION_ID" | cut -d. -f1)
             dnf install "https://dl.fedoraproject.org/pub/epel/epel-release-latest-${major_ver}.noarch.rpm" -y
             dnf makecache
-            dnf install -y ansible-core || true
+            dnf install -y ansible-core || return 1
           else
             success "Ansible execution engine is already operational."
           fi
-          return 0
+          command -v ansible >/dev/null || return 1
         fi
       fi
     else
@@ -1380,7 +1405,6 @@ EOF
       fi
     fi
   fi
-  [[ -f "$fleet_root/.initialized" ]] && return
   if [[ ! -f "$fleet_root/keys/id_ed25519" ]]; then
     ssh-keygen \
       -t ed25519 \
@@ -1414,27 +1438,13 @@ PUBKEY="$pubkey"
 PORT=22
 EOF
   fi
-  bash /etc/one-click/write_inventory.sh
-  fleet_write_playbooks
-  touch "$fleet_root/.initialized"
+  bash /etc/one-click/write_inventory.sh || return 1
+  fleet_write_playbooks || return 1
+  touch "$fleet_root/.initialized" || return 1
   success "Fleet initialized!"
 }
 flbench_launch() {
-  version="${1:-}"
-  rm -f \
-    /etc/one-click/ocb/benchmarks/COMPLETE \
-    /etc/one-click/ocb/benchmarks/job.state \
-    /etc/one-click/ocb/benchmarks/latest.json
-	cat > /etc/one-click/flbench.sh << EOF
-#!/bin/bash
-# Written by Chike Egbuna for One-Click Toolkit
-nohup sudo /bin/bash -c "/usr/local/bin/one-click fl "${version:-}" >> /var/log/one-click/one-click-bench-stream.log 2>&1" &
-echo "STARTED" | sudo tee /etc/one-click/ocb/benchmarks/job.state
-EOF
-  sudo chmod +x /etc/one-click/flbench.sh
-  sudo bash /etc/one-click/flbench.sh &
-  sleep 1
-  sudo rm -f /etc/one-click/flbench.sh
+  fleet_local_bench "${1:-7}"
 }
 fleet_write_inventory() {
   mkdir -p "$base"
@@ -1559,13 +1569,6 @@ for file in /etc/one-click/fleet/state/*.conf; do
     fi
   fi
   target_ip="$ip"
-  if [[ "$role_type" == "vps-peer" && "$filename" == "$local_hostname" ]]; then
-    if [[ "$public_ip" == "" ]]; then
-      target_ip="$private_ip"
-    else
-      target_ip="$public_ip"
-    fi
-  fi
   cat >> "$inventory" <<EOB
     $inventory_name:
       ansible_host: ${target_ip}
@@ -1573,14 +1576,16 @@ for file in /etc/one-click/fleet/state/*.conf; do
 EOB
 done
 EOF
+  bash -n /etc/one-click/write_inventory.sh || return 1
   chmod 755 /etc/one-click/write_inventory.sh
 }
 generate_node_credentials() {
   local node_name="$1"
   local node_state_file="$fleet_root/state/${node_name}.conf"
-  local tmp_key_dir="/tmp/keys_${node_name}"
-  mkdir -p "$tmp_key_dir"
-  ssh-keygen -t ed25519 -N "" -f "$tmp_key_dir/id_ed25519" >/dev/null
+  local tmp_key_dir
+  chmod 600 "$node_state_file" || return 1
+  tmp_key_dir=$(mktemp -d) || return 1
+  ssh-keygen -q -t ed25519 -N "" -f "$tmp_key_dir/id_ed25519" || { rm -rf -- "$tmp_key_dir"; return 1; }
   local private_b64 public_raw
   private_b64=$(base64 -w0 < "$tmp_key_dir/id_ed25519")
   public_raw=$(cat "$tmp_key_dir/id_ed25519.pub")
@@ -1991,89 +1996,82 @@ EOF
   gather_facts: false
   any_errors_fatal: false
   tasks:
-    - name: Remove stale state files
-      file:
-        path: "{{ item }}"
-        state: absent
-      loop:
-        - /etc/one-click/ocb/benchmarks/COMPLETE
-        - /etc/one-click/ocb/benchmarks/job.state
-        - /etc/one-click/ocb/benchmarks/latest.json
-      ignore_unreachable: true
-      ignore_errors: true
-
-    - name: Launch OCB benchmark
-      command: /usr/local/bin/one-click fl
-      ignore_unreachable: true
-      ignore_errors: true
+    - name: Start the benchmark and wait for its acknowledgement
+      command: /usr/local/bin/one-click flbench
 EOF
 
   cat > "$fleet_root/playbooks/fetch_results.yml" <<'EOF'
-# Written by Chike Egbuna for One-Click ToolBox
 ---
 - hosts: all
   become: true
   gather_facts: false
-
+  vars:
+    cache_dir: "{{ local_fleet_root | default('/etc/one-click/fleet') }}/benchmarks"
+    result_path: "{{ cache_dir }}/{{ inventory_hostname }}.json"
+    source_path: /etc/one-click/ocb/benchmarks
   tasks:
-
-    - name: Check for COMPLETE flag
+    - name: Validate inventory file name
+      assert:
+        that: inventory_hostname is match('^[A-Za-z0-9_][A-Za-z0-9_.-]*$')
+    - name: Check for terminal benchmark files
       stat:
-        path: /etc/one-click/ocb/benchmarks/COMPLETE
-      register: complete_file
-
-    - name: Check for benchmark JSON
-      stat:
-        path: /etc/one-click/ocb/benchmarks/latest.json
-      register: latest_file
-
-    - name: Read benchmark results
+        path: "{{ source_path }}/{{ item }}"
+      loop: [COMPLETE, job.state, latest.json]
+      register: markers
+    - name: Skip active or missing runs
+      meta: end_host
+      when: markers.results | selectattr('stat.isreg', 'defined') | selectattr('stat.isreg') | list | length != 3
+    - name: Read terminal benchmark
       slurp:
-        src: /etc/one-click/ocb/benchmarks/latest.json
-      register: bench_json
-      when:
-        - complete_file.stat.exists
-        - latest_file.stat.exists
-
-    - name: Ensure archive directory exists
+        src: "{{ source_path }}/latest.json"
+      register: report
+    - name: Verify the job state after reading
+      slurp:
+        src: "{{ source_path }}/job.state"
+      register: state
+    - name: Verify matching terminal status
+      assert:
+        that:
+          - (state.content | b64decode | trim) in ['COMPLETE','FAILED']
+          - (report.content | b64decode | from_json).status == (state.content | b64decode | trim)
+    - name: Prepare private archive
       delegate_to: localhost
       file:
-        path: "{{ local_fleet_root }}/benchmarks/archive"
+        path: "{{ cache_dir }}/archive"
         state: directory
-        mode: "0755"
-      when:
-        - bench_json is defined
-        - bench_json.content is defined
-
-    - name: Check for existing local result
+        mode: "0700"
+    - name: Inspect previous controller copy
       delegate_to: localhost
       stat:
-        path: "{{ local_fleet_root }}/benchmarks/{{ inventory_hostname }}.json"
-      register: existing_result
-      when:
-        - bench_json is defined
-        - bench_json.content is defined
-
-    - name: Archive previous result
+        path: "{{ result_path }}"
+        checksum_algorithm: sha256
+      register: previous
+    - name: Compare existing result
       delegate_to: localhost
-      command: >
-        mv
-        {{ local_fleet_root }}/benchmarks/{{ inventory_hostname }}.json
-        {{ local_fleet_root }}/benchmarks/archive/{{ inventory_hostname }}-{{ lookup('pipe','date +%Y%m%d-%H%M%S') }}.json
+      slurp:
+        src: "{{ result_path }}"
+      register: stored
+      when: previous.stat.isreg | default(false)
+    - name: Skip unchanged result
+      meta: end_host
       when:
-        - bench_json is defined
-        - bench_json.content is defined
-        - existing_result.stat.exists | default(false)
-
-    - name: Store latest benchmark locally
+        - stored.content is defined
+        - (stored.content | b64decode | from_json) == (report.content | b64decode | from_json)
+    - name: Preserve previous result once per unique file
       delegate_to: localhost
       copy:
-        content: "{{ bench_json.content | b64decode }}"
-        dest: "{{ local_fleet_root }}/benchmarks/{{ inventory_hostname }}.json"
-        mode: "0644"
-      when:
-        - bench_json is defined
-        - bench_json.content is defined
+        src: "{{ result_path }}"
+        dest: "{{ cache_dir }}/archive/{{ inventory_hostname }}-{{ previous.stat.checksum }}.json"
+        remote_src: true
+        force: false
+        mode: "0600"
+      when: previous.stat.isreg | default(false)
+    - name: Atomically update the controller copy
+      delegate_to: localhost
+      copy:
+        content: "{{ report.content | b64decode }}"
+        dest: "{{ result_path }}"
+        mode: "0600"
 EOF
 
   # ==== SSH Key Rotation ====
@@ -2149,11 +2147,22 @@ EOF
         enabled: yes
 EOF
 
-  cat > "$fleet_root/playbooks/site_pull_import.yml" <<'EOF'
+  fleet_write_site_playbooks || return 1
+  fleet_write_mesh_playbooks
+}
+fleet_write_site_playbooks() (
+  umask 077
+  local dir
+  mkdir -p -- "$fleet_root/playbooks" || return 1
+  dir=$(mktemp -d "$fleet_root/playbooks/.sites.XXXXXXXX") || return 1
+  trap 'rm -rf -- "$dir"' EXIT
+  fleet_site_database_tool >"$dir/site_databases.py" || return 1
+  cat > "$dir/site_pull_import.yml" <<'EOF' || return 1
 # Written by Chike Egbuna for One-Click ToolBox
 ---
 - name: Pull-Based Cross-Peer Site Export
   hosts: "{{ source_peer }}"
+  any_errors_fatal: true
   gather_facts: no
   become: yes
   vars:
@@ -2161,7 +2170,7 @@ EOF
 
   tasks:
     - name: Package site export bundle
-      shell: "/usr/local/bin/one-click site-export {{ domain }}"
+      shell: "/usr/local/bin/one-click site-export {{ domain | quote }}"
       register: export_output
       environment:
         PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -2171,12 +2180,11 @@ EOF
         peer_archive_path: "{{ export_output.stdout_lines | last }}"
 
     - name: Pull the archive from fleet peers
-      synchronize:
+      ansible.builtin.fetch:
         src: "{{ peer_archive_path }}"
         dest: "{{ local_archive_path }}"
-        mode: pull
-      delegate_to: localhost
-      become: no
+        flat: true
+        validate_checksum: true
 
     - name: Clean up temporary export
       file:
@@ -2185,245 +2193,32 @@ EOF
 
 - name: Local Site Provisioning
   hosts: localhost
+  gather_facts: yes
   connection: local
   become: yes
   vars:
-    tmp_bundle_dir: "/tmp/fleet-import-{{ domain }}"
-    local_archive_path: "/tmp/{{ domain }}.tar.gz"
+    remote_archive_path: "/tmp/{{ domain }}.tar.gz"
 
-  tasks:
-    - name: Create temporary extraction directory
-      file:
-        path: "{{ tmp_bundle_dir }}"
-        state: directory
-        mode: '0700'
-      delegate_to: localhost
-
-    - name: Unpack dynamic site bundle
-      unarchive:
-        src: "{{ local_archive_path }}"
-        dest: "{{ tmp_bundle_dir }}"
-        remote_src: yes
-      delegate_to: localhost
-
-    - name: Parse manifest data
-      slurp:
-        src: "{{ tmp_bundle_dir }}/manifest.json"
-      register: manifest_raw
-
-    - name: Collect facts from manifest
-      set_fact:
-        cfg: "{{ manifest_raw.content | b64decode | from_json }}"
-
-    - name: Ensure isolation system group
-      group:
-        name: "{{ cfg.site_group | default('www-data') }}"
-        state: present
-
-    - name: Ensure isolation system user
-      user:
-        name: "{{ cfg.site_user | default('www-data') }}"
-        group: "{{ cfg.site_group | default('www-data') }}"
-        shell: /usr/sbin/nologin
-        system: yes
-        create_home: yes
-        state: present
-
-    - name: Ensure target application path hierarchy exists
-      file:
-        path: "{{ cfg.site_dir }}"
-        state: directory
-        owner: "{{ cfg.site_user | default('www-data') }}"
-        group: "{{ cfg.site_group | default('www-data') }}"
-        mode: '0755'
-
-    - name: Sync site core directory data files
-      copy:
-        src: "{{ tmp_bundle_dir }}/site_data/"
-        dest: "{{ cfg.site_dir }}/"
-        remote_src: yes
-        owner: "{{ cfg.site_user | default('www-data') }}"
-        group: "{{ cfg.site_group | default('www-data') }}"
-        mode: preserve
-
-    - name: Restore PHP config
-      when: cfg.php is defined and (cfg.php.enabled | default(false) | bool)
-      block:
-        - name: Ensure target PHP pool configuration directory exists
-          file:
-            path: "{{ cfg.php.pool | dirname }}"
-            state: directory
-            owner: root
-            group: root
-            mode: '0755'
-        - name: Provision custom dynamic PHP pool conf
-          copy:
-            src: "{{ tmp_bundle_dir }}/php-pool.conf"
-            dest: "{{ cfg.php.pool }}"
-            remote_src: yes
-        - name: Restore PHP custom Systemd Vhost unit
-          copy:
-            src: "{{ tmp_bundle_dir }}/php-systemd.service"
-            dest: "{{ cfg.php.vhost }}"
-            remote_src: yes
-          register: php_systemd_changed
-
-    - name: Restore Redis custom instance configuration
-      when: cfg.redis is defined and (cfg.redis.enabled | default(false) | bool)
-      block:
-        - name: Deploy isolated redis configuration
-          copy:
-            src: "{{ tmp_bundle_dir }}/redis.conf"
-            dest: "{{ cfg.redis.conf }}"
-            remote_src: yes
-        - name: Deploy custom systemd redis overrides dir
-          file:
-            path: "{{ cfg.redis.service_conf | dirname }}"
-            state: directory
-        - name: Synchronize custom systemd runtime
-          copy:
-            src: "{{ tmp_bundle_dir }}/redis-service.conf"
-            dest: "{{ cfg.redis.service_conf }}"
-            remote_src: yes
-          register: redis_systemd_changed
-
-    - name: Restore Node.js/Generic App Worker Systemd Units
-      copy:
-        src: "{{ tmp_bundle_dir }}/systemd.service"
-        dest: "{{ cfg.systemd_service.vhost }}"
-        remote_src: yes
-      when: cfg.systemd_service is defined and (cfg.systemd_service.enabled | default(false) | bool)
-      register: app_systemd_changed
-
-    - name: Trigger systemd reload
-      systemd:
-        daemon_reload: yes
-      when: >
-        (php_systemd_changed is defined and php_systemd_changed.changed) or
-        (redis_systemd_changed is defined and redis_systemd_changed.changed) or
-        (app_systemd_changed is defined and app_systemd_changed.changed)
-
-    - name: Check for multi-database manifest
-      stat:
-        path: "{{ tmp_bundle_dir }}/db_manifest.txt"
-      register: db_manifest_file
-
-    - name: Check for single database dump file
-      stat:
-        path: "{{ tmp_bundle_dir }}/db.sql"
-      register: db_sql_file
-
-    - name: Single Database Restoration
-      when:
-        - cfg.database is defined and (cfg.database.enabled | default(false) | bool)
-        - db_sql_file.stat.exists
-      block:
-        - name: Ensure target database exists
-          command: mysql -e "CREATE DATABASE IF NOT EXISTS \`{{ cfg.database.primary.name | default(domain) }}\`;"
-          register: db_create_result
-          changed_when: false
-          ignore_errors: yes
-
-        - name: Import single database dump
-          shell: mysql "{{ cfg.database.primary.name | default(domain) }}" < "{{ tmp_bundle_dir }}/db.sql"
-          when: db_create_result is succeeded
-          ignore_errors: yes
-
-    - name: Multi-Database Direct Shell Restoration
-      when: db_manifest_file.stat.exists and db_manifest_file.stat.size > 0
-      block:
-        - name: Parse lines from multi-database mapping text file
-          slurp:
-            src: "{{ tmp_bundle_dir }}/db_manifest.txt"
-          register: db_lines_raw
-
-        - name: Import multi-database SQL dumps
-          shell: |
-            DB_NAME=$(echo "{{ item }}" | awk '{print $1}')
-            DB_FILE=$(echo "{{ item }}" | awk '{print $2}')
-            mysql -e "CREATE DATABASE IF NOT EXISTS \`${DB_NAME}\`;"
-            if [ -f "{{ tmp_bundle_dir }}/${DB_FILE}" ]; then
-              mysql "${DB_NAME}" < "{{ tmp_bundle_dir }}/${DB_FILE}"
-            fi
-          loop: "{{ (db_lines_raw.content | b64decode).splitlines() }}"
-          ignore_errors: yes
-
-    - name: Ensure webserver daemon
-      service:
-        name: "{{ cfg.webserver_service }}"
-        state: started
-        enabled: yes
-      when: cfg.webserver_service is defined and cfg.webserver_service != 'null' and cfg.webserver_service != ''
-
-    - name: Ensure webserver conf dir exists
-      file:
-        path: "{{ cfg.vhost | dirname }}"
-        state: directory
-        owner: root
-        group: root
-        mode: '0755'
-      when: cfg.vhost is defined and cfg.vhost != 'null' and cfg.vhost != ''
-
-    - name: Deploy Webserver Host Routing
-      copy:
-        src: "{{ tmp_bundle_dir }}/vhost.conf"
-        dest: "{{ cfg.vhost }}"
-        remote_src: yes
-      register: web_vhost_copied
-      when: cfg.vhost is defined and cfg.vhost != 'null' and cfg.vhost != ''
-
-    - name: Establish Webserver Symbolic Links
-      file:
-        src: "{{ cfg.vhost }}"
-        dest: "{{ cfg.vhost_link }}"
-        state: link
-      when:
-        - web_vhost_copied is succeeded and web_vhost_copied.changed
-        - cfg.vhost_link is defined and cfg.vhost_link != 'null' and cfg.vhost_link != ''
-
-    - name: Reload/Restart Web Daemon
-      service:
-        name: "{{ cfg.webserver_service }}"
-        state: reloaded
-      when:
-        - web_vhost_copied is succeeded and web_vhost_copied.changed
-        - cfg.webserver_service is defined and cfg.webserver_service != 'null' and cfg.webserver_service != ''
-
-    - name: Restart Application
-      service:
-        name: "{{ item }}"
-        state: restarted
-      loop:
-        - "{{ (cfg.php is defined and cfg.php.service is defined) | ternary(cfg.php.service, '') }}"
-        - "{{ (cfg.redis is defined and cfg.redis.service is defined) | ternary(cfg.redis.service, '') }}"
-        - "{{ (cfg.systemd_service is defined and cfg.systemd_service.name is defined) | ternary(cfg.systemd_service.name, '') }}"
-      when: item != ""
-
-    - name: Clean up
-      file:
-        path: "{{ item }}"
-        state: absent
-      with_items:
-        - "{{ tmp_bundle_dir }}"
-        - "{{ local_archive_path }}"
 EOF
   # ==== Site Migrator Between Fleet Members ====
-  cat > "$fleet_root/playbooks/site_import.yml" <<'EOF'
+  cat > "$dir/site_import.yml" <<'EOF' || return 1
 # Written by Chike Egbuna for One-Click ToolBox
 ---
 - name: Fleet Web Data Provisioning
   hosts: "{{ target_host }}"
   become: yes
   gather_facts: yes
-  vars:
-    tmp_bundle_dir: "/tmp/fleet-import-{{ domain }}"
 
   tasks:
-    - name: Create temp extraction dir
-      file:
-        path: "{{ tmp_bundle_dir }}"
+    - name: Allocate private site workspace
+      tempfile:
         state: directory
-        mode: '0700'
+        prefix: one-click-import-
+      register: site_workspace
+
+    - name: Set extraction directory
+      set_fact:
+        tmp_bundle_dir: "{{ site_workspace.path }}"
 
     - name: Unpack bundle
       unarchive:
@@ -2440,24 +2235,30 @@ EOF
       set_fact:
         cfg: "{{ manifest_raw.content | b64decode | from_json }}"
 
+    - name: Validate site database archive
+      script: "site_databases.py check {{ tmp_bundle_dir | quote }} {{ domain | quote }}"
+      args:
+        executable: python3
+
     - name: Normalize Webserver, Group, and Paths for Target OS
       set_fact:
         target_webserver_service: "{{ 'apache2' if ansible_os_family == 'Debian' and (cfg.webserver_service in ['httpd', 'apache', 'apache2']) else ('httpd' if ansible_os_family == 'RedHat' and (cfg.webserver_service in ['httpd', 'apache', 'apache2']) else cfg.webserver_service | default('nginx')) }}"
         target_webserver_group: "{{ 'www-data' if ansible_os_family == 'Debian' else ('apache' if ansible_os_family == 'RedHat' else cfg.site_group | default('www-data')) }}"
         target_vhost_dir: "{{ '/etc/apache2/sites-available' if ansible_os_family == 'Debian' and (cfg.webserver_service in ['httpd', 'apache', 'apache2']) else ('/etc/httpd/conf.d' if ansible_os_family == 'RedHat' and (cfg.webserver_service in ['httpd', 'apache', 'apache2']) else (cfg.vhost | default('/etc/nginx/sites-available/' + domain + '.conf')) | dirname) }}"
-        target_vhost_link_dir: "{{ '/etc/apache2/sites-enabled' if ansible_os_family == 'Debian' and (cfg.webserver_service in ['httpd', 'apache', 'apache2']) else '' }}"
+        target_vhost_link_dir: "{{ '/etc/apache2/sites-enabled' if ansible_os_family == 'Debian' and (cfg.webserver_service in ['httpd', 'apache', 'apache2']) else ('/etc/nginx/sites-enabled' if ansible_os_family == 'Debian' and cfg.webserver_service == 'nginx' and (cfg.vhost | dirname) == '/etc/nginx/sites-available' else '') }}"
         target_log_subfolder: "{{ 'apache2' if ansible_os_family == 'Debian' and (cfg.webserver_service in ['httpd', 'apache', 'apache2']) else ('httpd' if ansible_os_family == 'RedHat' and (cfg.webserver_service in ['httpd', 'apache', 'apache2']) else 'nginx') }}"
 
     - name: Ensure target isolation group exists
-      command: "groupadd -r {{ cfg.site_group }}"
-      register: group_create
-      failed_when: false
-      changed_when: group_create.rc == 0
+      group:
+        name: "{{ item }}"
+        state: present
+        system: yes
+      loop: "{{ [cfg.site_group, cfg.site_user] | unique }}"
 
     - name: Ensure isolation user exists
       user:
         name: "{{ cfg.site_user }}"
-        group: "{{ cfg.site_group }}"
+        group: "{{ cfg.site_user }}"
         groups: "{{ target_webserver_group }}"
         append: yes
         shell: /usr/sbin/nologin
@@ -2465,18 +2266,18 @@ EOF
         create_home: no
         state: present
 
-    - name: Ensure isolation user belongs to webserver group
-      command: "usermod -aG {{ target_webserver_group }} {{ cfg.site_user }}"
-      ignore_errors: yes
-
-    - name: Update ownership on PHP library and session paths
+    - name: Prepare shared site directories
       file:
-        path: "/var/lib/one-click/{{ domain }}"
+        path: "{{ item }}"
         state: directory
-        owner: "{{ cfg.site_user }}"
-        group: "{{ cfg.site_group }}"
-        mode: '0700'
-        recurse: yes
+        owner: root
+        group: root
+        mode: '0755'
+      loop:
+        - /run/one-click
+        - /var/lib/one-click
+        - "/etc/one-click/{{ (cfg.meta_rel_path | default('sites/' + domain + '/meta.conf')) | dirname }}"
+        - "/var/log/one-click/{{ domain }}"
 
     - name: Ensure application path exists
       file:
@@ -2485,41 +2286,6 @@ EOF
         owner: "{{ cfg.site_user | default('www-data') }}"
         group: "{{ cfg.site_group | default('www-data') }}"
         mode: '0755'
-
-    - name: Ensure correct ownership on site directory and data files
-      file:
-        path: "{{ item }}"
-        owner: "{{ cfg.site_user }}"
-        group: "{{ target_webserver_group }}"
-        mode: '0755'
-        recurse: yes
-      loop:
-        - "{{ cfg.site_dir }}"
-        - "/var/log/one-click/{{ domain }}"
-      ignore_errors: yes
-
-    - name: Ensure correct ownership on runtime state paths (/var/lib and /run)
-      file:
-        path: "{{ item }}"
-        owner: "{{ cfg.site_user }}"
-        group: "{{ target_webserver_group }}"
-        mode: '0770'
-        recurse: yes
-      loop:
-        - "/var/lib/one-click/{{ domain }}"
-        - "/run/one-click/{{ domain }}"
-      ignore_errors: yes
-
-    - name: Ensure DB manager runtime paths have readable permissions
-      file:
-        path: "{{ item }}"
-        owner: "{{ cfg.site_user }}"
-        group: "{{ target_webserver_group }}"
-        mode: '0640'
-      loop:
-        - "/etc/one-click/db-manager/sites/{{ domain }}.json"
-        - "/etc/one-click/db-manager/secrets/db/{{ domain }}.pass"
-      ignore_errors: yes
 
     - name: Sync site directory
       copy:
@@ -2538,6 +2304,11 @@ EOF
         group: "{{ target_webserver_group }}"
         mode: '0755'
 
+    - name: Locate archived logs
+      stat:
+        path: "{{ tmp_bundle_dir }}/site_logs"
+      register: site_log_dir
+
     - name: Restore site logs if packed
       copy:
         src: "{{ tmp_bundle_dir }}/site_logs/"
@@ -2545,7 +2316,7 @@ EOF
         remote_src: yes
         owner: "{{ cfg.site_user | default('www-data') }}"
         group: "{{ target_webserver_group }}"
-      ignore_errors: yes
+      when: site_log_dir.stat.isdir | default(false)
 
     - name: Ensure PHP runtime socket directory exists (/run)
       file:
@@ -2563,6 +2334,15 @@ EOF
         group: "{{ cfg.site_group }}"
         mode: '0700'
         recurse: yes
+
+    - name: Ensure PHP log directory exists
+      file:
+        path: "/var/log/one-click/{{ domain }}/php"
+        state: directory
+        owner: "{{ cfg.site_user }}"
+        group: "{{ target_webserver_group }}"
+        mode: '0750'
+      when: cfg.php.enabled | default(false) | bool
 
     - name: Ensure PHP session and tmp paths exist (/var/lib)
       file:
@@ -2609,7 +2389,6 @@ EOF
             src: "{{ tmp_bundle_dir }}/php.ini"
             dest: "{{ cfg.php.ini | default('/etc/one-click/php/' + domain + '/php.ini') }}"
             remote_src: yes
-          failed_when: false
 
         - name: Restore PHP Systemd Vhost definition
           copy:
@@ -2618,18 +2397,11 @@ EOF
             remote_src: yes
           register: php_systemd_changed
 
-    - name: Restore PHP Systemd Vhost definition
-      copy:
-        src: "{{ tmp_bundle_dir }}/php-systemd.service"
-        dest: "{{ cfg.php.vhost }}"
-        remote_src: yes
-      register: php_systemd_changed
-
     - name: Detect active PHP-FPM binary on target host
       shell: |
-        if [[ -x /usr/sbin/php-fpm ]]; then
+        if [ -x /usr/sbin/php-fpm ]; then
           echo "/usr/sbin/php-fpm"
-        elif [[ -x /usr/bin/php-fpm ]]; then
+        elif [ -x /usr/bin/php-fpm ]; then
           echo "/usr/bin/php-fpm"
         else
           find /usr/sbin -maxdepth 1 -name "php-fpm*" -executable | sort -V | tail -n 1
@@ -2643,6 +2415,8 @@ EOF
         regexp: '(ExecStart=)[^ \t]*'
         replace: '\1{{ target_php_bin.stdout | trim }}'
       when:
+        - cfg.php.enabled | default(false) | bool
+        - cfg.php.vhost | default('') | length > 0
         - target_php_bin.stdout is defined
         - target_php_bin.stdout | trim != ''
 
@@ -2679,44 +2453,52 @@ EOF
       systemd:
         daemon_reload: yes
 
-    - name: Check for database dump file
+    - name: Restore verified site databases
+      script: "site_databases.py restore {{ tmp_bundle_dir | quote }} {{ domain | quote }}"
+      args:
+        executable: python3
+
+    - name: Locate bundled site registry
       stat:
-        path: "{{ tmp_bundle_dir }}/db.sql"
-      register: db_sql_file
+        path: "{{ tmp_bundle_dir }}/registry.json"
+      register: site_registry
 
-    - name: Restore Database
-      when:
-        - cfg.database is defined and (cfg.database.enabled | default(false) | bool)
-        - db_sql_file.stat.exists
+    - name: Restore site registry if present
+      when: site_registry.stat.isreg | default(false)
       block:
-        - name: Ensure target database exists
-          command: mysql -e "CREATE DATABASE IF NOT EXISTS \`{{ cfg.database.primary.name | default(domain) }}\`;"
-          register: db_create_result
-          changed_when: false
-          ignore_errors: yes
+        - name: Create site registry directory
+          file:
+            path: /etc/one-click/db-manager/sites
+            state: directory
+            mode: '0755'
+        - name: Deploy site registry
+          copy:
+            src: "{{ tmp_bundle_dir }}/registry.json"
+            dest: "/etc/one-click/db-manager/sites/{{ domain }}.json"
+            remote_src: true
+            mode: '0644'
 
-        - name: Import database dump
-          shell: mysql "{{ cfg.database.primary.name | default(domain) }}" < "{{ tmp_bundle_dir }}/db.sql"
-          when: db_create_result is succeeded
-          ignore_errors: yes
-
-    - name: Framework tracking metadata directory
-      file:
-        path: "/etc/one-click/sites/{{ domain }}"
-        state: directory
-        owner: root
-        group: root
-        mode: '0755'
-
-    - name: Restore meta.conf
-      copy:
-        src: "{{ tmp_bundle_dir }}/meta.conf"
-        dest: "/etc/one-click/sites/{{ domain }}/meta.conf"
-        remote_src: yes
-        owner: root
-        group: root
-        mode: '0644'
-      failed_when: false
+    - name: Prepare Nginx logging
+      when: target_webserver_service == 'nginx'
+      block:
+        - name: Create Nginx include directory
+          file:
+            path: /etc/nginx/one-click
+            mode: '0755'
+            state: directory
+        - name: Configure the site log format
+          copy:
+            dest: /etc/nginx/one-click/logging.conf
+            mode: '0644'
+            force: false
+            content: |
+              log_format oneclick '$remote_addr - $remote_user [$time_local] "$request_method $uri $server_protocol" $status $body_bytes_sent "-" "$http_user_agent" "$host"';
+        - name: Include One-Click log format
+          lineinfile:
+            path: /etc/nginx/nginx.conf
+            insertafter: '^\s*http\s*\{'
+            regexp: '^\s*include /etc/nginx/one-click/\*\.conf;'
+            line: '    include /etc/nginx/one-click/*.conf;'
 
     - name: Ensure target webserver configuration directory exists
       file:
@@ -2731,6 +2513,7 @@ EOF
         src: "{{ tmp_bundle_dir }}/vhost.conf"
         dest: "{{ target_vhost_dir }}/{{ domain }}.conf"
         remote_src: yes
+      when: cfg.vhost | default('') | length > 0
       register: web_vhost_copied
 
     - name: Check for SSL VHost file in bundle
@@ -2751,22 +2534,10 @@ EOF
         path: "{{ target_vhost_dir }}/{{ item }}"
         regexp: '/var/log/one-click/{{ domain }}/(httpd|apache2)/'
         replace: "/var/log/one-click/{{ domain }}/{{ target_log_subfolder }}/"
-      loop:
-        - "{{ domain }}.conf"
-        - "{{ domain }}-le-ssl.conf"
-      ignore_errors: yes
+      loop: "{{ [domain + '.conf'] + ([domain + '-le-ssl.conf'] if ssl_vhost_file.stat.exists else []) }}"
+      when: target_webserver_service in ['httpd','apache2'] and (cfg.vhost | default('') | length > 0)
 
-    - name: Disable default Debian site configurations
-      file:
-        path: "/etc/apache2/sites-enabled/{{ item }}"
-        state: absent
-      loop:
-        - "000-default.conf"
-        - "default-ssl.conf"
-      when: ansible_os_family == 'Debian' and target_webserver_service == 'apache2'
-      ignore_errors: yes
-
-    - name: Enable Apache2 Site Symlinks
+    - name: Enable webserver site symlinks
       file:
         src: "{{ target_vhost_dir }}/{{ item }}"
         dest: "{{ target_vhost_link_dir }}/{{ item }}"
@@ -2777,6 +2548,7 @@ EOF
       when:
         - ansible_os_family == 'Debian'
         - target_vhost_link_dir != ''
+        - cfg.vhost | default('') | length > 0
         - item != ''
 
     - name: Ensure exact target framework tracking directory exists
@@ -2794,14 +2566,24 @@ EOF
         remote_src: yes
         owner: root
         group: root
-        mode: '0644'
-      ignore_errors: yes
+        mode: '0600'
 
     - name: Run One-Click permissions sync
-      shell: "/usr/local/bin/one-click --permission-repair {{ domain }}"
+      command: "/usr/local/bin/one-click --permission-repair {{ domain }}"
       environment:
         PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-      ignore_errors: yes
+
+    - name: Check the restored PHP pool configuration
+      command:
+        argv:
+          - "{{ target_php_bin.stdout | trim }}"
+          - -t
+          - --fpm-config
+          - "{{ cfg.php.fpm }}"
+          - -c
+          - "{{ cfg.php.ini }}"
+      changed_when: false
+      when: cfg.php.enabled | default(false) | bool
 
     - name: Enable and start isolated site PHP systemd unit
       systemd:
@@ -2809,6 +2591,12 @@ EOF
         enabled: yes
         state: restarted
       when: cfg.php is defined and (cfg.php.enabled | default(false) | bool)
+
+    - name: Wait for the site PHP socket
+      wait_for:
+        path: "/run/one-click/{{ domain }}/php.sock"
+        timeout: 25
+      when: cfg.php.enabled | default(false) | bool
 
     - name: Reload Web Server
       service:
@@ -2820,13 +2608,11 @@ EOF
         name: "{{ 'apache2' if ansible_os_family == 'Debian' and item in ['apache', 'httpd', 'apache2'] else ('httpd' if ansible_os_family == 'RedHat' and item in ['apache', 'httpd', 'apache2'] else item) }}"
         state: restarted
       loop:
-        - "{{ (cfg.php is defined and cfg.php.service is defined) | ternary(cfg.php.service, '') }}"
         - "{{ (cfg.redis is defined and cfg.redis.service is defined) | ternary(cfg.redis.service, '') }}"
         - "{{ (cfg.systemd_service is defined and cfg.systemd_service.name is defined) | ternary(cfg.systemd_service.name, '') }}"
       when:
         - item != ""
         - item != "null"
-      ignore_errors: yes
 
     - name: Clean up temporary files
       file:
@@ -2835,7 +2621,15 @@ EOF
       loop:
         - "{{ tmp_bundle_dir }}"
         - "{{ remote_archive_path }}"
+      when: item != remote_archive_path or not (preserve_archive | default(false) | bool)
 EOF
+  sed -n '/^  tasks:$/,$p' "$dir/site_import.yml" >> "$dir/site_pull_import.yml" || return 1
+  local file
+  for file in site_databases.py site_pull_import.yml site_import.yml; do
+    mv -fT -- "$dir/$file" "$fleet_root/playbooks/$file" || return 1
+  done
+)
+fleet_write_mesh_playbooks() {
   # ==== Win ISO Push ====
   cat > "$fleet_root/playbooks/win_inv.yml" <<'EOF'
 # Written by Chike Egbuna for One-Click ToolBox
@@ -2870,7 +2664,7 @@ EOF
       ansible.builtin.copy:
         src: "/etc/one-click/virtualization/inventory.json"
         dest: "/etc/one-click/virtualization/inventory.json"
-        mode: "0644"
+        mode: "0600"
       when: local_inventory_stat.stat.exists
 EOF
   # ==== Cluster Mesh ====
@@ -2879,6 +2673,7 @@ EOF
 ---
 - name: Deterministic State-Driven Fleet Trust Mesh
   hosts: all
+  any_errors_fatal: true
   become: yes
   gather_facts: yes
 
@@ -2889,23 +2684,54 @@ EOF
     ansible_connection: "{{ 'local' if (inventory_hostname == 'localhost' or inventory_hostname == active_controller) else 'ssh' }}"
 
   tasks:
-    - name: Ensure One-Click binary
-      stat:
-        path: /usr/local/bin/one-click
-      register: ocb_binary
-
-    - name: Install One-Click if missing
+    - name: Check for a complete One-Click installation
       shell: |
-        curl -fsSL https://raw.githubusercontent.com/SiteHUB-NG/One-Click/main/one-click.sh -o /tmp/one-click.sh
-        bash /tmp/one-click.sh setup
-        rm -f /tmp/one-click.sh
-      when: not ocb_binary.stat.exists
+        test -x /usr/local/bin/one-click && test -s /etc/one-click/state/services.state && test -f /etc/one-click/.deps_ok
+      register: ocb_ready
+      changed_when: false
+      failed_when: false
 
-    - name: Ensure fleet root exists
+    - name: Prepare the installed One-Click release and public Fleet state
+      run_once: true
+      delegate_to: localhost
+      shell: |
+        set -eu
+        umask 077
+        cd /etc/one-click/fleet
+        mkdir -p public-state
+        rm -f public-state/*.conf
+        for f in state/*.conf; do
+          sed '/^NODE_PRIVKEY_B64=/d' "$f" >"public-state/${f##*/}"
+        done
+        tar cf release.tar -C /usr/local/bin one-click -C /var/cache/one-click \
+          functions.sh wordpress.sh cron.sh scanner.py oc-backup.sh net-recovery.sh \
+          sys-info.sh boot-recovery.sh os_reinstall.sh ocb.sh rule_engine.sh one-click.1
+
+    - name: Send release for installation
+      copy:
+        src: "{{ fleet_root }}/release.tar"
+        dest: /root/.one-click-release.tar
+        mode: "0600"
+      when: ocb_ready.rc != 0 and inventory_hostname != 'localhost' and inventory_hostname != active_controller
+
+    - name: Install One-Click on new or interrupted peers
+      shell: |
+        set -eu
+        release=$(mktemp -d)
+        trap 'rm -rf -- "$release"; rm -f /root/.one-click-release.tar' EXIT
+        tar xf /root/.one-click-release.tar -C "$release"
+        bash "$release/one-click" setup </dev/null
+        test -s /etc/one-click/state/services.state
+        /usr/local/bin/one-click --version
+      args:
+        executable: /bin/bash
+      when: ocb_ready.rc != 0 and inventory_hostname != 'localhost' and inventory_hostname != active_controller
+
+    - name: Ensure private state directory exists
       file:
         path: "{{ fleet_root }}/state"
         state: directory
-        recurse: yes
+        mode: "0700"
 
     - name: Check fleet public key
       stat:
@@ -2918,20 +2744,12 @@ EOF
         - not fleet_pubkey.stat.exists
         - inventory_hostname == 'localhost' or inventory_hostname == active_controller
 
-    - name: Push Controller configuration profile to fleet peers
+    - name: Synchronize public Fleet profiles to peers
       copy:
-        src: "{{ fleet_root }}/state/{{ active_controller }}.conf"
-        dest: "{{ fleet_root }}/state/{{ active_controller }}.conf"
-        mode: "0644"
-      when: inventory_hostname != 'localhost' and inventory_hostname != active_controller
-
-    - name: Synchronize fleet state profiles to all peers
-      copy:
-        src: "{{ fleet_root }}/state/"
+        src: "{{ fleet_root }}/public-state/"
         dest: "{{ fleet_root }}/state/"
-        mode: "0644"
-      when: inventory_hostname != active_controller
-
+        mode: "0600"
+      when: inventory_hostname != 'localhost' and inventory_hostname != active_controller
     - name: Push Inventory to fleet members
       copy:
         src: "{{ fleet_root }}/inventory.yml"
@@ -2939,12 +2757,26 @@ EOF
         mode: "0644"
       when: inventory_hostname != 'localhost' and inventory_hostname != active_controller
 
-    - name: Push Virtualization Inventory to fleet members
+    - name: Check virtualization inventory on the controller
+      stat:
+        path: /etc/one-click/virtualization/inventory.json
+      run_once: true
+      delegate_to: localhost
+      register: vps_inventory
+
+    - name: Prepare peer virtualization directory
+      file:
+        path: /etc/one-click/virtualization
+        state: directory
+        mode: "0700"
+      when: vps_inventory.stat.exists and inventory_hostname != 'localhost' and inventory_hostname != active_controller
+
+    - name: Push virtualization inventory to peers
       copy:
-        src: "/etc/one-click/virtualization/inventory.json"
-        dest: "/etc/one-click/virtualization/inventory.json"
-        mode: "0644"
-      when: inventory_hostname != 'localhost' and inventory_hostname != active_controller
+        src: /etc/one-click/virtualization/inventory.json
+        dest: /etc/one-click/virtualization/inventory.json
+        mode: "0600"
+      when: vps_inventory.stat.exists and inventory_hostname != 'localhost' and inventory_hostname != active_controller
 
     - name: Set inventory private key path
       lineinfile:
@@ -2969,28 +2801,29 @@ EOF
         group: oneclick
         mode: "0700"
 
-    - name: Deploy identity credentials onto fleet peer
-      shell: |
-        NODE_FILE="{{ fleet_root }}/state/{{ inventory_hostname }}.conf"
-        if [ -f "$NODE_FILE" ]; then
-            . "$NODE_FILE"
-            if [ -n "$NODE_PRIVKEY_B64" ] && [ -n "$NODE_PUBKEY" ]; then
-                echo "$NODE_PRIVKEY_B64" | base64 -d > /home/oneclick/.ssh/id_ed25519
-                echo "$NODE_PUBKEY" > /home/oneclick/.ssh/id_ed25519.pub
+    - name: Deploy only this peer's SSH identity
+      copy:
+        content: "{{ (lookup('file', fleet_root + '/state/' + inventory_hostname + '.conf') | regex_findall('(?m)^NODE_PRIVKEY_B64=\"([a-zA-Z0-9+/=]+)\"$') | first) | b64decode }}"
+        dest: /home/oneclick/.ssh/id_ed25519
+        owner: oneclick
+        group: oneclick
+        mode: "0600"
+      no_log: true
+      when: inventory_hostname != 'localhost' and inventory_hostname != active_controller
 
-                chown oneclick:oneclick /home/oneclick/.ssh/id_ed25519*
-                chmod 600 /home/oneclick/.ssh/id_ed25519
-                chmod 644 /home/oneclick/.ssh/id_ed25519.pub
-            fi
-        fi
-      args:
-        executable: /bin/bash
-      ignore_unreachable: yes
+    - name: Check the installed SSH identity
+      shell: |
+        set -eu
+        cd /home/oneclick/.ssh
+        ssh-keygen -y -f id_ed25519 >id_ed25519.pub
+        chown oneclick:oneclick id_ed25519.pub
+        chmod 644 id_ed25519.pub
+        test -s id_ed25519.pub
       when: inventory_hostname != 'localhost' and inventory_hostname != active_controller
 
     - name: Capture host key fingerprints
       shell: |
-        ssh-keyscan -H {{ ansible_default_ipv4.address }} 2>/dev/null
+        ssh-keyscan -T 30 -H -p {{ ansible_port | default(22) | int }} {{ ansible_host | default(ansible_default_ipv4.address) | quote }} 2>/dev/null
       register: host_scan
       changed_when: false
 
@@ -3092,7 +2925,6 @@ fleet_add() {
   local FLEET_USED_IPS_FILE="${virt_dir}/used_ips.txt"
   local hypervisor_wg_file="/etc/one-click/fleet/hypervisor_assigned_wg_ips.json"
   local master_wg_config="/etc/wireguard/one-click.conf"
-  trap 'fleet_remove "$host"' ERR
   if [[ "${sys_ip:-${sys_ipv6}}" != "$CONTROLLER_IP" ]]; then
     warn "Only the controller can add and remove peers."
 	return 1
@@ -3182,9 +3014,9 @@ PORT=${port}
 ROLE_TYPE=${role_type}
 EOF
   fi
-  sed -i '/^NODE_PUBKEY=/d;/^NODE_PRIVKEY_B64=/d' "$peer_state_file"
-  generate_node_credentials "$host"
-  bash /etc/one-click/write_inventory.sh "$role_type" "${private_ip:-}" "${ip:-}"
+  sed -i '/^NODE_PUBKEY=/d;/^NODE_PRIVKEY_B64=/d' "$peer_state_file" || return 1
+  generate_node_credentials "$host" || return 1
+  bash /etc/one-click/write_inventory.sh || return 1
   echo "${orange}[${red}[${reset}$host IS BEING ADDED TO THE FLEET${red}]${orange}]"
   cat <<EOF
 This tool will allow the micro management and overview of your remote fleet and fleet owned VMs.
@@ -3248,98 +3080,27 @@ EOF
   else
     porto=()
   fi
-  set +e
-  local saved_err_trap
-  saved_err_trap=$(trap -p ERR)
-  trap '' ERR
-  if [[ "$is_windows" -eq 1 ]]; then
-    while true; do
-      if ping -c1 -W1 "$connect_ip" &>/dev/null; then
-        success "WireGuard connectivity established!"
-        break
-      else
-        echo -n "."
-        sleep 5
-      fi
-    done
-  else
-    while true; do
-      ssh \
-        -n \
-        -o IdentityFile=/home/oneclick/.ssh/id_ed25519 \
+  local handshake_until=$((SECONDS + 300))
+  while :; do
+    if [[ "${is_windows:-0}" == 1 ]]; then
+      if ping -c1 -W2 "$connect_ip" &>/dev/null; then break; fi
+    elif ssh -n -o IdentityFile=/home/oneclick/.ssh/id_ed25519 \
         -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519 \
-        -o ConnectTimeout=1 \
-        -o BatchMode=yes \
-        -o StrictHostKeyChecking=no \
-        -o UserKnownHostsFile=/dev/null \
-        ${porto:+"${porto[@]}"} \
-        "oneclick@$connect_ip" \
-        "echo ready" >/dev/null 2>&1;
-      if [[ $? -eq 0 ]]; then
-        success "Key handshake established!"
-        break
-      else
-        echo -n "."
-        sleep 5
-      fi
-    done
-  fi
-  if [[ -n "$saved_err_trap" ]]; then
-    eval "$saved_err_trap"
-  else
-    trap - ERR
-  fi
-  set -e
-  # ==== Fleet Mesh Trust ====
-  info "New fleet peer registered. Spawning cluster key cross-trust."
-  ANSIBLE_HOST_KEY_CHECKING=False \
-    ANSIBLE_SSH_TIMEOUT=3 \
-    ANSIBLE_GATHERING=explicit \
-    ANSIBLE_SSH_ARGS='-C -o IdentityFile=/home/oneclick/.ssh/id_ed25519 -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519' \
-    ansible-playbook \
-      "$fleet_root/playbooks/cluster_mesh.yml" \
-      -i "$fleet_root/inventory.yml" \
-      -u oneclick \
-      -b \
-	  -e "controller_name=$CONTROLLER_NAME" </dev/null 2>/dev/null | sed -E "
-	  s/$(hostname -s)/Controller {&}/
-      /^($|TASK|PLAY)/ {
-	    s/[^[]*\[([^]]*).*/\1/;
-		h;
-		d
-	  };
-      /^ok/ {
-		G;
-		s/^(ok.*)\n(.*)/${green}\1 ->${magenta} \2${reset}/
-	  };
-      /^changed/ {
-		G;
-		s/^(changed.*)\n(.*)/${orange}\1 ->${magenta} \2${reset}/
-	  };
-      /^skipping/ {
-		G;
-		s/^(skipping.*)\n(.*)/$(tput setaf 45)\1 ->${magenta} \2${reset}/
-	  };
-      /^(failed|fatal)/ {
-		G;
-	    s/^((failed|fatal)[^>]*> )[^F]*(.*):.*/${red}\1 ->${magenta} \3${reset}/;
-		s/ => //
-	  };
-	  /^\[/d;
-      s/${host}|localhost/$(tput setaf 111)&/;
-	  s/failed=[1-9][0-9]*/${red}&${reset}/g;
-	  s/skipped=[1-9][0-9]*/$(tput setaf 45)&${reset}/g;
-	  s/changed=[1-9][0-9]*/${orange}&${reset}/g;
-	  s/ok=[1-9][0-9]*/${green}&${reset}/g;
-	  /unreachable=[1-9][0-9]*/s/.*/${red}&${reset}/;
-	  /^(ok|changed|skipping|fatal)/! {
-	    s/^[[:alnum:].:_-]+/${blue}&${reset}/
-	  };
-	  /^ok/s/] ->/${green}&${magenta}/;
-	  /^skipping/s/] ->/$(tput setaf 45)&${magenta}/;
-	  /^changed/s/] ->/${orange}&${magenta}/;
-	  /^fatal/s/(\[)([^]]*)/${red}\1${blue}\2${red}/;
-  " || true
+        -o ConnectTimeout=12 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
+        "${porto[@]}" "oneclick@$connect_ip" "sudo -n true" >/dev/null 2>&1; then
+      break
+    fi
+    (( SECONDS < handshake_until )) || { error "Fleet login timed out for $host"; return 1; }
+    sleep 4
+  done
+  info "Establishing trust for $host."
+  ANSIBLE_HOST_KEY_CHECKING=False ANSIBLE_SSH_TIMEOUT=30 ANSIBLE_PIPELINING=True \
+    ANSIBLE_SSH_ARGS='-C -o ControlMaster=auto -o ControlPersist=120s -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o IdentityFile=/home/oneclick/.ssh/id_ed25519 -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519' \
+    timeout -k 30 2400 ansible-playbook "$fleet_root/playbooks/cluster_mesh.yml" -i "$fleet_root/inventory.yml" \
+      -u oneclick -b -e "controller_name=$CONTROLLER_NAME" </dev/null || {
+        error "Failed to synchronize Fleet for $host. Registration is incomplete."
+        return 1
+      }
   if [[ "$server_type" == "hypervisor" && "$role_type" != "vps-peer" ]]; then
   # ==== Configure WG on new peer ====
     local target_host_ip=$(ansible-inventory -i /etc/one-click/fleet/inventory.yml --host $host | jq -r '.ansible_host')
@@ -4050,71 +3811,69 @@ fleet_purge_hypervisor() {
   local target_host="$2"
   [[ -z "$vps_name" || -z "$target_host" ]] && return 1
   local clean_vps_name="${vps_name%_win_path}"
-  local vg_name="one_click_vg"
-  local lv_name="lv_${clean_vps_name}"
-  local lv_path="/dev/${vg_name}/${lv_name}"
-  local dm_device="${vg_name}-${lv_name//-/--}"
-  info "Removing '$vps_name' (LV: $lv_name) on [$target_host] and associated objects."
+  [[ "$clean_vps_name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$target_host" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
+  info "Removing '$vps_name' and its attached storage from [$target_host]."
   local cleanup_payload
   cleanup_payload=$(cat << 'EOF'
 clean_vps_name="%NAME%"
 target_name="%RAW_NAME%"
-set -e
-domains=$(virsh list --all --name) || exit 1
+set -euo pipefail
+exec 8>"/run/lock/one-click-vps-backup-${target_name}.lock"
+flock -n 8 || exit 1
+domains=$(virsh list --all --name)
 alternate="${clean_vps_name}_win_path"
 [[ "$target_name" != "$alternate" ]] || alternate="$clean_vps_name"
 if grep -Fxq -- "$alternate" <<< "$domains"; then exit 1; fi
+grep -Fxq -- "$target_name" <<< "$domains" || exit 1
+disk_of() {
+  virsh domblklist "$target_name" --details "$@" | awk '
+    $2=="disk" {n++; if (($1=="file" || $1=="block") && NF==4) p=$4}
+    END {if (n!=1 || !p) exit 1; print p}'
+}
+disk=$(disk_of)
+[[ "$(disk_of --inactive)" == "$disk" ]] || exit 1
+kind=''
+for name in "$clean_vps_name" "$target_name"; do
+  case "$disk" in
+    "/var/lib/libvirt/images/$name.qcow2"|"/var/lib/libvirt/images/$name.raw"|/*/one-click-libvirt/images/"$name.qcow2")
+      [[ -f "$disk" && ! -L "$disk" && "$(realpath -e "$disk")" == "$disk" && "$(stat -c %h "$disk")" == 1 ]] || exit 1
+      kind=file ;;
+    "/dev/one_click_vg/lv_$name")
+      [[ -b "$disk" ]] || exit 1
+      kind=block ;;
+  esac
+done
+[[ -n "$kind" ]] || exit 1
+snapshots=$(virsh snapshot-list "$target_name" --name)
+[[ -z "$snapshots" ]] || { echo "Remove guest snapshots before deletion." >&2; exit 1; }
+iso="/var/lib/libvirt/images/${target_name}_cloudinit.iso"
+media=$(virsh domblklist "$target_name" --details)
+if ! awk -v p="$iso" '$2=="cdrom" && $4==p {found=1} END {exit !found}' <<< "$media"; then iso=''; fi
 while IFS= read -r domain; do
   [[ -n "$domain" && "$domain" != "$target_name" ]] || continue
   for view in current inactive; do
     args=()
     [[ "$view" != inactive ]] || args+=(--inactive)
-    disks=$(virsh domblklist "$domain" "${args[@]}") || exit 1
-    for name in "$clean_vps_name" "$target_name"; do
-      for disk in "/var/lib/libvirt/images/$name.qcow2" "/var/lib/libvirt/images/$name.raw" "/var/lib/libvirt/images/${name}_cloudinit.iso" "/dev/one_click_vg/lv_$name"; do
-        if awk -v path="$disk" '$2 == path {found=1} END {exit !found}' <<< "$disks"; then exit 1; fi
-      done
-    done
+    disks=$(virsh domblklist "$domain" --details "${args[@]}")
+    while read -r type device target source remaining; do
+      [[ "$type" == file || "$type" == block ]] || continue
+      [[ -z "$remaining" ]] || exit 1
+      if [[ "$source" -ef "$disk" || ( -n "$iso" && "$source" -ef "$iso" ) ]]; then exit 1; fi
+    done <<< "$disks"
   done
 done <<< "$domains"
-if grep -Fxq -- "$target_name" <<< "$domains"; then
-  running=$(virsh list --name) || exit 1
-  if grep -Fxq -- "$target_name" <<< "$running"; then virsh destroy "$target_name" || exit 1; fi
-  virsh undefine "$target_name" --nvram || virsh undefine "$target_name" || exit 1
-
+running=$(virsh list --name)
+if grep -Fxq -- "$target_name" <<< "$running"; then virsh destroy "$target_name"; fi
+[[ "$(disk_of --inactive)" == "$disk" ]] || exit 1
+virsh undefine "$target_name" --nvram || virsh undefine "$target_name" || exit 1
+if [[ "$kind" == file ]]; then
+  rm -- "$disk"
+else
+  lvremove -y "$disk" || exit 1
 fi
-rm -f /var/lib/libvirt/images/${target_name}_cloudinit.iso
-rm -f /var/lib/libvirt/images/${clean_vps_name}_cloudinit.iso
-rm -f /var/lib/libvirt/images/${clean_vps_name}.qcow2
-rm -f /var/lib/libvirt/images/${target_name}.qcow2 /var/lib/libvirt/images/${target_name}.raw
-rm -f /var/lib/libvirt/images/${clean_vps_name}.raw
-rm -rf /tmp/build_${clean_vps_name} /tmp/build_${target_name}
-rm -f /tmp/${clean_vps_name}_user_data.yml /tmp/${clean_vps_name}_meta_data.yml /tmp/${clean_vps_name}_network_config.yml
-rm -f /tmp/unattend_${clean_vps_name}.xml
-VG_NAME="one_click_vg"
-LV_NAME="lv_${clean_vps_name}"
-LV_PATH="/dev/${VG_NAME}/${LV_NAME}"
-if lvdisplay "${LV_PATH}" &>/dev/null; then
-  lvchange -an "${LV_PATH}" 2>/dev/null || true
-  dmsetup remove -f "${VG_NAME}-${LV_NAME//-/--}" 2>/dev/null || true
-  lvremove -f -y "${LV_PATH}" 2>/dev/null || true
-fi
-
-if lvdisplay "/dev/${VG_NAME}/lv_${target_name}" &>/dev/null; then
-  lvchange -an "/dev/${VG_NAME}/lv_${target_name}" 2>/dev/null || true
-  lvremove -f -y "/dev/${VG_NAME}/lv_${target_name}" 2>/dev/null || true
-fi
-if virsh dominfo "${target_name}" &>/dev/null || \
-   virsh dominfo "${clean_vps_name}" &>/dev/null || \
-   [[ -e "/var/lib/libvirt/images/${target_name}.qcow2" ]] || \
-   [[ -e "/var/lib/libvirt/images/${clean_vps_name}.qcow2" ]] || \
-   [[ -e "/var/lib/libvirt/images/${clean_vps_name}.raw" ]] || \
-   [[ -e "/var/lib/libvirt/images/${target_name}_cloudinit.iso" ]] || \
-   [[ -e "/var/lib/libvirt/images/${clean_vps_name}_cloudinit.iso" ]] || \
-   lvdisplay "${LV_PATH}" &>/dev/null || \
-   lvdisplay "/dev/${VG_NAME}/lv_${target_name}" &>/dev/null; then
-  exit 1
-fi
+[[ -z "$iso" ]] || rm -f -- "$iso"
+[[ ! -e "$disk" ]] || exit 1
+if virsh dominfo "$target_name" &>/dev/null; then exit 1; fi
 printf '%s\n' ONECLICK_PURGE_CONFIRMED
 EOF
   )
@@ -4465,433 +4224,225 @@ echo
 ) | column -t -s $'\t'
 echo -e "${blue}===================================================================================================================================================${reset}\n"
 }
-fleet_bench() {
-  fleet_init
-  version="${1:-7}"
-  local_host=$(hostname -s)
-  local excluded=${2:-}
+fleet_bench() (
+  local gb_version=${1:-7} excluded=${2:-} local_host inventory rows name ip port item
+  local controller_seen=0 successes=0 failures=0 omitted=0 i rc
+  local -a exclusions=() selected=() pids=()
+  local -A addresses=() ports=() skip=()
+  [[ "$gb_version" =~ ^[567]$ ]] || { error "Choose Geekbench 5, 6 or 7."; return 2; }
   build_vars
-  if [[ -f "$fleet_root/controller.env" ]]; then
-    . "$fleet_root/controller.env"
-    if [[ "${sys_ip:-${sys_ipv6}}" != "$CONTROLLER_IP" ]]; then
-      error "'fleet bench' can only be executed from the central Fleet Controller $CONTROLLER_IP."
+  local_host=$(hostname -s) || return 1
+  [[ -s "$fleet_root/controller.env" && -s "$fleet_root/inventory.yml" ]] ||
+    { error "Fleet is not initialized."; return 1; }
+  . "$fleet_root/controller.env" || return 1
+  [[ "$local_host" == "${CONTROLLER_NAME:-}" && "${sys_ip:-${sys_ipv6:-}}" == "${CONTROLLER_IP:-}" ]] ||
+    { error "Run fleet benchmarks on the Fleet controller."; return 1; }
+  inventory=$(ansible-inventory -i "$fleet_root/inventory.yml" --list) || return 1
+  rows=$(jq -er '._meta.hostvars | to_entries[] |
+    [.key, .value.ansible_host, (.value.ansible_port // 22 | tostring)] | @tsv' <<< "$inventory") ||
+    { error "Cannot resolve the Fleet inventory."; return 1; }
+  while IFS=$'\t' read -r name ip port; do
+    [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ && "$ip" =~ ^[a-zA-Z0-9:][a-zA-Z0-9.:%_-]*$ &&
+       "$port" =~ ^[0-9]{1,5}$ ]] && (( 10#$port > 0 && 10#$port < 65536 )) ||
+      { error "Invalid Fleet benchmark target or SSH port."; return 1; }
+    if [[ "$name" == "$local_host" ]]; then
+      [[ "$ip" == "$CONTROLLER_IP" ]] || { error "Controller inventory address mismatch."; return 1; }
+      controller_seen=1
+    elif [[ "$ip" == "$CONTROLLER_IP" || "$ip" == localhost || "$ip" == ::1 || "$ip" == 127.* ]]; then
+      error "Invalid controller alias in the peer inventory for $name."
       return 1
     fi
-  fi
-  local -a excluded_vms=()
+    addresses[$name]=$ip
+    ports[$name]=$port
+  done <<< "$rows"
+  (( controller_seen )) || { error "Controller missing from Fleet inventory."; return 1; }
   if [[ -n "$excluded" ]]; then
-    IFS=',' read -r -a raw_excluded <<< "$excluded"
-    for item in "${raw_excluded[@]}"; do
-      excluded_vms+=("$(echo "$item" | xargs)")
+    IFS=, read -ra exclusions <<< "$excluded"
+    for item in "${exclusions[@]}"; do
+      item="${item#"${item%%[![:space:]]*}"}"
+      item="${item%"${item##*[![:space:]]}"}"
+      [[ "$item" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ && -n "${addresses[$item]:-}" ]] ||
+        { error "Unknown Fleet benchmark exclusion: $item"; return 2; }
+      skip[$item]=1
     done
   fi
-  host_is_excluded() {
-    local target_vm="$1"
-    [[ -z "$target_vm" ]] && return 1
-    for ex in "${excluded_vms[@]}"; do
-      if [[ "$ex" == "$target_vm" ]]; then
-        return 0
-      fi
-    done
-    return 1
-  }
-  info "Checking fleet for active benchmark jobs."
-  local private_key="/etc/one-click/fleet/keys/id_ed25519"
-  [[ ! -f "$private_key" ]] && private_key="/home/oneclick/.ssh/id_ed25519"
-  local tmp_check_dir="/tmp/fleet_bench_check_${local_host}"
-  rm -rf "$tmp_check_dir" &> /dev/null
-  mkdir -p "$tmp_check_dir"
-  shopt -s nullglob
-  local target_configs=("${fleet_root}/state"/*.conf)
-  shopt -u nullglob
-  for file in "${target_configs[@]}"; do
-    [[ ! -f "$file" ]] && continue
+  for name in "${!addresses[@]}"; do
+    if [[ -n "${skip[$name]:-}" ]]; then
+      info "Excluded $name from this run."
+      continue
+    fi
+    selected+=("$name")
     (
-      eval "$(sed 's/=[[:space:]]*/=/g' "$file")"
-      local host="$HOSTNAME"
-      local peer_ip="$IP"
-      local filename="${file##*/}"
-      local vm_name="${filename%.conf}"
-      if [[ -z "$peer_ip" || "$peer_ip" == "null" ]]; then
-        return 0
-      fi
-      if ssh -n \
-        -o IdentityFile=/home/oneclick/.ssh/id_ed25519 \
-        -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519 \
-        -o StrictHostKeyChecking=no \
-        -o BatchMode=yes -o ConnectTimeout=1 \
-        -o ConnectionAttempts=1 -o UserKnownHostsFile=/dev/null "oneclick@${peer_ip}" \
-        "if ! command -v one-click &> /dev/null; then
-           curl -fsSL https://raw.githubusercontent.com/SiteHUB-NG/One-Click/main/one-click.sh -o /tmp/one-click.sh && \\
-             bash /tmp/one-click.sh setup && \\
-             rm -f /tmp/one-click.sh &> /dev/null
-         fi
-         if [[ -f /etc/one-click/ocb/benchmarks/job.state && \$(cat /etc/one-click/ocb/benchmarks/job.state) == "RUNNING" ]]; then
-           file_age=\$((\$(date +%s) - \$(stat -c %Y /etc/one-click/ocb/benchmarks/job.state)))
-           if [[ \$file_age -lt 3600 ]]; then
-             exit 0
-           else
-             sudo rm -f /etc/one-click/ocb/benchmarks/job.state
-             exit 1
-           fi
-         else
-           export DEBIAN_FRONTEND=noninteractive
-           export NEEDRESTART_MODE=a
-           if command -v apt-get &> /dev/null; then
-             sudo apt-get update -y &> /dev/null || exit 1
-             sudo apt-get install -y \
-               -o Dpkg::Options::=\"--force-confdef\" \
-               -o Dpkg::Options::=\"--force-confold\" \
-               iperf3 fio &> /dev/null || exit 1
-           elif command -v dnf &> /dev/null || command -v yum &> /dev/null; then
-             pkg_mgr=\$(command -v dnf || command -v yum)
-             sudo \$pkg_mgr install -y --setopt=install_weak_deps=False iperf3 fio &> /dev/null || exit 1
-           else
-             exit 1
-           fi
-           exit 1
-         fi" 2>/dev/null; then
-         echo "$host" > "${tmp_check_dir}/${host}.active"
+      if [[ "$name" == "$local_host" ]]; then
+        fleet_local_bench "$gb_version"
+      else
+        _ocb_peer_dispatch "$gb_version" "$name" "${addresses[$name]}" "${ports[$name]}"
       fi
     ) &
+    pids+=("$!")
   done
-  wait
-  local active_hosts=""
-  if [ -d "$tmp_check_dir" ]; then
-    shopt -s nullglob
-    local active_files=("${tmp_check_dir}"/*.active)
-    shopt -u nullglob
-    if [[ ${#active_files[@]} -gt 0 ]]; then
-      active_hosts=$(cat "${active_files[@]}" | xargs)
+  for i in "${!pids[@]}"; do
+    name="${selected[$i]}"
+    if wait "${pids[$i]}"; then
+      successes=$((successes + 1))
+      success "$name acknowledged the benchmark."
+    else
+      rc=$?
+      if (( rc == 75 )); then
+        omitted=$((omitted + 1))
+        warn "$name already has an active benchmark. Skipping."
+      else
+        failures=$((failures + 1))
+        error "Benchmark dispatch failed on $name (status $rc)."
+      fi
     fi
-    rm -rf "$tmp_check_dir"
+  done
+  info "Benchmarks acknowledged: $successes. Already running: $omitted. Failed: $failures."
+  if (( successes || omitted )); then info "Use 'one-click fleet status' to check results."; fi
+  (( failures == 0 ))
+)
+
+_ocb_launcher_digest() {
+  LC_ALL=C sed -E '/^(ENABLE_VPS|REQ_BUFFER|VNC_WEB_TIMEOUT|AUTO_MITIGATION|IPv6_ONLY_2_v4|LOG_VIEWER_SESSION)=(true|false|[0-9]+)([[:space:]]+#.*)?$/d' "$1" |
+    sha256sum | awk '{print $1}'
+}
+
+_ocb_owned_path() {
+  local uid mode
+  [[ ! -L "$1" && ( -f "$1" || -d "$1" ) ]] || return 1
+  read -r uid mode < <(stat -c '%u %a' -- "$1") || return 1
+  [[ "$uid" == 0 && "$mode" =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 022) == 0 ))
+}
+
+_ocb_start_worker() (
+  set -o pipefail
+  local gb_version=$1 id=$2 expected=$3 file expected_hash actual ack log pid rc deadline
+  local dir=/etc/one-click/ocb/benchmarks launcher=/usr/local/bin/one-click cache=/var/cache/one-click
+  [[ "$id" =~ ^[a-f0-9]{32}$ && "$gb_version" =~ ^[567]$ && "$expected" =~ ^[a-f0-9]{64}$ ]] || return 2
+  if [[ ! -e "$launcher" && ! -L "$launcher" ]]; then
+    printf 'OCB_NOT_INSTALLED %s\n' "$id"
+    return 78
   fi
-  info "Preparing local environment. Flushing stale metrics sheets."
-  mkdir -p "$fleet_root/benchmarks/archive"
-  local archive_ts=$(date +%Y%m%d-%H%M%S)
-  if [[ -f "$fleet_root/benchmarks/localhost.json" ]]; then
-    mv "$fleet_root/benchmarks/localhost.json" "$fleet_root/benchmarks/archive/localhost-${archive_ts}.json"
-  fi
-  set +e
-  for host_conf in "${target_configs[@]}"; do
-    [[ ! -f "$host_conf" ]] && continue
-    (
-      local filename="${host_conf##*/}"
-      local vm_name="${filename%.conf}"
-      if host_is_excluded "$vm_name"; then
+  _ocb_owned_path "$launcher" && [[ -x "$launcher" && -f "$launcher" ]] &&
+    [[ "$(_ocb_launcher_digest "$launcher")" == "$expected" ]] && _ocb_owned_path "$cache" ||
+    { echo "One-Click installation mismatch. Update this node before benchmarking." >&2; return 1; }
+  for file in functions.sh wordpress.sh scanner.py cron.sh ocb.sh; do
+    expected_hash=$(awk -v f="$file" '$1=="sha256" && $3==f {print $2} $1=="#" && $2=="sha256" && $4==f {print $3}' "$launcher") || return 1
+    [[ "$expected_hash" =~ ^[0-9a-f]{64}$ && -f "$cache/$file" ]] && _ocb_owned_path "$cache/$file" &&
+      actual=$(sha256sum < "$cache/$file") && [[ "${actual%% *}" == "$expected_hash" ]] ||
+      { echo "Invalid $file. Repair the installed release before running a benchmark." >&2; return 1; }
+  done
+  umask 077
+  for file in /etc/one-click /etc/one-click/ocb "$dir" /var/log/one-click; do
+    [[ -d "$file" ]] || mkdir -- "$file" || return 1
+    _ocb_owned_path "$file" || { echo "Unsafe benchmark directory $file." >&2; return 1; }
+  done
+  for file in "$dir/dispatch.lock" "$dir/job.lock"; do
+    [[ ! -L "$file" && ( ! -e "$file" || -f "$file" ) ]] || return 1
+    if [[ -e "$file" ]]; then _ocb_owned_path "$file" || return 1; fi
+  done
+  exec 7>>"$dir/dispatch.lock" || return 1
+  flock -n 7 || return 75
+  flock -n "$dir/job.lock" true || return 75
+  ack="$dir/.ack-$id"
+  [[ ! -e "$ack" && ! -L "$ack" ]] || return 1
+  log=$(mktemp "/var/log/one-click/bench-$id.XXXXXXXX") || return 1
+  nohup env TERM=xterm-256color DEBIAN_FRONTEND=noninteractive OCB_DISPATCH_ID="$id" \
+    "$launcher" fl "$gb_version" 7>&- </dev/null >>"$log" 2>&1 &
+  pid=$!
+  deadline=$((SECONDS + 120))
+  while (( SECONDS < deadline )); do
+    if [[ -f "$ack" && ! -L "$ack" && "$(<"$ack")" == "$id" ]]; then
+      rm -f -- "$ack" || return 1
+      if [[ -f "$dir/job.state" && "$(<"$dir/job.state")" =~ ^(RUNNING|COMPLETE)$ ]]; then
+        printf 'OCB_ACCEPTED %s\n' "$id"
         return 0
       fi
-      eval "$(sed 's/=[[:space:]]*/=/g' "$host_conf")"
-      if [[ -f "$fleet_root/benchmarks/${HOSTNAME}.json" ]]; then
-        mv "$fleet_root/benchmarks/${HOSTNAME}.json" "$fleet_root/benchmarks/archive/${HOSTNAME}-${archive_ts}.json"
-      fi
-    )
-  done
-  info "Preparing fleet environment. Flushing stale metrics sheets."
-  ansible-inventory -i /etc/one-click/fleet/inventory.yml --list | \
-  jq -r '._meta.hostvars | to_entries[] | "\(.key) \(.value.ansible_host)"' | \
-  while read -r name ip; do
-    if host_is_excluded "$name"; then
-      warn "$name has been excluded from this run"
-      continue
-    fi
-    [[ "$ip" == "$CONTROLLER_IP" ]] && continue
-    if [[ " $active_hosts " == *" $name "* ]]; then
-      echo -e "${red}[$(tput setaf 216)[$name]${red}]:${reset} Benchmark already running on ${red}${name}${reset}. Skipping."
-      continue
-    fi
-    if ! ping -c1 $ip &> /dev/null; then
-      echo "${red}[$name]:${reset} $name is unresponsive. Skipping."
-      continue
-    fi
-    echo "$(tput setaf 216)[$name]:$(tput sgr 0) Preparing remote files"
-    scp -r \
-      -o IdentityFile=/home/oneclick/.ssh/id_ed25519 \
-      -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519 \
-      -o StrictHostKeyChecking=no \
-      -o BatchMode=yes \
-      -o ConnectTimeout=1 \
-      -o ConnectionAttempts=1 \
-      -o UserKnownHostsFile=/dev/null \
-      /var/cache/one-click/* \
-      "oneclick@${ip}:/home/oneclick/" &> /dev/null || true
-    scp \
-      -o IdentityFile=/home/oneclick/.ssh/id_ed25519 \
-      -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519 \
-      -o StrictHostKeyChecking=no \
-      -o BatchMode=yes \
-      -o ConnectTimeout=1 \
-      -o ConnectionAttempts=1 \
-      -o UserKnownHostsFile=/dev/null \
-      /usr/local/bin/one-click \
-      "oneclick@${ip}:/home/oneclick/one-click" &> /dev/null || true
-    echo "$(tput setaf 216)[$name]:$(tput sgr 0) Spawning background benchmark on $name"
-    ssh -f \
-      -o IdentityFile=/home/oneclick/.ssh/id_ed25519 \
-      -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519 \
-      -o StrictHostKeyChecking=no \
-      -o UserKnownHostsFile=/dev/null \
-      "oneclick@$ip" "
-        if [ ! -f /usr/local/bin/one-click ]; then
-          sudo mkdir -p /var/log/one-click/
-          sudo bash /home/oneclick/one-click setup
-        fi
-        if ! command -v iperf3 &> /dev/null; then
-          if command -v apt &> /dev/null; then
-            sudo apt -y update
-            echo 'iperf3 iperf3/start_daemon boolean false' | sudo debconf-set-selections
-            DEBIAN_FRONTEND=noninteractive sudo apt-get install -y iperf3
-          else
-            sudo dnf -y install iperf3
-          fi
-        fi
-        if ! command -v fio &> /dev/null; then
-          if command -v apt &> /dev/null; then
-            sudo apt -y update
-            echo 'fio fio/start_daemon boolean false' | sudo debconf-set-selections
-            DEBIAN_FRONTEND=noninteractive sudo apt-get install -y fio
-            DEBIAN_FRONTEND=noninteractive sudo apt-get install -y sysbench
-          else
-            sudo dnf -y install fio
-            sudo dnf -y install sysbench
-          fi
-        fi
-        sudo mkdir -p /var/cache/one-click
-        sudo mv -f /home/oneclick/*.sh /var/cache/one-click/
-        bench_dir='/etc/one-click/ocb/benchmarks'
-        sudo mkdir -p \"\$bench_dir/archive\"
-        ts=\$(date +%Y%m%d-%H%M%S)
-        if [ -f \"\$bench_dir/latest.json\" ]; then
-          sudo mv \"\$bench_dir/latest.json\" \"\$bench_dir/archive/latest-\${ts}.json\"
-        fi
-        sudo rm -f \"\$bench_dir/COMPLETE\" \"\$bench_dir/job.state\" \"/etc/one-click/ocb/benchmarks/latest.json\"
-        echo 'RUNNING' | sudo tee /etc/one-click/ocb/benchmarks/job.state
-        sudo nohup /bin/bash -lc \"TERM=xterm-256color /usr/local/bin/one-click fl ${version:-}\"  > /dev/null 2>&1 &
-        sudo cp \"/etc/one-click/ocb/benchmarks/latest.json\" \"/etc/one-click/fleet/benchmarks/localhost.json\" &> /dev/null & || true
-        rm -f /home/oneclick/one-click /home/oneclick/*.sh
-    " < /dev/null &> /dev/null || true
-    success "$name ($ip) is now running One-Click Bench!"
-  done
-  set -e
-  if host_is_excluded "$(hostname -s)"; then
-    warn "Controller has been excluded from benchmark"
-    success "${green}All benchmark jobs dispatched successfully!${reset}"
-    info "Run ${orange}'one-click fleet status'${reset} to check on progress or find logs in '$fleet_root/benchmarks/'"
-    return
-  fi
-  fleet_local_bench "${version:-}"
-}
-fleet_local_bench() {
-  version="${1:-7}"
-  if [[ -f /etc/one-click/ocb/benchmarks/job.state ]]; then
-    if [[ $(cat /etc/one-click/ocb/benchmarks/job.state) == "RUNNING" ]]; then
-	  echo "${red}[$(tput setaf 216)[$(hostname -s)]${red}]${reset}: A benchmark is already running on the Controller"
+      echo "Benchmark failed at startup. See $log." >&2
       return 1
     fi
-  fi
-  echo "$(tput setaf 216)[$(hostname -s)]:$(tput sgr 0) Spawning background benchmark on Controller"
-  mkdir -p /var/log/one-click/
-  rm -f /etc/one-click/ocb/benchmarks/COMPLETE \
-    /etc/one-click/ocb/benchmarks/job.state \
-    /etc/one-click/ocb/benchmarks/latest.json
-  if ! command -v iperf3 &> /dev/null; then
-	if command -v apt &> /dev/null; then
-	  apt -y update
-      echo 'iperf3 iperf3/start_daemon boolean false' | debconf-set-selections
-      DEBIAN_FRONTEND=noninteractive apt-get install -y iperf3
-    else
-	  dnf -y install iperf3
+    if ! kill -0 "$pid" 2>/dev/null; then
+      rc=0
+      wait "$pid" || rc=$?
+      echo "Worker exited before acknowledgement (status $rc). See $log." >&2
+      if (( rc == 75 )); then return 75; fi
+      return 1
     fi
-  fi
-  if ! command -v fio &> /dev/null; then
-	if command -v apt &> /dev/null; then
-	  (sudo apt -y update
-      echo 'iperf3 iperf3/start_daemon boolean false' | sudo debconf-set-selections
-      DEBIAN_FRONTEND=noninteractive sudo apt-get install -y fio) &> /dev/null
-	else
-	  (dnf -y install iperf3
-      dnf -y install fio) &> /dev/null
-	fi
-  fi
-  mkdir -p /etc/one-click/ocb/benchmarks/
-  nohup /bin/bash -lc "TERM=xterm-256color /usr/local/bin/one-click fl ${version:-}" < /dev/null &> /dev/null &
-  if pgrep -af '/usr/local/bin/one-click fl' &> /dev/null; then
-    echo "RUNNING" > /etc/one-click/ocb/benchmarks/job.state
-    success "Controller (${sys_ip:-${sys_ipv6:-}}) is now running One-Click Bench!"
-    cp "/etc/one-click/ocb/benchmarks/latest.json" "/etc/one-click/fleet/benchmarks/localhost.json" &> /dev/null || true
-    success "${green}All benchmark jobs dispatched successfully!${reset}"
-    info "Run ${orange}'one-click fleet status'${reset} to check on progress or find logs in '$fleet_root/benchmarks/'"
-	return 0
-  else
-    error "Failed to run local benchmark"
-	rm -f /etc/one-click/ocb/benchmarks/job.state
-	return 1
-  fi
+    sleep 1
+  done
+  kill -TERM "$pid" 2>/dev/null || true
+  echo "Benchmark startup timed out. See $log." >&2
+  return 1
+)
+
+_ocb_install_missing() (
+  local digest=$1 work
+  [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || return 1
+  umask 077
+  work=$(mktemp -d /var/tmp/one-click-bench.XXXXXXXX) || return 1
+  trap 'rm -rf -- "$work"' EXIT
+  cat > "$work/release.tar" || return 1
+  printf '%s  %s\n' "$digest" "$work/release.tar" | sha256sum -c --status - || return 1
+  tar -xf "$work/release.tar" --no-same-owner -C "$work" || return 1
+  exec 7>>/run/lock/one-click-bench-install.lock || return 1
+  flock -n 7 || return 75
+  [[ ! -e /usr/local/bin/one-click && ! -L /usr/local/bin/one-click ]] || return 1
+  [[ -f "$work/one-click" && -f "$work/functions.sh" ]] || return 1
+  umask 022
+  TERM=xterm-256color DEBIAN_FRONTEND=noninteractive bash "$work/one-click" setup </dev/null
+)
+
+_ocb_peer_dispatch() (
+  local gb_version=$1 name=$2 ip=$3 port=$4 id digest output rc file attempt archive script
+  local -a remote=(ssh -T -o BatchMode=yes -o StrictHostKeyChecking=accept-new
+    -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=6)
+  for file in /etc/one-click/fleet/keys/id_ed25519 /home/oneclick/.ssh/id_ed25519; do
+    [[ ! -f "$file" ]] || remote+=(-o "IdentityFile=$file")
+  done
+  remote+=(-p "$port" "oneclick@$ip")
+  id=$(tr -d '-' < /proc/sys/kernel/random/uuid) || return 1
+  digest=$(_ocb_launcher_digest /usr/local/bin/one-click) || return 1
+  [[ "$id" =~ ^[0-9a-f]{32}$ && "$digest" =~ ^[0-9a-f]{64}$ && "$gb_version" =~ ^[567]$ ]] || return 1
+  for attempt in 1 2; do
+    rc=0
+    output=$("${remote[@]}" "sudo -n bash -s -- $gb_version $id $digest" <<EOF
+$(declare -f _ocb_launcher_digest _ocb_owned_path _ocb_start_worker)
+_ocb_start_worker "\$@"
+EOF
+    ) || rc=$?
+    if (( rc == 0 )); then
+      grep -Fxq "OCB_ACCEPTED $id" <<< "$output" || return 1
+      return 0
+    fi
+    if (( rc != 78 || attempt != 1 )) || ! grep -Fxq "OCB_NOT_INSTALLED $id" <<< "$output"; then
+      return "$rc"
+    fi
+    info "Preparing the missing One-Click installation on $name."
+    umask 077
+    archive=$(mktemp "$fleet_root/.benchmark-release.XXXXXXXX") || return 1
+    trap 'rm -f -- "$archive"' EXIT
+    for file in "${bundle_files[@]}"; do
+      module_valid "$file" "$cache_dir/$file" || { error "Invalid controller module $file."; return 1; }
+    done
+    tar -cf "$archive" -C "$cache_dir" "${bundle_files[@]}" -C /usr/local/bin one-click || return 1
+    local checksum
+    checksum=$(sha256sum < "$archive") || return 1
+    checksum="${checksum%% *}"
+    script=$( { declare -f _ocb_install_missing; echo '_ocb_install_missing "$1"'; } | base64 -w0) || return 1
+    "${remote[@]}" "sudo -n bash -c \"\$(printf %s '$script' | base64 -d)\" -- $checksum" < "$archive" || return 1
+  done
+  return 1
+)
+
+fleet_local_bench() {
+  local gb_version=${1:-7} id digest result
+  id=$(tr -d '-' < /proc/sys/kernel/random/uuid) || return 1
+  digest=$(_ocb_launcher_digest /usr/local/bin/one-click) || return 1
+  result=$(_ocb_start_worker "$gb_version" "$id" "$digest") || return $?
+  grep -Fxq "OCB_ACCEPTED $id" <<< "$result"
 }
 fleet_status() {
-  fleet_init
-  local local_host=$(hostname -s)
-  build_vars
-  local bench_dir="$fleet_root/benchmarks"
-  mkdir -p "$bench_dir"
-  local CONTROLLER_IP=""
-  if [[ -f "$fleet_root/controller.env" ]]; then
-    . "$fleet_root/controller.env"
-  fi
-  if [[ "${sys_ip:-${sys_ipv6}}" != "$CONTROLLER_IP" ]]; then
-    local remote_bench_files
-    remote_bench_files=$(ssh \
-      -n \
-      -o IdentityFile=/home/oneclick/.ssh/id_ed25519 \
-      -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519 \
-      -o ConnectTimeout=1 \
-      -o BatchMode=yes \
-      -o StrictHostKeyChecking=no \
-      -o UserKnownHostsFile=/dev/null \
-      oneclick@"$CONTROLLER_IP" \
-      "sudo find $bench_dir/ -maxdepth 1 -name '*.json' -printf '%f\n'" 2>/dev/null)
-    if [[ -n "$remote_bench_files" ]]; then
-      for f in $remote_bench_files; do
-        [[ "$f" == "${local_host}.json" ]] && continue
-        ssh \
-          -n \
-          -o IdentityFile=/home/oneclick/.ssh/id_ed25519 \
-          -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519 \
-          -o ConnectTimeout=1 \
-          -o BatchMode=yes \
-          -o StrictHostKeyChecking=no \
-          -o UserKnownHostsFile=/dev/null \
-          oneclick@"$CONTROLLER_IP" \
-          "sudo cat $bench_dir/$f" > "$bench_dir/$f" 2>/dev/null
-      done
-    fi
-  else
-    set +e
-    ANSIBLE_HOST_KEY_CHECKING=False \
-      ANSIBLE_SSH_TIMEOUT=3 \
-      ANSIBLE_GATHERING=explicit \
-      ANSIBLE_SSH_ARGS='-C -o IdentityFile=/home/oneclick/.ssh/id_ed25519 -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519' \
-      ansible-playbook \
-      -i "$fleet_root/inventory.yml" \
-      -u oneclick \
-      -e "local_fleet_root=$fleet_root" \
-      "$fleet_root/playbooks/fetch_results.yml" &> /dev/null
-	set -e
-  fi
-  local local_status="IDLE"
-  local is_local_active=false
-  if grep -q "$local_host" "$fleet_root/inventory.yml" 2>/dev/null || [[ "${sys_ip:-${sys_ipv6}}" == "$CONTROLLER_IP" ]]; then
-    is_local_active=true
-    if [[ -f /etc/one-click/ocb/benchmarks/job.state ]]; then
-      local_status=$(cat /etc/one-click/ocb/benchmarks/job.state 2>/dev/null)
-    elif [[ -f /etc/one-click/ocb/benchmarks/COMPLETE ]]; then
-      local_status="COMPLETE"
-    else
-      local_status=IDLE
-    fi
-  fi
-  shopt -s nullglob
-  local target_configs=("$fleet_root"/state/*.conf)
-  shopt -u nullglob
-  echo
-  echo -e "${magenta}================================================ ${orange}FLEET BENCHMARK STATUS REPORT${magenta} ==========================================================${reset}"
-  echo
-  (
-    echo -e "FLEET\tHOSTNAME\tSTATUS\tSINGLE_CORE\tMULTI_CORE\tTOTAL_TIME\tTIMESTAMP\tONE-CLICK URL\tGEEKBENCH URL"
-    if [ "$is_local_active" = true ]; then
-      local grid_l_color="${orange}"
-      if [[ "$local_status" == "COMPLETE" ]]; then
-	    grid_l_color="${green}"
-      elif [[ "$local_status" == "RUNNING" ]]; then
-	    grid_l_color="$(tput setaf 119)"
-      elif [[ "$local_status" == "FAILED" ]]; then
-	    grid_l_color="${red}"
-	  fi
-      if [[ -f "$bench_dir/${local_host}.json" ]]; then
-        jq -r --arg f_name "${local_host}" \
-          --arg green "${green}" \
-          --arg red "${red}" \
-          --arg orange "$(tput setaf 227)" \
-          --arg yellow "${yellow}" \
-          --arg reset "${reset}" '[
-          $yellow + "Controller" + $reset,
-          $orange + "  " + $f_name + $reset,
-          (if .status == "COMPLETE" then $green + "    " + .status + $reset elif .status == "FAILED" then $red + "    " + .status + $reset else $orange + "    " + .status + $reset end),
-          "      " + (."Single Core Score" // "-"),
-          "      " + (."Multi Core Score" // "-"),
-          (if ."Total Time Taken" then "      " + ((."Total Time Taken" | tonumber) as $s | "\(($s / 60 | floor)):\(($s % 60 | tostring | if length == 1 then "0"+. else . end))") else "-" end),
-          "      " + (.timestamp // "-"),
-          "      " + (."One-Click Results" // "-"),
-          "      " + (."GeekBench Results" // "-")
-        ] | @tsv' "$bench_dir/${local_host}.json" 2>/dev/null || echo -e "${yellow}Controller\t$(tput setaf 227)${local_host}\t${grid_l_color}${local_status}${reset}\t  -\t  -\t  -\t  -\t  -\t  -"
-      else
-        echo -e "${yellow}Controller\t$(tput setaf 227)${local_host}\t${grid_l_color}${local_status}${reset}\t  -\t  -\t  -\t  -\t  -\t  -"
-      fi
-    fi
-    for host_conf in "${target_configs[@]}"; do
-      [[ ! -f "$host_conf" ]] && continue
-      local current_target=$(basename "$host_conf" .conf)
-      [[ "$local_host" == "$current_target" ]] && continue
-      (
-        eval "$(sed 's/=[[:space:]]*/=/g' "$host_conf")"
-        local lookup_target="$HOSTNAME"
-        local target_ip="${IP:-}"
-        if ! grep -q "$lookup_target" "$fleet_root/inventory.yml" 2>/dev/null; then
-          exit 0
-		fi
-		fleet_c="$lookup_target"
-        local local_json="$bench_dir/${lookup_target}.json"
-        local live_p_check
-		set +e
-        live_p_check=$(ssh -n -o IdentityFile=/home/oneclick/.ssh/id_ed25519 -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519 \
-		  -o StrictHostKeyChecking=no -o BatchMode=yes -o ConnectTimeout=2 "oneclick@${target_ip}" "
-          if [ -f /etc/one-click/ocb/benchmarks/job.state ]; then
-		    cat /etc/one-click/ocb/benchmarks/job.state
-		  elif [ -f /etc/one-click/ocb/benchmarks/COMPLETE ]; then
-		    echo 'COMPLETE'
-		  else
-		    echo 'IDLE'
-		  fi
-		" 2>/dev/null)
-		set -e
-        live_p_check=${live_p_check:-OFFLINE}
-        local c_lbl="${orange}"
-        if echo "$live_p_check" | grep -q 'RUNNING'; then
-		  c_lbl="$(tput setaf 119)"
-        elif echo "$live_p_check" | grep -q 'COMPLETE'; then
-		  c_lbl="${green}"
-        elif echo "$live_p_check" | grep -q 'IDLE'; then
-		  c_lbl="${orange}"
-        else
-		  c_lbl="${red}"
-		fi
-        local parsed_status="IDLE"
-        if echo "$live_p_check" | grep -q 'RUNNING'; then
-		  parsed_status="RUNNING"
-		fi
-        if [[ -f "$local_json" && -s "$local_json" && "$parsed_status" != "RUNNING" ]]; then
-          jq -r --arg f_name "$lookup_target" --arg f_c "$fleet_c" --arg green "${green}" --arg red "${red}" --arg orange "$(tput setaf 227)" --arg yellow "${yellow}" --arg reset "${reset}" '[
-            $yellow + $f_c + $reset,
-            $orange + "  " + $f_name,
-            (if .status == "COMPLETE" then $green + "  " + .status + $reset elif .status == "FAILED" then $red + "  " + .status + $reset else $orange + "  " + .status + $reset end),
-            "    " + (."Single Core Score" // "-"),
-            "    " + (."Multi Core Score" // "-"),
-            (if ."Total Time Taken" then "    " + ((."Total Time Taken" | tonumber) as $s | "\(($s / 60 | floor)):\(($s % 60 | tostring | if length == 1 then "0"+. else . end))") else "-" end),
-            "    " + (.timestamp // "-"),
-            "    " + (."One-Click Results" // "-"),
-            "    " + (."GeekBench Results" // "-")
-          ] | @tsv' "$local_json" 2>/dev/null || echo -e "${yellow}${fleet_c}\t$(tput setaf 227)${lookup_target}\t${c_lbl}${live_p_check}${reset}\t  -\t  -\t  -\t  -\t  -\t  -"
-        else
-          echo -e "${yellow}${fleet_c}\t$(tput setaf 227)${lookup_target}\t${c_lbl}${live_p_check}${reset}\t  -\t  -\t  -\t  -\t  -\t  -"
-        fi
-      )
-    done
-  ) | sed -e "1s/\(.*\)/${magenta}\1${reset}/" \
-          -e "1i\\\\${yellow}-----\t--------\t------\t-----------\t----------\t----------\t---------\t-------------\t-------------${reset}" \
-          -e "2i\\\\${yellow}-----\t--------\t------\t-----------\t----------\t----------\t---------\t-------------\t-------------${reset}" \
-          -e "s/\t/\t/g" \
-          -e "\$ a\\\\${yellow}-----\t--------\t------\t-----------\t----------\t----------\t---------\t-------------\t-------------${reset}" | column -t -s $'\t'
-  return
+  _one_click_benchmark_report status all
 }
 fleet_put() {
   local host="$1"
@@ -4901,10 +4452,10 @@ fleet_put() {
     error "Usage: fleet put <hostname> <local_src> <remote_dest>"
     return 1
   }
-  fleet_init
+  fleet_init || return 1
   info "Transferring '$src' to '$host:$dest'."
   ANSIBLE_HOST_KEY_CHECKING=False \
-    ANSIBLE_SSH_TIMEOUT=3 \
+    ANSIBLE_SSH_TIMEOUT=10 \
     ANSIBLE_GATHERING=explicit \
     ANSIBLE_SSH_ARGS='-C -o IdentityFile=/home/oneclick/.ssh/id_ed25519 -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519' \
 	ansible "$host" \
@@ -4913,6 +4464,7 @@ fleet_put() {
 	--become \
     -m copy \
     -a "src=$src dest=$dest mode=preserve"  | sed -En "
+      /\\| (failed|unreachable)/I,\$ p
       /\| changed/I {
         s,([^{]*).*,${orange}\1${reset},;
         s,$,${green}SUCCESS ${orange}=>${green} $src exported to $dest on ${host}${reset},;
@@ -4933,10 +4485,10 @@ fleet_get() {
     error "Usage: fleet get <hostname> <remote_src> <local_dest>"
     return 1
   }
-  fleet_init
+  fleet_init || return 1
   info "Fetching '$host:$src' to '$dest'."
   ANSIBLE_HOST_KEY_CHECKING=False \
-    ANSIBLE_SSH_TIMEOUT=3 \
+    ANSIBLE_SSH_TIMEOUT=10 \
     ANSIBLE_GATHERING=explicit \
     ANSIBLE_SSH_ARGS='-C -o IdentityFile=/home/oneclick/.ssh/id_ed25519 -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519' \
 	ansible "$host" \
@@ -4944,7 +4496,8 @@ fleet_get() {
     -u oneclick \
 	--become \
     -m fetch \
-    -a "src=$src dest=$dest flat=yes" 2> /dev/null | sed -En "
+    -a "src=$src dest=$dest flat=yes" | sed -En "
+      /\\| (failed|unreachable)/I,\$ p
       /\| changed/I {
         s/^/${magenta}[EXEC]${reset} /;
         s,([^{]*).*,${orange}\1${reset},;
@@ -4965,10 +4518,10 @@ fleet_dir() {
     error "Usage: fleet list <hostname> <remote_directory>"
     return 1
   }
-  fleet_init
+  fleet_init || return 1
   info "Listing '$host:$dir'."
   ANSIBLE_HOST_KEY_CHECKING=False \
-    ANSIBLE_SSH_TIMEOUT=3 \
+    ANSIBLE_SSH_TIMEOUT=10 \
     ANSIBLE_GATHERING=explicit \
     ANSIBLE_SSH_ARGS='-C -o IdentityFile=/home/oneclick/.ssh/id_ed25519 -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519' \
 	ansible "$host" \
@@ -4977,62 +4530,38 @@ fleet_dir() {
 	--become \
     -m shell \
     -a "find '$dir' -maxdepth 1 -printf '%M %u %g %10s %TY-%Tm-%Td %TH:%TM %f\n' 2>/dev/null | sort" \
-    2>/dev/null
+    || return 1
 }
 fleet_raw() {
-  local host="$1"
-  shift
-  local cmds="$*"
-  [[ -z "$host" ]] && {
-    error "Usage: fleet raw <hostname> [commands...]"
-    return 1
-  }
-  fleet_init
-  local target_ip=""
-  if command -v ansible &>/dev/null && [[ -f "$fleet_root/inventory.yml" ]]; then
-    target_ip=$(ansible "$host" -i "$fleet_root/inventory.yml" --list-hosts 2>/dev/null | grep -v "hosts (" | awk '{print $1}' | head -n 1)
-  fi
-  [[ -z "$target_ip" ]] && target_ip="$host"
-  local ssh_key_opts=()
-  if [[ -f "/home/oneclick/.ssh/id_ed25519" ]]; then
-    ssh_key_opts+=("-i" "/home/oneclick/.ssh/id_ed25519")
-  fi
-  if [[ -f "/etc/one-click/fleet/keys/id_ed25519" ]]; then
-    ssh_key_opts+=("-i" "/etc/one-click/fleet/keys/id_ed25519")
-  fi
-  if [[ -z "$cmds" ]]; then
-    info "Opening interactive session for '$host' ($target_ip)."
-    ssh -t \
-        "${ssh_key_opts[@]}" \
-        -o ConnectTimeout=5 \
-        -o StrictHostKeyChecking=no \
-        -o UserKnownHostsFile=/dev/null \
-        "oneclick@${target_ip}" \
-        "
-          echo \"\$(tput setaf 211)You are now in a remote session on $host\"
-          sleep 2
-          sudo -i
-        "
-  else
-    info "Executing raw command on '$host' ($target_ip) and retaining interactive control..."
-    ssh -t \
-        "${ssh_key_opts[@]}" \
-        -o ConnectTimeout=5 \
-        -o StrictHostKeyChecking=no \
-        -o UserKnownHostsFile=/dev/null \
-        "oneclick@${target_ip}" \
-        "
-          echo \"\$(tput setaf 211)You are now in a remote session on $host\"
-          sleep 2
-          sudo /bin/bash -lc '$cmds'
-          exec sudo -i
-        "
-  fi
+  local host="$1" cmd="${2:-}" inventory targets entry ip port rc=0 status key
+  [[ -n "$host" && -n "$cmd" ]] || { error "Usage: fleet raw <host|all> <command>"; return 1; }
+  fleet_init || return 1
+  inventory=$(ansible-inventory -i "$fleet_root/inventory.yml" --list) || return 1
+  targets=$(jq -er --arg h "$host" '._meta.hostvars | to_entries[] | select($h=="all" or .key==$h) |
+    [.key, (.value.ansible_host // .key), (.value.ansible_port // 22)] | @tsv' <<< "$inventory") || { error "No matching Fleet host."; return 1; }
+  local -a opts=(-o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new)
+  for key in /etc/one-click/fleet/keys/id_ed25519 /home/oneclick/.ssh/id_ed25519; do
+    if [[ -r $key ]]; then opts+=(-i "$key"); fi
+  done
+  local quoted
+  quoted=$(printf '%s' "$cmd" | base64 -w0) || return 1
+  while IFS=$'\t' read -r entry ip port; do
+    [[ $ip =~ ^[a-zA-Z0-9._:%-]+$ && $port =~ ^[0-9]{1,5}$ ]] && ((10#$port > 0 && 10#$port <= 65535)) || { error "Invalid address or port for $entry."; return 1; }
+    info "Executing command on $entry."
+    if ssh -n -T "${opts[@]}" -p "$port" "oneclick@$ip" "sudo -n /bin/bash -lc \"\$(printf '%s' '$quoted' | base64 -d)\""; then
+      continue
+    else
+      status=$?
+      error "Command on $entry exited with status $status."
+      if (( rc == 0 )); then rc=$status; fi
+    fi
+  done <<< "$targets"
+  return "$rc"
 }
-site_export() {
+site_export() (
   umask 077
-  local domain="$1"
-  [[ -z "$domain" ]] && { error "Usage: site-export <domain>"; return 1; }
+  local domain="${1:-}"
+  [[ "$domain" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ && "$domain" != *..* ]] || { error "Usage: site-export <domain>"; return 1; }
   local meta_file=""
   for path in "/etc/one-click/sites/$domain/meta.conf" \
     "/etc/one-click/wordpress/$domain/meta.conf" \
@@ -5105,7 +4634,7 @@ site_export() {
   else
     systemd_enabled="false"
   fi
-  extract_databases "$meta_file" "$bundle_root" || return 1
+  extract_databases "$meta_file" "$bundle_root" "$domain" || return 1
   local rel_meta_path
   rel_meta_path=$(sed 's|^/etc/one-click/||' <<< "$meta_file")
   cat <<EOF > "$bundle_root/manifest.json"
@@ -5140,8 +4669,10 @@ site_export() {
   }
 }
 EOF
-  jq -e . "$bundle_root/manifest.json" >/dev/null || return 1
-  cp "$meta_file" "$bundle_root/meta.conf" || return 1
+  jq -e --slurpfile db "$bundle_root/.database.json" '.database = $db[0]' "$bundle_root/manifest.json" > "$bundle_root/.manifest" || return 1
+  mv -f -- "$bundle_root/.manifest" "$bundle_root/manifest.json" || return 1
+  rm -f -- "$bundle_root/.database.json" || return 1
+  sed '/^DB_PASS=/d' "$meta_file" >"$bundle_root/meta.conf" || return 1
   local registry_json="/etc/one-click/db-manager/sites/${domain}.json"
   if [[ -f "$registry_json" ]]; then cp "$registry_json" "$bundle_root/registry.json" || return 1; fi
   local archive="/tmp/${domain}.tar.gz"
@@ -5150,7 +4681,7 @@ EOF
   trap 'rm -rf -- "$bundle_root"; rm -f -- "$packed"' EXIT
   tar -czf "$packed" -C "$bundle_root" . && mv -Tf "$packed" "$archive" || return 1
   echo "$archive"
-}
+)
 clone_site() {
   set -o pipefail
   local domain="$1"
@@ -5160,6 +4691,7 @@ clone_site() {
     return 1
   }
   local archive
+  fleet_write_site_playbooks || return 1
   archive=$(site_export "$domain")
   [[ $? -ne 0 || -z "$archive" ]] && {
     error "Export failed. Cancelling migration pipeline."
@@ -5167,7 +4699,7 @@ clone_site() {
   }
   local remote_archive="/tmp/$(basename "$archive")"
   info "Uploading packaged configurations and services to $host."
-  fleet_put "$host" "$archive" "$remote_archive"
+  fleet_put "$host" "$archive" "$remote_archive" || return 1
   local registry_json="/etc/one-click/db-manager/sites/${domain}.json"
   local fallback_meta="/etc/one-click/sites/${domain}/meta.conf"
   local target_site_root="" vhost_path="" vhost_link="" webserver_service=""
@@ -5194,12 +4726,12 @@ clone_site() {
   elif [[ -f "$fallback_meta" ]]; then
     source "$fallback_meta"
     target_site_root="$SITE_DIR"
-    vhost_path="$VHOST"
-    vhost_link="$VHOST_LINK"
-    webserver_service="${SERVICE_NAME:-$WEBSERVER}"
-    site_user="$SITE_USER"
-    site_group="$SITE_GROUP"
-    if [[ -n "$DB_USER" ]]; then
+    vhost_path="${VHOST:-}"
+    vhost_link="${VHOST_LINK:-}"
+    webserver_service="${SERVICE_NAME:-${WEBSERVER:-nginx}}"
+    site_user="${SITE_USER:-www-data}"
+    site_group="${SITE_GROUP:-www-data}"
+    if [[ -n "${DB_USER:-}" ]]; then
       db_enabled="true"
       db_user="$DB_USER"
       db_name="${DB_NAME:-$DB_USER}"
@@ -5260,7 +4792,7 @@ clone_site() {
     return 1
   fi
 }
-site_import() {
+site_import() (
   set -o pipefail
   local target_domain="$1"
   local source_peer="$2"
@@ -5278,19 +4810,21 @@ site_import() {
   yellow=$(tput setaf 3)
   reset=$(tput sgr0)
 
+  fleet_write_site_playbooks || return 1
   if [[ -f "$target_domain" ]]; then
     local absolute_archive=$(realpath "$target_domain")
     local domain=$(basename "$absolute_archive" .tar.gz)
+    [[ "$domain" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || { error "Invalid archive domain."; return 1; }
     info "Initiating standalone local archive restore pipeline for $domain."
     ANSIBLE_HOST_KEY_CHECKING=False \
-      ANSIBLE_SSH_TIMEOUT=3 \
+      ANSIBLE_SSH_TIMEOUT=12 \
       ANSIBLE_GATHERING=explicit \
       ANSIBLE_SSH_ARGS='-C -o IdentityFile=/home/oneclick/.ssh/id_ed25519 -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519' \
       ansible-playbook "$fleet_root/playbooks/site_import.yml" \
       -i "localhost," \
       -c local \
       -b \
-      --extra-vars "target_host=localhost domain=$domain remote_archive_path=$absolute_archive db_enabled=true" | sed -E "
+      --extra-vars "$(jq -nc --arg domain "$domain" --arg path "$absolute_archive" '{target_host:"localhost",domain:$domain,remote_archive_path:$path,preserve_archive:true}')" | sed -E "
       /^($|TASK|PLAY)/ {
         s/[^[]*\[([^]]*).*/\1/;
         h;
@@ -5324,15 +4858,20 @@ site_import() {
     error "Error: You must provide either a valid local tarball file path or a remote peer name (e.g., work1)"
     return 1
   }
+  [[ "$target_domain" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ && "$source_peer" != all ]] || { error "Specify one domain and a single source peer."; return 1; }
+  local pull_path
+  [[ "$source_peer" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || return 1
+  pull_path=$(mktemp -d) || return 1
+  trap 'rm -rf -- "$pull_path"' EXIT
   info "Initiating cross-peer migration pull sequence. Fetching $target_domain from peer: $source_peer."
   ANSIBLE_HOST_KEY_CHECKING=False \
-    ANSIBLE_SSH_TIMEOUT=3 \
+    ANSIBLE_SSH_TIMEOUT=12 \
     ANSIBLE_GATHERING=explicit \
     ANSIBLE_SSH_ARGS='-C -o IdentityFile=/home/oneclick/.ssh/id_ed25519 -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519' \
     ansible-playbook "$fleet_root/playbooks/site_pull_import.yml" \
     -i "$fleet_root/inventory.yml" \
     -u oneclick \
-    --extra-vars "source_peer=$source_peer domain=$target_domain" | sed -E "
+    --extra-vars "$(jq -nc --arg source "$source_peer" --arg domain "$target_domain" --arg path "$pull_path/$target_domain.tar.gz" '{source_peer:$source,domain:$domain,local_archive_path:$path,remote_archive_path:$path}')" | sed -E "
       /^($|TASK|PLAY)/ {
         s/[^[]*\[([^]]*).*/\1/;
         h;
@@ -5366,8 +4905,10 @@ site_import() {
     error "Cross-peer migration pull pipeline encountered an error."
     return 1
   fi
-}
-migrate_dir() {
+)
+migrate_dir() (
+  set -o pipefail
+  umask 077
   local src_dir="$1"
   local dest_peer="$2"
   local dest_dir="${3:-$src_dir}"
@@ -5379,16 +4920,21 @@ migrate_dir() {
     error "Local source directory does not exist or is unreadable: $src_dir"
     return 1
   fi
-  local dir_name
-  dir_name=$(basename "$src_dir")
-  local archive="/tmp/fleet-raw-dir-${dir_name}-$(date +%s).tar.gz"
-  local remote_archive="/tmp/$(basename "$archive")"
+  if [[ "$dest_dir" != /* || "$(realpath -ms -- "$dest_dir")" == / || "/$dest_dir/" == */../* || "$dest_dir" == *"'"* || "$dest_dir" == *$'\n'* ]]; then
+    error "Specify an absolute destination directory other than the filesystem root."
+    return 1
+  fi
+  dest_dir=$(realpath -ms -- "$dest_dir") || return 1
+  local archive remote_archive
+  archive=$(mktemp /tmp/fleet-raw-dir-XXXXXXXX.tar.gz) || return 1
+  trap 'rm -f -- "$archive"' EXIT
+  remote_archive="$archive"
   info "Compressing raw directory: $src_dir."
-  tar -czf "$archive" -C "$(dirname "$src_dir")" "$dir_name"
+  tar -czf "$archive" -C "$src_dir" . || return 1
   info "Shipping archive to peer node: $dest_peer."
-  fleet_put "$dest_peer" "$archive" "$remote_archive"
+  fleet_put "$dest_peer" "$archive" "$remote_archive" || return 1
   info "Extracting payload onto $dest_peer into destination: $dest_dir."
-  ANSIBLE_HOST_KEY_CHECKING=False \
+  if ! ANSIBLE_HOST_KEY_CHECKING=False \
     ANSIBLE_SSH_TIMEOUT=3 \
     ANSIBLE_GATHERING=explicit \
     ANSIBLE_SSH_ARGS='-C -o IdentityFile=/home/oneclick/.ssh/id_ed25519 -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519' \
@@ -5398,12 +4944,11 @@ migrate_dir() {
     -b \
     -m shell \
     -a "
-      mkdir -p '$(dirname "$dest_dir")' && \
-      tar -xzf '$remote_archive' -C '$(dirname "$dest_dir")' && \
-      if [ '$(basename "$src_dir")' != '$(basename "$dest_dir")' ]; then
-        mv '$(dirname "$dest_dir")/$(basename "$src_dir")' '$dest_dir';
-      fi && \
-      rm -f '$remote_archive'
+      set -e
+      trap 'rm -f -- $remote_archive' EXIT
+      test ! -L '$dest_dir'
+      mkdir -p -- '$dest_dir'
+      tar -xzf '$remote_archive' --no-overwrite-dir -C '$dest_dir'
     " | sed -E "
       /^($|TASK|PLAY)/ {
 	    s/[^[]*\[([^]]*).*/\1/;
@@ -5432,35 +4977,220 @@ migrate_dir() {
 	  };
       s/${dest_peer}/${yellow}&/
     "
-  rm -f "$archive"
-  if [[ $? -eq 0 ]]; then
-    success "Successfully migrated $src_dir to $dest_peer:$dest_dir"
-  else
+  then
     error "An error occurred during remote extraction on the peer."
     return 1
   fi
+  success "Successfully migrated $src_dir to $dest_peer:$dest_dir"
+)
+fleet_site_database_tool() {
+  cat <<'PY'
+import hashlib, json, os, pwd, re, subprocess, sys, tempfile
+from pathlib import Path
+
+operation, folder, domain = sys.argv[1:4]
+root = Path(folder)
+manager = Path('/etc/one-click/db-manager')
+os.umask(0o077)
+
+def check(ok, message):
+    if not ok:
+        raise SystemExit(message)
+
+def valid(value):
+    return isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.:-]{0,63}', value)
+
+def database_name(value):
+    return valid(value) or (isinstance(value, str) and re.fullmatch(r':[A-Za-z0-9_][A-Za-z0-9_.-]{0,61}:', value))
+
+def regular(path):
+    return path.is_file() and not path.is_symlink() and path.stat().st_size > 0
+
+def labels(path):
+    result = {}
+    users = {}
+    if path.is_file():
+        for line in path.read_text().splitlines():
+            k, sep, v = line.partition('=')
+            if sep and k in ('DB_NAME','DB_USER','DB_PASS','DB_ENABLED','DB_HOST','DB_PORT'):
+                if len(v) >= 2 and v[0] in ('"', "'") and v[0] == v[-1]:
+                    v = v[1:-1]
+                result[k] = v
+                if k == 'DB_PASS' and result.get('DB_NAME'):
+                    users[result['DB_NAME']] = (result.get('DB_USER',''), v)
+    return result, users
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open('rb') as data:
+        for block in iter(lambda: data.read(1024*1024), b''):
+            h.update(block)
+    return h.hexdigest()
+
+def save_secret(path, value, uid):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    check(not path.parent.is_symlink(), 'Unsafe database credentials directory')
+    path.parent.chmod(0o711)
+    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w') as f:
+            f.write(value)
+            os.fchmod(fd, 0o400)
+            os.fchown(fd, uid, 0)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+def plan():
+    meta, legacy = labels(Path(sys.argv[4]))
+    reg = manager / 'sites' / (domain+'.json')
+    db = (json.loads(reg.read_text()).get('database') or {}) if reg.is_file() else {}
+    primary = db.get('primary') or {}
+    name = primary.get('name') or db.get('name') or meta.get('DB_NAME')
+    user = primary.get('user') or db.get('user') or meta.get('DB_USER')
+    names = {}
+    if name:
+        names[name] = user
+    for item in db.get('databases') or []:
+        names.setdefault(item['name'], item.get('user') or user)
+    for key, item in legacy.items():
+        names[key] = item[0] or user
+    required = db.get('enabled') is True or meta.get('DB_ENABLED','').lower() in ('true','1','yes')
+    check(names or not required, 'Database enabled but no database name is registered')
+    rows = []
+    for key, owner in names.items():
+        check(database_name(key) and valid(owner), 'Missing or invalid database name or user')
+        check(owner.lower() != 'root', 'A dedicated site database user is required')
+        secret = manager / 'secrets/db-users' / domain / (owner+'.pass')
+        if not regular(secret) and owner == user:
+            secret = manager / 'secrets/db' / (domain+'.pass')
+        value = secret.read_text().rstrip('\r\n') if regular(secret) else legacy.get(key, ('',''))[1]
+        if not value and owner == user:
+            value = meta.get('DB_PASS','')
+        check(value and '\n' not in value and '\r' not in value, 'Missing or invalid site database credential')
+        (root / ('db-user-'+owner+'.pass')).write_text(value)
+        rows.append({'name':key, 'user':owner, 'file':'db_'+key+'.sql'})
+    data = {'enabled':bool(rows),'primary':rows[0] if rows else {},'databases':rows}
+    (root / '.database.json').write_text(json.dumps(data))
+    if rows:
+        host = db.get('host') or meta.get('DB_HOST') or 'localhost'
+        port = int(db.get('port') or meta.get('DB_PORT') or 3306)
+        check(isinstance(host, str) and re.fullmatch(r'[A-Za-z0-9_.:-]+', host) and 0 < port < 65536, 'Invalid database server settings')
+        (root / '.connection').write_text(str(host)+'\t'+str(port)+'\n')
+
+def verify():
+    cfg = json.loads((root/'manifest.json').read_text())
+    check(cfg.get('domain', domain) == domain, 'Archive domain does not match request')
+    relative = Path(cfg.get('meta_rel_path') or ('sites/'+domain+'/meta.conf'))
+    check(not relative.is_absolute() and '..' not in relative.parts and relative.parts[-2:] == (domain,'meta.conf'), 'Invalid site metadata path')
+    db = cfg.get('database') or {}
+    primary = db.get('primary') or {}
+    meta, legacy = labels(root/'meta.conf')
+    mapping = root/'db_manifest.txt'
+    rows = {}
+    if regular(mapping):
+        for line in mapping.read_text().splitlines():
+            if not line.strip():
+                continue
+            parts = line.split()
+            if len(parts) == 2:
+                name, filename = parts
+                owner = ''
+            else:
+                name, sep, owner = line.rpartition(':')
+                check(sep and owner, 'Invalid database mapping')
+                filename = 'db_'+name+'.sql'
+            check(database_name(name) and name not in rows and re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.:-]*\.sql', filename), 'Invalid database mapping')
+            rows[name] = (filename, owner)
+    if not rows and regular(root/'db.sql'):
+        name = primary.get('name') or meta.get('DB_NAME') or domain
+        rows[name] = ('db.sql', primary.get('user'))
+    required = db.get('enabled') is True or meta.get('DB_ENABLED','').lower() in ('true','1','yes') or bool(meta.get('DB_NAME'))
+    check(rows or not required, 'Database-enabled archive contains no mapped database dump')
+    items = {r['name']:r for r in db.get('databases') or []}
+    check(set(items) <= set(rows), 'An expected database dump is missing')
+    if any(item.get('sha256') for item in items.values()):
+        check(set(items) == set(rows), 'Unexpected database mapping')
+        check(all(item.get('sha256') for item in items.values()), 'Incomplete database checksums')
+    if db.get('enabled') and primary.get('name'):
+        check(primary['name'] in rows, 'Primary database dump is missing')
+    result = []
+    for name, (filename, owner) in rows.items():
+        item = items.get(name, {})
+        path = root / filename
+        check(database_name(name) and name.lower() not in ('mysql','information_schema','performance_schema','sys'), 'Invalid site database')
+        check(regular(path), 'Missing database dump')
+        if item.get('sha256'):
+            check(item.get('file') == filename and digest(path) == item['sha256'], 'Database dump integrity check failed')
+        owner = owner or item.get('user') or primary.get('user') or meta.get('DB_USER')
+        value = ''
+        if owner:
+            check(valid(owner) and owner.lower() != 'root', 'Invalid site database user')
+            path_secret = root / ('db-user-'+owner+'.pass')
+            if 'sha256' in item:
+                check(regular(path_secret), 'Missing database credentials')
+            value = path_secret.read_text() if regular(path_secret) else legacy.get(name, ('',''))[1]
+        result.append((name, path, owner, value))
+    if operation == 'check' or not result:
+        return
+    check(operation == 'restore', 'Unknown database operation')
+    target = pwd.getpwnam(cfg.get('site_user') or 'www-data') if any(row[3] for row in result) else None
+    for name, path, owner, value in result:
+        if value:
+            quoted = value.replace("'", "''")
+            sql = "SET SESSION sql_mode='NO_BACKSLASH_ESCAPES'; CREATE USER IF NOT EXISTS '%s'@'localhost' IDENTIFIED BY '%s';\n" % (owner, quoted)
+            subprocess.run(['mysql'], input=sql.encode(), stderr=subprocess.DEVNULL, check=True)
+            subprocess.run(['mysql','--user='+owner,'-e','SELECT 1'], env=dict(os.environ, MYSQL_PWD=value), stdout=subprocess.DEVNULL, check=True)
+        subprocess.run(['mysql','-e','CREATE DATABASE IF NOT EXISTS `'+name+'`;'], check=True)
+        with path.open('rb') as f:
+            subprocess.run(['mysql',name], stdin=f, check=True)
+        if value:
+            grant_name = name.replace('_', '\\_')
+            subprocess.run(['mysql','-e',"GRANT ALL PRIVILEGES ON `%s`.* TO '%s'@'localhost';" % (grant_name, owner)], check=True)
+            manager.mkdir(parents=True, exist_ok=True)
+            check(not manager.is_symlink(), 'Invalid database manager directory')
+            manager.chmod(0o755)
+            secrets = manager/'secrets'
+            for sub in ('', 'db', 'db-users'):
+                (secrets/sub).mkdir(parents=True, exist_ok=True)
+                (secrets/sub).chmod(0o711)
+            save_secret(secrets/'db-users'/domain/(owner+'.pass'), value, target.pw_uid)
+            if name == (primary.get('name') or meta.get('DB_NAME') or result[0][0]):
+                save_secret(secrets/'db'/(domain+'.pass'), value, target.pw_uid)
+
+try:
+    check(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]*', domain), 'Invalid site domain')
+    if operation == 'plan':
+        plan()
+    else:
+        verify()
+except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as e:
+    raise SystemExit('Site database operation failed: '+str(e))
+PY
 }
-extract_databases() {
-  local meta_file="$1"
-  local bundle_root="$2"
-  local current_name="" current_user="" current_pass=""
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    line=$(echo "$line" | tr -d '"' | tr -d "'")
-    case "$line" in
-      DB_NAME=*) current_name="${line#*=}" ;;
-      DB_USER=*) current_user="${line#*=}" ;;
-      DB_PASS=*)
-        current_pass="${line#*=}"
-        if [[ -n "$current_name" ]]; then
-          info "Dumping dynamic database sequence target: $current_name"
-          mysqldump -u"$current_user" -p"$current_pass" --single-transaction "$current_name" > "$bundle_root/db_${current_name}.sql" 2>/dev/null || return 1
-          echo "$current_name:$current_user" >> "$bundle_root/db_manifest.txt"
-          current_name="" ; current_user="" ; current_pass=""
-        fi
-        ;;
-    esac
-  done < "$meta_file"
-}
+extract_databases() (
+  umask 077
+  local meta_file="$1" bundle_root="$2" domain="$3" current_name current_user filename checksum host port
+  fleet_site_database_tool | python3 - plan "$bundle_root" "$domain" "$meta_file" || return 1
+  [[ -f "$bundle_root/.connection" ]] || return 0
+  IFS=$'\t' read -r host port <"$bundle_root/.connection" || return 1
+  rm -f -- "$bundle_root/.connection" || return 1
+  jq -er '.databases[] | [.name,.user,.file] | @tsv' "$bundle_root/.database.json" >"$bundle_root/.dumps" || return 1
+  while IFS=$'\t' read -r current_name current_user filename; do
+    info "Dumping database $current_name"
+    MYSQL_PWD="$(<"$bundle_root/db-user-$current_user.pass")" mysqldump --user="$current_user" --host="$host" --port="$port" \
+      --single-transaction -- "$current_name" > "$bundle_root/$filename" || return 1
+    [[ -s "$bundle_root/$filename" ]] || { error "Empty database dump for $current_name."; return 1; }
+    checksum=$(sha256sum <"$bundle_root/$filename") || return 1
+    jq -e --arg file "$filename" --arg sum "${checksum%% *}" '(.databases[] | select(.file == $file)).sha256 = $sum' \
+      "$bundle_root/.database.json" >"$bundle_root/.next" || return 1
+    mv -f "$bundle_root/.next" "$bundle_root/.database.json" || return 1
+    if [[ ! -e "$bundle_root/db.sql" ]]; then ln -- "$bundle_root/$filename" "$bundle_root/db.sql" || return 1; fi
+    printf '%s %s\n' "$current_name" "$filename" >> "$bundle_root/db_manifest.txt" || return 1
+  done < "$bundle_root/.dumps"
+  rm -f -- "$bundle_root/.dumps" || return 1
+)
 valid_ipv4() {
   local ip="$1"
   if getent ahostsv4 "$ip" | grep -qE '^[0-9.]+'; then
@@ -5486,35 +5216,160 @@ is_any_ip() {
   fi
 }
 # ==== Fleet Hypervisor ====
-fleet_vps_init() {
-  if [[ "$ENABLE_VPS" == "false" ]]; then
-    warn "VPS functionality has not been enabled" \
-	  "Please enable first in the config file"
-	exit 1
+_oneclick_hypervisor_ready() {
+  local network_mode="$1" xml network cmd required=0
+  local -a tools=(virsh virt-install qemu-img iptables dnsmasq jq)
+  [[ -c /dev/kvm ]] || { echo "KVM is unavailable on $(hostname -s). Check nested virtualization." >&2; return 1; }
+  for cmd in "${tools[@]}"; do
+    command -v "$cmd" >/dev/null || required=1
+  done
+  command -v genisoimage >/dev/null || command -v xorrisofs >/dev/null || required=1
+  command -v libvirtd >/dev/null || command -v virtqemud >/dev/null || required=1
+  if (( required )); then
+    if command -v apt-get >/dev/null; then
+      apt-get update || return 1
+      DEBIAN_FRONTEND=noninteractive apt-get install -y qemu-kvm qemu-utils libvirt-daemon-system libvirt-clients \
+        bridge-utils virtinst iptables curl jq dnsmasq-base genisoimage || return 1
+    elif command -v dnf >/dev/null; then
+      dnf install -y qemu-kvm qemu-img libvirt libvirt-client virt-install iptables curl jq dnsmasq xorriso || return 1
+    else
+      echo "Missing virtualization dependencies and no supported package manager." >&2
+      return 1
+    fi
   fi
-  build_vars
-  . "/etc/one-click/fleet/controller.env"
-  if [[ ! -f /etc/one-click/virtualization/.initialized ]]; then
-    warn "Fleet VPS module has not been initialized"
-	read -rp "Are you sure you want to initialize VPS functionality (y|N)? " vps_init
-	vps_init="${vps_init,,}"
-	if [[ "$vps_init" != "yes" && "$vps_init" != "y" ]]; then
-	  error "VPS initialization cancelled"
-	  exit 0
-	fi
-    touch /etc/one-click/virtualization/.initialized
+  for cmd in "${tools[@]}"; do
+    command -v "$cmd" >/dev/null || { echo "Missing hypervisor tool $cmd" >&2; return 1; }
+  done
+  command -v genisoimage >/dev/null || command -v xorrisofs >/dev/null || return 1
+  if command -v libvirtd >/dev/null; then
+    systemctl enable --now libvirtd.service || { sleep 2; systemctl enable --now libvirtd.service || return 1; }
+  else
+    systemctl enable --now virtqemud.socket virtnetworkd.socket virtstoraged.socket || return 1
   fi
-  if command -v apt-get &>/dev/null; then
-    apt-get update &>/dev/null && apt-get install -y qemu-kvm libvirt-daemon-system libvirt-clients bridge-utils virtinst iptables curl jq network-manager 2> /dev/null
-  elif command -v dnf &>/dev/null; then
-    dnf install -y qemu-kvm libvirt libvirt-client virt-install bridge-utils iptables curl jq NetworkManager 2> /dev/null
-    systemctl enable --now NetworkManager &>/dev/null
+  virsh list --all >/dev/null || return 1
+  case "$network_mode" in
+    nat) network=oneclick-nat ;;
+    public)
+      [[ -d /sys/class/net/br0/bridge ]] || {
+        echo "Public networking requires an existing br0 bridge. Configure it on the hypervisor first." >&2
+        return 1
+      }
+      network=oneclick-public ;;
+    *) return 1 ;;
+  esac
+  if ! virsh net-info "$network" >/dev/null 2>&1; then
+    xml=$(mktemp) || return 1
+    if [[ "$network_mode" == nat ]]; then
+      cat > "$xml" <<'EOF'
+<network xmlns:dnsmasq='http://libvirt.org/schemas/network/dnsmasq/1.0' connections='3'>
+  <name>oneclick-nat</name>
+  <forward mode='nat'/>
+  <bridge name='ocbr0' stp='on' delay='0'/>
+  <dns>
+    <forwarder addr='1.1.1.1'/>
+    <forwarder addr='8.8.8.8'/>
+	<forwarder addr='2606:4700:4700::1111'/>
+    <forwarder addr='2001:4860:4860::8888'/>
+  </dns>
+  <ip address='192.168.250.1' netmask='255.255.255.0'>
+    <dhcp>
+      <range start='192.168.250.2' end='192.168.250.254'/>
+    </dhcp>
+  </ip>
+  <ip family='ipv6' address='fd00:99aa::1' prefix='64'>
+    <dhcp>
+      <range start='fd00:99aa::2' end='fd00:99aa::ffff'/>
+    </dhcp>
+  </ip>
+  <dnsmasq:options>
+    <dnsmasq:option value='port=0'/>
+	<dnsmasq:option value='dhcp-option=6,1.1.1.1,8.8.8.8'/>
+	<dnsmasq:option value='dhcp-option=option6:dns-server,[2606:4700:4700::1111],[2001:4860:4860::8888]'/>
+  </dnsmasq:options>
+</network>
+EOF
+    else
+      cat > "$xml" <<'EOF'
+<network>
+  <name>oneclick-public</name>
+  <forward mode='bridge'/>
+  <bridge name='br0'/>
+</network>
+EOF
+    fi
+    virsh net-define "$xml" || { rm -f -- "$xml"; return 1; }
+    rm -f -- "$xml"
   fi
-  info "Configuring local Master Controller virtualization tracking ledgers."
-  local wg_env_dir="/etc/one-click/dns/modules"
+  if ! LC_ALL=C virsh net-info "$network" | grep -E '^Active:[[:space:]]+yes$' >/dev/null; then
+    virsh net-start "$network" || return 1
+  fi
+  virsh net-autostart "$network" || return 1
+  LC_ALL=C virsh net-info "$network" | grep -E '^Active:[[:space:]]+yes$' >/dev/null || return 1
+  mkdir -p /var/lib/libvirt/images || return 1
+}
+
+_oneclick_image_tools() {
+  command -v qemu-img >/dev/null && command -v jq >/dev/null && return 0
+  if command -v apt-get >/dev/null; then
+    apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y qemu-utils jq
+  elif command -v dnf >/dev/null; then
+    dnf install -y qemu-img jq
+  else
+    error "qemu-img and jq are required to verify cloud images."
+    return 1
+  fi
+}
+
+_oneclick_verify_image() {
+  local image="$1" limit="${2:-}" format bytes details
+  [[ -s "$image" && -f "$image" && ! -L "$image" ]] || return 1
+  details=$(qemu-img info --output=json "$image") || return 1
+  format=$(jq -er 'select(."backing-filename" == null and
+      ."format-specific".data."data-file" == null and
+      ."format-specific".data.corrupt != true and .encrypted != true) | .format' <<< "$details") || return 1
+  bytes=$(jq -er '."virtual-size"' <<< "$details") || return 1
+  [[ "$bytes" =~ ^[1-9][0-9]{0,17}$ ]] || return 1
+  if [[ -n "$limit" ]]; then
+    [[ "$limit" =~ ^[1-9][0-9]{0,6}G$ ]] && (( bytes <= ${limit%G} * 1073741824 )) || return 1
+  fi
+  case "$format" in
+    qcow2) qemu-img check -q -f qcow2 "$image" || return 1 ;;
+    raw) [[ $(od -An -t x1 -j 510 -N 2 "$image" | tr -d '[:space:]') == 55aa ]] || return 1 ;;
+    *) return 1 ;;
+  esac
+  printf '%s\n' "$format"
+}
+
+fleet_vps_init() (
+  local target_host="${1:-$(hostname -s)}" network_mode="${2:-nat}" script vps_init
   local virt_dir="/etc/one-click/virtualization"
-  local target_wg_port="${WG_PORT:-51821}"
-  mkdir -p "$wg_env_dir" "$virt_dir/images" "$virt_dir/staging" "$virt_dir/secrets"
+  umask 077
+  [[ "${ENABLE_VPS:-false}" == true ]] || { error "Enable VPS functionality before provisioning."; return 1; }
+  mkdir -p "$virt_dir" || return 1
+  chmod 700 "$virt_dir" || return 1
+  if [[ ! -f "$virt_dir/.initialized" ]]; then
+    warn "Initializing VPS functionality for the first time."
+    read -rp "Initialize VPS functionality (y|N)? " vps_init || return 1
+    [[ "${vps_init,,}" =~ ^y(es)?$ ]] || { error "VPS initialization cancelled."; return 1; }
+  fi
+  info "Checking virtualization on [$target_host] for $network_mode networking."
+  if [[ "$target_host" == "$(hostname -s)" ]]; then
+    _oneclick_hypervisor_ready "$network_mode" || return 1
+  else
+    script=$(mktemp) || return 1
+    trap 'rm -f -- "$script"' EXIT
+    { echo '#!/bin/bash'; declare -f _oneclick_hypervisor_ready; echo '_oneclick_hypervisor_ready "$1"'; } > "$script" || return 1
+    ansible "$target_host" -i "$fleet_root/inventory.yml" -u oneclick -b -m script -a "$script $network_mode" || return 1
+  fi
+  if ! command -v wg >/dev/null || ! command -v ipcalc >/dev/null; then
+    "$pkg_mgr" install -y wireguard-tools ipcalc || return 1
+  fi
+  local wg_env_dir="/etc/one-click/dns/modules"
+  mkdir -p "$wg_env_dir" "$virt_dir/images" "$virt_dir/staging" "$virt_dir/secrets" || return 1
+  if [[ ! -e "$virt_dir/inventory.json" ]]; then
+    (set -C; echo '[]' > "$virt_dir/inventory.json") || return 1
+  fi
+  chmod 600 "$virt_dir/inventory.json" || return 1
   local wg_env_file="${wg_env_dir}/wireguard_pool.env"
   if [[ ! -f "$wg_env_file" ]]; then
     cat > "$wg_env_file" <<EOF
@@ -5522,18 +5377,18 @@ export FLEET_AVAILABLE_IPS_FILE="${virt_dir}/available_ips.txt"
 export FLEET_USED_IPS_FILE="${virt_dir}/used_ips.txt"
 EOF
   fi
-  . "$wg_env_file"
-  touch "$FLEET_USED_IPS_FILE"
-  if [[ ! -s "$FLEET_AVAILABLE_IPS_FILE" ]]; then
+  . "$wg_env_file" || return 1
+  touch "$FLEET_USED_IPS_FILE" || return 1
+  if [[ ! -e "$FLEET_AVAILABLE_IPS_FILE" ]]; then
     info "Generating internal cluster mesh IP block tracking pools."
     local tmp_pool
-    tmp_pool=$(mktemp)
+    tmp_pool=$(mktemp) || return 1
     for b in {1..40}; do
       for c in {1..250}; do
         echo "10.10.${b}.${c}" >> "$tmp_pool"
       done
     done
-    mv "$tmp_pool" "$FLEET_AVAILABLE_IPS_FILE"
+    mv "$tmp_pool" "$FLEET_AVAILABLE_IPS_FILE" || return 1
     chmod 600 "$FLEET_AVAILABLE_IPS_FILE"
   fi
   local master_wg_config="/etc/wireguard/one-click.conf"
@@ -5542,12 +5397,12 @@ EOF
     mkdir -p /etc/wireguard
     chmod 700 /etc/wireguard
     local master_priv master_pub
-    master_priv=$(wg genkey)
-    master_pub=$(echo "$master_priv" | wg pubkey)
+    master_priv=$(wg genkey) || return 1
+    master_pub=$(echo "$master_priv" | wg pubkey) || return 1
     echo "$master_pub" > /etc/wireguard/oc_public.key
     echo "$master_priv" > /etc/wireguard/oc_private.key
     local controller_outbound_nic
-    controller_outbound_nic=$(awk 'NR==1{print $5}' <(ip -4 -6 route show default | grep -v "virbr"))
+    controller_outbound_nic=$(awk 'NR==1{print $5}' <(ip route show default | grep -v "virbr"))
     # ==== Configure Controller Firewall ====
     if command -v nft >/dev/null 2>&1; then
       FW_POSTUP="
@@ -5610,561 +5465,51 @@ ${FW_PREDOWN}
 
 # ==== One-Click Fleet Peers ====
 EOF
-    chmod 600 "$master_wg_config"
-    systemctl stop wg-quick@one-click &>/dev/null || true
-    ip link delete dev one-click &>/dev/null || true
+    chmod 600 "$master_wg_config" || return 1
     systemctl daemon-reload &>/dev/null
-    systemctl enable --now wg-quick@one-click &>/dev/null
+    systemctl enable --now wg-quick@one-click || return 1
   fi
-  info "Validating CPU hardware virtualization compatibility across the fleet."
-  local hardware_capable=1
-  if [[ "${sys_ip:-${sys_ipv6}}" == "$CONTROLLER_IP" ]]; then
-    if ! grep -Ec '(vmx|svm)' /proc/cpuinfo &>/dev/null; then
-	  hardware_capable=0
-	fi
-    info '> Verifying KVM internal NAT network infrastructure switches.'
-    if ! virsh net-info oneclick-nat &>/dev/null; then
-      warn '> Compiling and defining default NAT network infrastructure.'
-        cat > /tmp/kvm_default_nat.xml <<EOF
-<network xmlns:dnsmasq='http://libvirt.org/schemas/network/dnsmasq/1.0' connections='3'>
-  <name>oneclick-nat</name>
-  <forward mode='nat'/>
-  <bridge name='ocbr0' stp='on' delay='0'/>
-  <dns>
-    <forwarder addr='1.1.1.1'/>
-    <forwarder addr='8.8.8.8'/>
-	<forwarder addr='2606:4700:4700::1111'/>
-    <forwarder addr='2001:4860:4860::8888'/>
-  </dns>
-  <ip address='192.168.250.1' netmask='255.255.255.0'>
-    <dhcp>
-      <range start='192.168.250.2' end='192.168.250.254'/>
-    </dhcp>
-  </ip>
-  <ip family='ipv6' address='fd00:99aa::1' prefix='64'>
-    <dhcp>
-      <range start='fd00:99aa::2' end='fd00:99aa::ffff'/>
-    </dhcp>
-  </ip>
-  <dnsmasq:options>
-    <dnsmasq:option value='port=0'/>
-	<dnsmasq:option value='dhcp-option=6,1.1.1.1,8.8.8.8'/>
-	<dnsmasq:option value='dhcp-option=option6:dns-server,[2606:4700:4700::1111],[2001:4860:4860::8888]'/>
-  </dnsmasq:options>
-</network>
-EOF
-      virsh net-define /tmp/kvm_default_nat.xml &>/dev/null
-      rm -f /tmp/kvm_default_nat.xml
-    fi
-	if ! virsh net-info oneclick-public &> /dev/null; then
-  	  cat > /tmp/kvm_public.xml <<EOF
-<network>
-  <name>oneclick-public</name>
-  <forward mode='bridge'/>
-  <bridge name='br0'/>
-</network>
-EOF
-      systemctl enable --now libvirtd &> /dev/null || error "Libvirt not started"
-      virsh net-define /tmp/kvm_public.xml &> /dev/null
-	  rm -f /tmp/kvm_public.xml
-	fi
-    if [ "$(virsh net-info oneclick-nat 2>/dev/null | grep -E '^Active:' | awk '{print $2}')" != "yes" ]; then
-      info '> Activating default NAT hypervisor bridge (ocbr0).'
-      virsh net-start oneclick-nat &>/dev/null
-    fi
-	if [ "$(virsh net-info oneclick-public 2>/dev/null | grep -E '^Active:' | awk '{print $2}')" != "yes" ]; then
-      info '> Activating default PUBLIC hypervisor bridge (br0).'
-      virsh net-start oneclick-public &>/dev/null
-    fi
-    virsh net-autostart oneclick-nat &>/dev/null
-	virsh net-autostart oneclick-public &>/dev/null
-    local physical_nic=$(ip route show default | awk '{print $5}')
-	if [[ -z "$physical_nic" ]]; then
-	  physical_nic=$(awk '{print $5}' <(ip -6 r s default))
-	fi
-    if [ -n "$physical_nic" ] && [ ! -d "/sys/class/net/br0" ]; then
-      if nmcli dev status &>/dev/null; then
-        info "> NetworkManager active: Re-wiring interface $physical_nic to public bridge br0."
-        ip_addr=$(ip -o -4 addr show dev $physical_nic | awk '{print $4}' | head -n 1)
-        gateway=$(ip route show default | awk '{print $3}')
-        nameservers=$(grep -i nameserver /etc/resolv.conf | awk '{print $2}' | tr '\n' ' ' | sed 's/ \$//')
-        old_conn=$(nmcli -g GENERAL.CONNECTION device show "$physical_nic" 2>/dev/null | head -n 1)
-        [[ "$old_conn" == "--" ]] && old_conn=""
-        if [[ -z "$old_conn" ]]; then
-          error "> Could not resolve the active NetworkManager profile for $physical_nic. Bridge conversion aborted."
-          return 1
-        fi
-        nmcli connection add type bridge con-name br0 ifname br0 ip4 "$ip_addr" gw4 "$gateway" &>/dev/null
-        nmcli connection modify br0 ipv4.dns "1.1.1.1 8.8.8.8" ipv6.dns "2606:4700:4700::1111 2001:4860:4860::8888" &>/dev/null || nmcli connection modify br0 ipv4.dns "$nameservers" &>/dev/null
-        nmcli connection modify br0 bridge.stp no bridge.forward-delay 0 &>/dev/null
-        nmcli connection add type ethernet con-name br0-slave ifname "$physical_nic" master br0 &>/dev/null
-        nmcli connection up br0 &>/dev/null
-        nmcli connection up br0-slave &>/dev/null
-        sleep 10
-        if ping -c2 "$gateway" >/dev/null 2>&1; then
-          nmcli connection delete "$old_conn" &>/dev/null || true
-          info '> Public Layer-2 bridge br0 online and routing successfully.'
-        else
-          nmcli connection down br0-slave &>/dev/null || true
-          nmcli connection down br0 &>/dev/null || true
-          nmcli connection delete br0-slave &>/dev/null || true
-          nmcli connection delete br0 &>/dev/null || true
-          nmcli connection up "$old_conn" &>/dev/null || true
-          error '> Bridge validation failed. Original profile restored.'
-          return 1
-        fi
-      elif command -v netplan &>/dev/null; then
-        netplan_file=\"/etc/netplan/50-cloud-init.yaml\"
-        [ ! -f "$netplan_file" ] && netplan_file=$(ls /etc/netplan/*.yaml | head -n 1)
-        if [ -f "$netplan_file" ] && ! grep -q "br0" "$netplan_file"; then
-          info "> Netplan active: Writing configuration matrix definitions for br0."
-          cp "$netplan_file" "${netplan_file}.bak"
-          ip_addr=$(ip -o -4 addr show dev $physical_nic | awk '{print $4}' | head -n 1)
-          gateway=$(ip route show default | awk '{print $3}')
-          nameservers=$(grep -i nameserver /etc/resolv.conf | awk '{print $2}' | tr '\n' ',' | sed 's/,\$//')
-          cat > "$netplan_file" <<EOF
-network:
-  version: 2
-  ethernets:
-    \${physical_nic}:
-      dhcp4: false
-      dhcp6: false
-  bridges:
-    br0:
-      interfaces: [\${physical_nic}]
-      dhcp4: false
-      addresses: [\${ip_addr}]
-      routes:
-        - to: default
-          via: \${gateway}
-      nameservers:
-        addresses: [\${nameservers}]
-      parameters:
-        stp: false
-        forward-delay: 0
-EOF
-        netplan apply &>/dev/null
-        info '> Netplan profile applied: Public bridge br0 activated.'
-        fi
-      fi
-    fi
-  elif ! ANSIBLE_SSH_ARGS='-C -o IdentityFile=/home/oneclick/.ssh/id_ed25519 -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519' \
-    ansible ${target_host} -i /etc/one-click/fleet/inventory.yml -u oneclick --become \
-    -m shell -a "grep -Ec '(vmx|svm)' /proc/cpuinfo" &>/dev/null; then
-    hardware_capable=0
+  [[ -s "$master_wg_config" ]] || return 1
+  touch "$virt_dir/.initialized" || return 1
+)
+_oneclick_install_guest() (
+  local name="$1" source="$2" format="$3" size="$4" ram="$5" cpu="$6" os="$7"
+  local network="$8" input="$9" mount="${10:-}" dir disk iso work seed iso_tool=genisoimage
+  local -a args
+  umask 077
+  dir=$(_oneclick_disk_dir "$mount") || return 1
+  disk="$dir/$name.qcow2"
+  iso="/var/lib/libvirt/images/${name}_cloudinit.iso"
+  [[ ! -e "$disk" && ! -L "$disk" && ! -e "$iso" && ! -L "$iso" ]] || return 1
+  work=$(mktemp -d "$dir/.one-click.XXXXXXXX") || return 1
+  trap 'rm -rf -- "$work"' EXIT
+  seed="$work/seed"
+  mkdir "$seed" || return 1
+  cp -- "$input/user-data" "$seed/user-data" || return 1
+  if [[ -f "$input/network-config" ]]; then
+    cp -- "$input/network-config" "$seed/network-config" || return 1
   fi
-  if [[ $hardware_capable -eq 0 ]]; then
-    error "One or more fleet nodes do not support or have disabled Hardware Virtualization (VT-x/AMD-V) in BIOS."
+  printf 'instance-id: %s-%s\nlocal-hostname: %s\n' "$name" "$(date +%s)" "$name" > "$seed/meta-data" || return 1
+  command -v genisoimage >/dev/null || iso_tool=xorrisofs
+  "$iso_tool" -o "$work/seed.iso" -V CIDATA -J -r "$seed" || return 1
+  [[ -s "$work/seed.iso" ]] || return 1
+  qemu-img convert -f "$format" -O qcow2 "$source" "$work/root.qcow2" || return 1
+  qemu-img resize -f qcow2 "$work/root.qcow2" "$size" || return 1
+  qemu-img check -q -f qcow2 "$work/root.qcow2" || return 1
+  ln -T -- "$work/root.qcow2" "$disk" || return 1
+  rm -f "$work/root.qcow2" || return 1
+  (set -C; cat "$work/seed.iso" > "$iso") || return 1
+  read -r -a args <<< "$network"
+  virt-install --name "$name" --memory "$ram" --vcpus "$cpu" --cpu host-passthrough \
+    --disk "path=$disk,format=qcow2,bus=virtio,boot.order=1" \
+    --disk "path=$iso,device=cdrom,format=raw,boot.order=2" \
+    "${args[@]}" --virt-type kvm --osinfo "$os" --import \
+    --graphics vnc,listen=127.0.0.1 --console pty,target_type=serial --noautoconsole || return 1
+  virsh domblklist "$name" --details | awk -v p="$disk" '$2=="disk" && $3=="vda" && $4==p {ok=1} END {exit !ok}' || {
+    echo "Failed to confirm vda is backed by $disk." >&2
     return 1
-  fi
-  success "Hardware virtualization capabilities verified."
-  local private_subnet="192.168.250.0/24"
-  local ipv6_private_subnet=fd00:99aa::/64
-  info "Deploying KVM core hypervisor frameworks and building cross-platform file structures."
-  set +e
-  ANSIBLE_HOST_KEY_CHECKING=False \
-    ANSIBLE_SSH_TIMEOUT=3 \
-    ANSIBLE_GATHERING=explicit \
-    ANSIBLE_SSH_ARGS='-C -o IdentityFile=/home/oneclick/.ssh/id_ed25519 -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519' \
-	ansible ${target_host:-all} \
-    -i /etc/one-click/fleet/inventory.yml \
-    -u oneclick --become \
-    -m shell -a "
-      echo '>>> Initializing virtualization target tracking paths.'
-      mkdir -p /etc/one-click/virtualization/images
-	  touch /etc/one-click/virtualization/.initialized
-      mkdir -p /var/lib/libvirt/images
-      chmod 755 /etc/one-click/virtualization/images
-      echo '>>> Syncing required system repository packages framework.'
-      if command -v apt-get &>/dev/null; then
-        apt-get update &>/dev/null && apt-get install -y qemu-kvm libvirt-daemon-system libvirt-clients bridge-utils virtinst iptables curl jq network-manager &>/dev/null
-      elif command -v dnf &>/dev/null; then
-        dnf install -y qemu-kvm libvirt libvirt-client virt-install bridge-utils iptables curl jq NetworkManager &>/dev/null
-        systemctl enable --now NetworkManager &>/dev/null
-      fi
-      systemctl start libvirtd &>/dev/null || true
-	  echo 'Creating table 200 Masquerade'
-	  ip rule add from 192.168.250.0/24 pref 25000 table main
-      ip rule add from 192.168.250.0/24 pref 25001 table 200
-	  ip -6 rule add from fd00:99aa::/64 pref 25000 table main
-      ip -6 rule add from fd00:99aa::/64 pref 25001 table 200
-      private_subnet="192.168.250.0/24"
-	  ipv6_private_subnet=fd00:99aa::/64
-      if ! iptables -t nat -C POSTROUTING -s \"$private_subnet\" ! -d \"$private_subnet\" -j MASQUERADE 2>/dev/null; then
-        if ! iptables -t nat -I POSTROUTING -s \"$private_subnet\" ! -d \"$private_subnet\" -j MASQUERADE 2>/dev/null; then
-          nft add table ip nat 2>/dev/null || true
-		  nft add table ipv6 nat 2>/dev/null || true
-          nft add chain ip nat POSTROUTING '{ type nat hook postrouting priority srcnat \; policy accept \; }' 2>/dev/null
-		  nft add chain ipv6 nat POSTROUTING '{ type nat hook postrouting priority srcnat \; policy accept \; }' 2>/dev/null
-          if ! nft list chain ip nat POSTROUTING | grep -q \"ip saddr $private_subnet ip daddr != $private_subnet masquerade\"; then
-            nft add rule ip nat POSTROUTING ip saddr \"$private_subnet\" ip daddr != \"$private_subnet\" masquerade 2>/dev/null
-			nft add rule ip6 nat POSTROUTING ip saddr \"$ipv6_private_subnet\" ip daddr != \"$ipv6_private_subnet\" masquerade 2>/dev/null
-          fi
-        fi
-      fi
-      echo '>>> Verifying KVM internal NAT network infrastructure switches.'
-      if ! virsh net-info oneclick-nat &>/dev/null; then
-        echo '>>> Compiling and defining missing default NAT network XML infrastructure.'
-        cat > /tmp/kvm_default_nat.xml <<EOF
-<network xmlns:dnsmasq='http://libvirt.org/schemas/network/dnsmasq/1.0' connections='3'>
-  <name>oneclick-nat</name>
-  <forward mode='nat'/>
-  <bridge name='ocbr0' stp='on' delay='0'/>
-  <dns>
-    <forwarder addr='1.1.1.1'/>
-    <forwarder addr='8.8.8.8'/>
-	<forwarder addr='2606:4700:4700::1111'/>
-    <forwarder addr='2001:4860:4860::8888'/>
-  </dns>
-  <ip address='192.168.250.1' netmask='255.255.255.0'>
-    <dhcp>
-      <range start='192.168.250.2' end='192.168.250.254'/>
-    </dhcp>
-  </ip>
-  <ip family='ipv6' address='fd00:99aa::1' prefix='64'>
-    <dhcp>
-      <range start='fd00:99aa::2' end='fd00:99aa::ffff'/>
-    </dhcp>
-  </ip>
-  <dnsmasq:options>
-    <dnsmasq:option value='port=0'/>
-	<dnsmasq:option value='dhcp-option=6,1.1.1.1,8.8.8.8'/>
-	<dnsmasq:option value='dhcp-option=option6:dns-server,[2606:4700:4700::1111],[2001:4860:4860::8888]'/>
-  </dnsmasq:options>
-</network>
-EOF
-
-        virsh net-define /tmp/kvm_default_nat.xml &>/dev/null
-        rm -f /tmp/kvm_default_nat.xml
-      fi
-      if ! virsh net-info oneclick-public &> /dev/null; then
-		cat > /tmp/kvm_public.xml <<EOF
-<network>
-  <name>oneclick-public</name>
-  <forward mode='bridge'/>
-  <bridge name='br0'/>
-</network>
-EOF
-        virsh net-define /tmp/kvm_public.xml &> /dev/null
-		rm -f /tmp/kvm_public.xml
-	  fi
-      if [ \"\$(virsh net-info oneclick-nat 2>/dev/null | grep -E '^Active:' | awk '{print \$2}')\" != \"yes\" ]; then
-        echo '>>> Activating default NAT hypervisor bridge (ocbr0).'
-        virsh net-start oneclick-nat &>/dev/null
-      fi
-	  if [ \"\$(virsh net-info oneclick-public 2>/dev/null | grep -E '^Active:' | awk '{print \$2}')\" != \"yes\" ]; then
-        echo '>>> Activating default PUBLIC hypervisor bridge (br0).'
-        virsh net-start oneclick-public &>/dev/null
-      fi
-      virsh net-autostart oneclick-nat &>/dev/null
-	  virsh net-autostart oneclick-public &>/dev/null
-      physical_nic=\$(ip route show default | awk '{print \$5}')
-	  if [[ -z \"\$physical_nic\" ]]; then
-	    physical_nic=\$(awk '{print \$5}' <(ip -6 r s default))
-	  fi
-      if [ -n \"\$physical_nic\" ] && [ ! -d \"/sys/class/net/br0\" ]; then
-        if nmcli dev status &>/dev/null; then
-          echo \">>> NetworkManager active: Re-wiring interface \$physical_nic to public bridge br0.\"
-          ip_addr=\$(ip -o -4 addr show dev \$physical_nic | awk '{print \$4}' | head -n 1)
-          gateway=\$(ip route show default | awk '{print \$3}')
-          nameservers=\$(grep -i nameserver /etc/resolv.conf | awk '{print \$2}' | tr '\n' ' ' | sed 's/ \$//')
-          old_conn=\$(nmcli -g GENERAL.CONNECTION device show \"\$physical_nic\" 2>/dev/null | head -n 1)
-          [ \"\$old_conn\" = \"--\" ] && old_conn=\"\"
-          if [ -z \"\$old_conn\" ]; then
-            echo \">>> Could not resolve the active NetworkManager profile for \$physical_nic. Bridge conversion aborted.\" >&2
-            exit 1
-          fi
-          nmcli connection add type bridge con-name br0 ifname br0 ip4 \"\$ip_addr\" gw4 \"\$gateway\" &>/dev/null
-          nmcli connection modify br0 ipv4.dns \"1.1.1.1 8.8.8.8\" ipv6.dns \"2606:4700:4700::1111 2001:4860:4860::8888\" &>/dev/null || nmcli connection modify br0 ipv4.dns \"\$nameservers\" &>/dev/null
-          nmcli connection modify br0 bridge.stp no bridge.forward-delay 0 &>/dev/null
-          nmcli connection add type ethernet con-name br0-slave ifname \"\$physical_nic\" master br0 &>/dev/null
-          nmcli connection up br0 &>/dev/null
-          nmcli connection up br0-slave &>/dev/null
-          sleep 10
-          if ping -c2 "\$gateway" >/dev/null 2>&1; then
-            nmcli connection delete "\$old_conn" &>/dev/null || true
-            echo '>>> Public Layer-2 bridge br0 online and routing successfully.'
-          else
-            nmcli connection down br0-slave &>/dev/null || true
-            nmcli connection down br0 &>/dev/null || true
-            nmcli connection delete br0-slave &>/dev/null || true
-            nmcli connection delete br0 &>/dev/null || true
-            nmcli connection up "\$old_conn" &>/dev/null || true
-            echo '>>> Bridge validation failed. Original profile restored.' >&2
-            exit 1
-          fi
-        elif command -v netplan &>/dev/null; then
-          netplan_file=\"/etc/netplan/50-cloud-init.yaml\"
-          [ ! -f \"\$netplan_file\" ] && netplan_file=\$(ls /etc/netplan/*.yaml | head -n 1)
-          if [ -f \"\$netplan_file\" ] && ! grep -q \"br0\" \"\$netplan_file\"; then
-            echo \">>> Netplan active: Writing configuration matrix definitions for br0.\"
-            cp \"\$netplan_file\" \"\${netplan_file}.bak\"
-            ip_addr=\$(ip -o -4 addr show dev \$physical_nic | awk '{print \$4}' | head -n 1)
-            gateway=\$(ip route show default | awk '{print \$3}')
-            nameservers=\$(grep -i nameserver /etc/resolv.conf | awk '{print \$2}' | tr '\n' ',' | sed 's/,\$//')
-            cat > \"\$netplan_file\" <<EOF
-network:
-  version: 2
-  ethernets:
-    \${physical_nic}:
-      dhcp4: false
-      dhcp6: false
-  bridges:
-    br0:
-      interfaces: [\${physical_nic}]
-      dhcp4: false
-      addresses: [\${ip_addr}]
-      routes:
-        - to: default
-          via: \${gateway}
-      nameservers:
-        addresses: [\${nameservers}]
-      parameters:
-        stp: false
-        forward-delay: 0
-EOF
-            netplan apply &>/dev/null
-            echo '>>> Netplan profile applied: Public bridge br0 activated.'
-          fi
-        fi
-      fi
-      echo '>>> Enabling and initializing background hypervisor libvirtd engines.'
-      sysctl -w net.ipv4.ip_forward=1 &>/dev/null
-      if [ -d \"/etc/sysctl.d\" ]; then
-        echo \"net.ipv4.ip_forward=1\" > /etc/sysctl.d/99-oneclick-virtualization.conf
-      else
-        echo \"net.ipv4.ip_forward=1\" >> /etc/sysctl.conf
-      fi
-      systemctl enable --now libvirtd 2>/dev/null
-      modprobe kvm
-      modprobe kvm_intel 2>/dev/null || modprobe kvm_amd 2>/dev/null || modprobe kvm-intel 2>/dev/null || modprobe kvm-amd 2>/dev/null
-      echo '>>> Virtualization system environment configured.'
-    executable=/bin/bash" 2> /dev/null | sed -E '
-    /changed=/d;
-    /SUCCESS/d;
-    s/^([a-zA-Z0-9.-]+)[[:space:]]*\|[[:space:]]*CHANGED[[:space:]]*\|.*rc=0[[:space:]]*>>/[\1]/g;
-    s/>>>[[:space:]]*/  -> /g;
-  '
-  set -e
-  success "Hypervisor nodes successfully provisioned and directory structures created."
-}
-write_peer_vps_vg_allocation() {
-  rm -f "$storage_script"
-  mkdir -p "$(dirname "$storage_script")"
-  cat > "$storage_script" << 'EOF'
-#!/usr/bin/env bash
-# Written by Chike Egbuna for One-Click Panel
-set -e
-info() { echo -e "\e[34m[INFO]\e[0m $1"; }
-warn() { echo -e "\e[33m[WARN]\e[0m $1"; }
-error() { echo -e "\e[31m[ERROR]\e[0m $1" >&2; }
-success() { echo -e "\e[32m[SUCCESS]\e[0m $1"; }
-disk_size="$1"
-storage_dir="$3"
-vm_name="$2"
-VG_ALLOC="$4"
-ALLOC_THRESHOLD="${5:-5120}"
-vg_name=one_click_vg
-if [ -z "$storage_dir" ]; then
-  storage_dir="/etc/one-click/virtualization/images/fleet_storage.img"
-fi
-thin_pool="one_click_pool"
-loop_file="${storage_dir}/fleet_storage.img"
-vm_lv_name="lv_${vm_name}"
-if ! command -v pvcreate &>/dev/null || ! command -v vgcreate &>/dev/null; then
-  info "Installing LVM infrastructure dependencies on host node."
-  if command -v apt-get &> /dev/null; then
-    apt-get update -y &> /dev/null
-    apt-get upgrade -y &> /dev/null
-    apt-get -y install lvm2 &> /dev/null
-  else
-    dnf -y install lvm2 &> /dev/null || yum -y install lvm2 &> /dev/null
-  fi
-fi
-mkdir -p "$storage_dir"
-if ! vgdisplay "$vg_name" &>/dev/null; then
-  warn "Volume Group '$vg_name' not detected. Initiating ${VG_ALLOC}% Host Allocation Engine."
-  target_drive=""
-  drive_count=$(lsblk -dn -o NAME,TYPE | grep -E "disk|nvme|virtblk" | wc -l)
-  primary_drive=$(lsblk -dn -o NAME,TYPE | grep -E "disk|nvme|virtblk" | head -n 1 | awk '{print $1}')
-  if [ -z "$primary_drive" ] || [ "$primary_drive" = "null" ]; then
-    primary_drive=$(lsblk -no PKNAME $(findmnt -vno SOURCE /) | head -n 1)
-  fi
-  if [ "$drive_count" -gt 1 ]; then
-    secondary_drive=$(lsblk -dn -o NAME,TYPE | grep -E "disk|nvme|virtblk" | sed -n '2p' | awk '{print $1}')
-    target_drive="/dev/${secondary_drive}"
-    if mount | grep -q "$target_drive"; then
-      mount_point=$(mount | grep "$target_drive" | awk '{print $3}' | head -n 1)
-      loop_file="${mount_point}/fleet_storage.img"
-    fi
-  else
-    target_drive="/dev/${primary_drive}"
-  fi
-  target_dir_path=$(dirname "$loop_file")
-  free_kb=$(df -k "$target_dir_path" | awk 'NR==2 {print $4}')
-  alloc_mb=$(( (free_kb * 60) / 100 / 1024 ))
-  if [ "$alloc_mb" -lt "$ALLOC_THRESHOLD" ]; then
-    error "Less than 5GB of RAM available. Aborting LVM provisioning."
-    return 1
-  fi
-  if [ ! -f "$loop_file" ]; then
-    info "Allocating ${alloc_mb}MB storage pool."
-    if ! fallocate -l "${alloc_mb}M" "$loop_file"; then
-      error "Failed allocate container space."
-      exit 1
-    fi
-  fi
-  target_loop=$(losetup -j "$loop_file" | awk -F: '{print $1}' | head -n 1)
-  if [ -z "$target_loop" ]; then
-    target_loop=$(losetup -f)
-    if ! losetup "$target_loop" "$loop_file"; then
-      error "Failed to attach loop controller."
-      rm -f "$loop_file"
-      exit 1
-    fi
-  fi
-  pvscan --cache "$target_loop" &>/dev/null || true
-  if ! vgdisplay "$vg_name" &>/dev/null; then
-    pvcreate "$target_loop" -y &>/dev/null
-    if vgcreate "$vg_name" "$target_loop" -y &>/dev/null; then
-      info "Spawning underlying thin pool at ${VG_ALLOC}% VG capacity."
-      lvcreate -l ${VG_ALLOC}%VG --thinpool "$thin_pool" "$vg_name" -y &>/dev/null
-    else
-      error "Unable to initialize LVM volume group mappings."
-      exit 1
-    fi
-  fi
-  if [ -f /etc/lvm/lvm.conf ]; then
-    sed -i 's/^[[:space:]]*#*[[:space:]]*thin_pool_autoextend_threshold[[:space:]]*=.*/    thin_pool_autoextend_threshold = 80/' /etc/lvm/lvm.conf 2>/dev/null || true
-    sed -i 's/^[[:space:]]*#*[[:space:]]*thin_pool_autoextend_percent[[:space:]]*=.*/    thin_pool_autoextend_percent = 20/' /etc/lvm/lvm.conf 2>/dev/null || true
-    systemctl enable --now lvm2-monitor 2>/dev/null || true
-    vgchange --monitor y "$vg_name" &>/dev/null || true
-  fi
-  if [ -f /etc/rc.local ] && ! grep -q "$loop_file" /etc/rc.local; then
-    sed -i -e '$i \losetup -f '"$loop_file"' \&\& vgchange -ay '"$vg_name"'\n' /etc/rc.local
-  elif [ ! -f /etc/rc.local ]; then
-    echo -e "#!/bin/sh -e\nlosetup -f ${loop_file} && vgchange -ay ${vg_name}\nexit 0" > /etc/rc.local
-    chmod +x /etc/rc.local
-  fi
-fi
-if ! lvdisplay "${vg_name}/${vm_lv_name}" &>/dev/null; then
-  if [ -z "$vm_name" ]; then
-    error "Deployment Error: A unique VM Name must be passed to provision an independent thin block device."
-    exit 1
-  fi
-  info "Allocating dedicated target block device for ${vm_name} (${disk_size})."
-  if sudo lvcreate -V "$disk_size" --thin -n "$vm_lv_name" "${vg_name}/${thin_pool}" -y &>/dev/null; then
-    success "Successfully provisioned block path: /dev/${vg_name}/${vm_lv_name}"
-  else
-    error "Failed to allocate thin volume space for ${vm_name}."
-    exit 1
-  fi
-else
-  info "Target block device /dev/${vg_name}/${vm_lv_name} already exists."
-fi
-rm -f "$0"
-EOF
-  chmod +x "$storage_script"
-}
-vps_vg_allocation() {
-  local disk_size="$1"
-  local vm_name="$2"
-  local vg_name="one_click_vg"
-  local thin_pool="one_click_pool"
-  local storage_dir="$IMG_STORAGE_PATH"
-  local loop_file="${storage_dir}/fleet_storage.img"
-  if ! command -v pvcreate &>/dev/null || ! command -v vgcreate &>/dev/null || ! command -v parted &>/dev/null; then
-    info "Installing LVM dependencies."
-    install_dep "lvm2" "type lvm2" "lvm2" "$pkg_mgr"
-    install_dep "parted" "type parted" "parted" "$pkg_mgr"
-  fi
-  mkdir -p "$storage_dir"
-  if ! vgdisplay "$vg_name" &>/dev/null; then
-    warn "Volume Group '$vg_name' not detected. Initiating ${VG_ALLOC}% Host Allocation Engine."
-    local target_drive=""
-    local drive_count
-    drive_count=$(lsblk -dn -o NAME,TYPE | grep -E "disk|nvme|virtblk" | wc -l)
-    local primary_drive
-    primary_drive=$(lsblk -dn -o NAME,TYPE | grep -E "disk|nvme|virtblk" | head -n 1 | awk '{print $1}')
-    if [ -z "$primary_drive" ] || [ "$primary_drive" = "null" ]; then
-      primary_drive=$(lsblk -no PKNAME $(findmnt -vno SOURCE /) | head -n 1)
-    fi
-    if [ "$drive_count" -gt 1 ]; then
-      local secondary_drive
-      secondary_drive=$(lsblk -dn -o NAME,TYPE | grep -E "disk|nvme|virtblk" | sed -n '2p' | awk '{print $1}')
-      target_drive="/dev/${secondary_drive}"
-      if mount | grep -q "$target_drive"; then
-        local mount_point
-        mount_point=$(mount | grep "$target_drive" | awk '{print $3}' | head -n 1)
-        loop_file="${mount_point}/fleet_storage.img"
-      fi
-    else
-      target_drive="/dev/${primary_drive}"
-    fi
-    local target_dir_path
-    target_dir_path=$(dirname "$loop_file")
-    local free_kb
-    free_kb=$(df -k "$target_dir_path" | awk 'NR==2 {print $4}')
-    local alloc_mb
-    alloc_mb=$(( (free_kb * 92) / 100 / 1024 ))
-    if [ ! -f "$loop_file" ]; then
-      info "Allocating ${alloc_mb}MB storage pool."
-      if ! fallocate -l "${alloc_mb}M" "$loop_file"; then
-        error "Failed to pre-allocate container space."
-        return 1
-      fi
-    fi
-    local target_loop
-    target_loop=$(losetup -j "$loop_file" | awk -F: '{print $1}' | head -n 1)
-    if [ -z "$target_loop" ]; then
-      target_loop=$(losetup -f)
-      if ! losetup "$target_loop" "$loop_file"; then
-        error "Failed to attach loop controller."
-        rm -f "$loop_file"
-        return 1
-      fi
-    fi
-    pvscan --cache "$target_loop"
-    if ! vgdisplay "$vg_name" &>/dev/null; then
-      pvcreate "$target_loop" -y &>/dev/null
-      if vgcreate "$vg_name" "$target_loop" -y &>/dev/null; then
-        info "Spawning underlying thin pool at ${VG_ALLOC}% VG capacity."
-        lvcreate -l ${VG_ALLOC}%VG --thinpool "$thin_pool" "$vg_name" -y &>/dev/null
-      else
-        error "Unable to initialize LVM volume group mappings."
-        return 1
-      fi
-    fi
-    if [ -f /etc/lvm/lvm.conf ]; then
-      sed -i 's/^[[:space:]]*#*[[:space:]]*thin_pool_autoextend_threshold[[:space:]]*=.*/    thin_pool_autoextend_threshold = 80/' /etc/lvm/lvm.conf 2>/dev/null || true
-      sed -i 's/^[[:space:]]*#*[[:space:]]*thin_pool_autoextend_percent[[:space:]]*=.*/    thin_pool_autoextend_percent = 20/' /etc/lvm/lvm.conf 2>/dev/null || true
-      systemctl enable --now lvm2-monitor 2>/dev/null || true
-      vgchange --monitor y "$vg_name" &>/dev/null || true
-    fi
-    if [ -f /etc/rc.local ] && ! grep -q "$loop_file" /etc/rc.local; then
-      sed -i -e '$i \losetup -f '"$loop_file"' \&\& vgchange -ay '"$vg_name"'\n' /etc/rc.local
-    elif [ ! -f /etc/rc.local ]; then
-      echo -e "#!/bin/sh -e\nlosetup -f ${loop_file} && vgchange -ay ${vg_name}\nexit 0" > /etc/rc.local
-      chmod +x /etc/rc.local
-    fi
-  fi
-  if [ -z "$vm_name" ]; then
-    error "Deployment Error: A unique VM Name must be passed to provision an independent thin block device."
-    return 1
-  fi
-  local vm_lv_name="lv_${vm_name}"
-  if ! lvdisplay "${vg_name}/${vm_lv_name}" &>/dev/null; then
-    info "Allocating dedicated target block device for ${vm_name} (${disk_size})."
-    if lvcreate -V "$disk_size" --thin -n "$vm_lv_name" "${vg_name}/${thin_pool}" -y &>/dev/null; then
-      success "Successfully provisioned block path: /dev/${vg_name}/${vm_lv_name}"
-    else
-      error "Failed to allocate thin volume space for ${vm_name}."
-      return 1
-    fi
-  else
-    info "Target block device /dev/${vg_name}/${vm_lv_name} already exists."
-  fi
-}
+  }
+)
 # ==== One-Click Fleet To Fleet VPS Migration Engine ====
 fleet_vps_migrate() {
   local dest_host="${1:-}" target_vm="${2:-}"
@@ -6193,9 +5538,13 @@ fleet_vps_migrate() {
     error "Another Fleet VPS migration is already running."
     return 1
   }
-  local source_host vps_ip
-  source_host="$(jq -r --arg vm "$target_vm" '.[] | select(.name == $vm) | .host // empty' "$inventory_json" 2>/dev/null | head -1)"
-  vps_ip="$(jq -r --arg vm "$target_vm" '.[] | select(.name == $vm) | .cluster_private_ip // empty' "$inventory_json" 2>/dev/null | head -1)"
+  local source_host vps_ip binding
+  binding=$(jq -ce --arg vm "$target_vm" '[.[] | select(.name == $vm)] | if length == 1 then .[0] else empty end' "$inventory_json") || {
+    error "Expected a unique inventory record for VM '$target_vm'."
+    return 1
+  }
+  source_host=$(jq -r '.host // empty' <<<"$binding") || return 1
+  vps_ip=$(jq -r '.cluster_private_ip // empty' <<<"$binding") || return 1
   [[ -n "$source_host" ]] || {
     error "Target VM '$target_vm' could not be resolved to a valid source hypervisor."
     return 1
@@ -6345,11 +5694,12 @@ ONECLICK_SOURCE_BYTES
     source_autostart="enable"
   fi
   local migration_id workspace state_file stage_dir
-  migration_id="$(date +%Y%m%d%H%M%S)-$(printf '%s' "$target_vm-$source_host-$dest_host" | sha256sum | cut -c1-8)"
+  migration_id="$(date +%Y%m%d%H%M%S%N)-$(printf '%s' "$target_vm-$source_host-$dest_host" | sha256sum | cut -c1-8)"
   workspace="${migration_root}/${migration_id}"
   state_file="${workspace}/state.json"
   stage_dir="/var/lib/libvirt/images/.one-click-migrate-${migration_id}"
-  install -d -m 700 "$workspace" || return 1
+  install -d -m 700 "$migration_root" || return 1
+  mkdir -m 700 -- "$workspace" || return 1
   jq -n \
     --arg id "$migration_id" \
     --arg vm "$target_vm" \
@@ -6367,35 +5717,56 @@ ONECLICK_SOURCE_BYTES
   chmod 600 "$state_file"
   printf '%s\n' "$xml_blueprint" > "${workspace}/source.xml"
   chmod 600 "${workspace}/source.xml"
-  local rollback_needed=1
+  local activation_attempted=0 source_stopped=0 autostart_changed=0
   rollback_fleet_migration() {
+    local result=failed dest_safe=1
     warn "Rolling back incomplete Fleet VPS migration."
-    "${dest_ssh[@]}" "sudo -n bash -s -- '$target_vm' '$asset_b64' '$stage_dir'" <<'ONECLICK_DEST_ROLLBACK' >/dev/null 2>&1 || true
-set +e
+    if ! "${dest_ssh[@]}" "sudo -n bash -s -- '$target_vm' '$asset_b64' '$stage_dir'" <<'ONECLICK_DEST_ROLLBACK' >/dev/null 2>&1
+set -eu
 vm="$1"
-manifest_b64="$2"
 stage="$3"
-if virsh dominfo "$vm" >/dev/null 2>&1; then
-  virsh destroy "$vm" >/dev/null 2>&1 || true
-  virsh undefine "$vm" --nvram >/dev/null 2>&1 || virsh undefine "$vm" >/dev/null 2>&1 || true
+if [[ -f "$stage/defined" ]]; then
+  [[ "$(virsh domuuid "$vm")" == "$(cat "$stage/defined")" ]] || exit 1
+  if [[ "$(virsh domstate "$vm")" != 'shut off' ]]; then virsh destroy "$vm"; fi
+  virsh undefine "$vm" --keep-nvram || virsh undefine "$vm"
+elif [[ -f "$stage/defining" ]]; then
+  domains=$(virsh list --all --name) || exit 1
+  if grep -Fxq -- "$vm" <<<"$domains"; then exit 1; fi
 fi
-while IFS='|' read -r kind path; do
-  [[ -n "$path" ]] || continue
-  rm -f -- "$path"
-done < <(printf '%s' "$manifest_b64" | base64 -d)
+if [[ -f "$stage/published" ]]; then
+  while IFS= read -r path; do
+    [[ -n "$path" ]] || continue
+    rm -f -- "$path"
+  done <"$stage/published"
+fi
 rm -rf -- "$stage"
 ONECLICK_DEST_ROLLBACK
-    if [[ "$source_autostart" == "enable" ]]; then
-      "${source_ssh[@]}" "sudo -n virsh autostart '$target_vm'" >/dev/null 2>&1 || true
+    then
+      result=rollback_failed
+      (( activation_attempted == 0 )) || dest_safe=0
+      error "Destination cleanup incomplete. Inspect $dest_host and $stage_dir before restarting any VM."
     fi
-    if [[ "$source_was_running" -eq 1 ]]; then
-      "${source_ssh[@]}" "sudo -n virsh start '$target_vm'" >/dev/null 2>&1 || true
+    if (( dest_safe )); then
+      if (( autostart_changed )) && [[ "$source_autostart" == enable ]]; then
+        "${source_ssh[@]}" "sudo -n virsh autostart '$target_vm'" >/dev/null 2>&1 || {
+          result=rollback_failed
+          error "Could not restore autostart for '$target_vm' on $source_host."
+        }
+      fi
+      if (( source_stopped )); then
+        if ! "${source_ssh[@]}" "sudo -n virsh start '$target_vm'" >/dev/null 2>&1 ||
+          [[ "$("${source_ssh[@]}" "sudo -n virsh domstate '$target_vm'" 2>/dev/null)" != running ]]; then
+          result=rollback_failed
+          error "Could not confirm source VM restart. Inspect '$target_vm' on $source_host."
+        fi
+      fi
+    else
+      error "Source kept stopped to avoid running two instances. Verify the destination first."
     fi
-    jq --arg failed "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" '.status="failed" | .failed_at=$failed' "$state_file" > "${state_file}.tmp" 2>/dev/null &&
-      mv -f "${state_file}.tmp" "$state_file" || true
+    jq --arg failed "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" --arg result "$result" '.status=$result | .failed_at=$failed' "$state_file" > "${state_file}.tmp" 2>/dev/null &&
+      mv -f "${state_file}.tmp" "$state_file" || warn "Could not save migration failure status."
   }
-  "${dest_ssh[@]}" "sudo -n install -d -m 700 '$stage_dir'" || {
-    rollback_fleet_migration
+  "${dest_ssh[@]}" "sudo -n mkdir -m 700 -- '$stage_dir'" || {
     error "Unable to create destination staging area."
     return 1
   }
@@ -6418,8 +5789,14 @@ ONECLICK_DEST_ROLLBACK
       error "Source VM did not shut down within 120 seconds."
       return 1
     }
+    source_stopped=1
   fi
-  "${source_ssh[@]}" "sudo -n virsh autostart '$target_vm' --disable" >/dev/null 2>&1 || true
+  autostart_changed=1
+  "${source_ssh[@]}" "sudo -n virsh autostart '$target_vm' --disable" >/dev/null 2>&1 || {
+    rollback_fleet_migration
+    error "Could not disable autostart on the source. Migration cancelled."
+    return 1
+  }
   jq --arg stopped "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" '.status="source_stopped" | .source_stopped_at=$stopped' "$state_file" > "${state_file}.tmp" &&
     mv -f "${state_file}.tmp" "$state_file"
   info "Replicating VM storage from $source_host ($source_ip) to $dest_host ($dest_ip)."
@@ -6446,7 +5823,7 @@ exit "$success"
 ONECLICK_FLEET_TRANSFER
   then
     rollback_fleet_migration
-    error "VM storage transfer failed. Source VM was retained and restored."
+    error "VM storage transfer failed. See rollback status in $state_file."
     return 1
   fi
   info "Validating staged storage sizes before activation."
@@ -6466,6 +5843,7 @@ ONECLICK_FLEET_TRANSFER
     return 1
   fi
   local xml_b64
+  activation_attempted=1
   xml_b64="$(printf '%s' "$xml_blueprint" | base64 -w0)"
   if ! "${dest_ssh[@]}" "sudo -n bash -s -- '$target_vm' '$stage_dir' '$asset_b64' '$xml_b64' '$source_autostart' '$source_was_running'" <<'ONECLICK_DEST_ACTIVATE'
 set -e
@@ -6493,7 +5871,9 @@ while IFS='|' read -r kind path; do
   [[ -e "$staged" ]]
   [[ ! -e "$path" ]]
   mkdir -p "$(dirname "$path")"
-  mv -- "$staged" "$path"
+  mv -nT -- "$staged" "$path"
+  [[ ! -e "$staged" ]] || exit 1
+  printf '%s\n' "$path" >> "$stage/published"
   case "$kind" in
     disk|nvram)
       chown "$qemu_user:$qemu_group" "$path" 2>/dev/null || true
@@ -6511,7 +5891,11 @@ if command -v restorecon >/dev/null 2>&1; then
     restorecon -F "$path" >/dev/null 2>&1 || true
   done < <(printf '%s' "$manifest_b64" | base64 -d)
 fi
+if virsh dominfo "$vm" >/dev/null 2>&1; then exit 1; fi
+touch "$stage/defining"
 virsh define "$xml_file" >/dev/null
+virsh domuuid "$vm" >"$stage/defined"
+test -s "$stage/defined"
 if [[ "$source_autostart" == "enable" ]]; then
   virsh autostart "$vm" >/dev/null
 else
@@ -6527,7 +5911,7 @@ fi
 ONECLICK_DEST_ACTIVATE
   then
     rollback_fleet_migration
-    error "Destination VM activation failed. Source VM was retained and restored."
+    error "Destination VM activation failed. See rollback status in $state_file."
     return 1
   fi
   jq --arg activated "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" '.status="destination_active" | .destination_activated_at=$activated' "$state_file" > "${state_file}.tmp" &&
@@ -6544,7 +5928,7 @@ ONECLICK_DEST_ACTIVATE
     done
     if [[ "$guest_ready" -ne 1 ]]; then
       rollback_fleet_migration
-      error "Destination VM started, but Fleet-key guest validation failed. Source VM was restored."
+      error "Destination VM started, but Fleet-key guest validation failed. See rollback status in $state_file."
       return 1
     fi
     success "Destination VM passed Fleet-key guest validation."
@@ -6554,7 +5938,9 @@ ONECLICK_DEST_ACTIVATE
   fi
   info "Updating virtualization inventory only after destination validation."
   local inventory_tmp="${inventory_json}.tmp.${migration_id}"
-  if ! jq --arg vm "$target_vm" --arg new_host "$dest_host" --arg new_ip "$dest_ip" 'map(if .name == $vm then .host = $new_host | .host_ip = $new_ip else . end)' "$inventory_json" > "$inventory_tmp"; then
+  if ! jq --arg vm "$target_vm" --arg new_host "$dest_host" --arg new_ip "$dest_ip" --argjson original "$binding" '
+    if [.[] | select(.name == $vm)] != [$original] then error("VM inventory changed during migration")
+    else map(if .name == $vm then .host = $new_host | .host_ip = $new_ip else . end) end' "$inventory_json" > "$inventory_tmp"; then
     rm -f "$inventory_tmp"
     rollback_fleet_migration
     error "Failed to build updated virtualization inventory."
@@ -6567,7 +5953,6 @@ ONECLICK_DEST_ACTIVATE
     error "Failed to commit updated virtualization inventory."
     return 1
   fi
-  rollback_needed=0
   "${dest_ssh[@]}" "sudo -n rm -rf '$stage_dir'" >/dev/null 2>&1 || warn "Migration succeeded, but destination staging cleanup was incomplete."
   jq --arg completed "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" '.status="complete" | .completed_at=$completed | .source_retained=true' "$state_file" > "${state_file}.tmp" &&
     mv -f "${state_file}.tmp" "$state_file"
@@ -6772,6 +6157,9 @@ PY
   success "VPS clone $clone_name provisioned; $source_name remains shut down and unchanged."
 )
 # ==== Import/Export A External VPS In/Out of Fleet Management ====
+fleet_valid_port() {
+  [[ "${1:-}" =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 ))
+}
 fleet_vps_external_migration() {
   local mode="${1:-}"
   local selected_vm="${2:-}"
@@ -6838,10 +6226,11 @@ fleet_vps_external_migration() {
     read -rp "${cyan}[USER]${reset} Existing/source SSH port [22]: " source_port
     source_port="${source_port:-22}"
     source_user="$migration_user"
-    [[ -n "$source_host" && "$source_port" =~ ^[0-9]+$ ]] || {
+    [[ -n "$source_host" ]] && fleet_valid_port "$source_port" || {
       error "A valid source address and SSH port are required."
       return 1
     }
+    source_port=$((10#$source_port))
     printf '%s\n' \
       "" \
       "${blue}[INFO] ${green}On the OLD/SOURCE VPS, copy and paste this entire block:${reset}" \
@@ -7103,7 +6492,7 @@ fleet_vps_external_migration() {
     esac
     build_host="$(jq -r '.destination.management_host // empty' "$state_file")"
     build_port="$(jq -r '.destination.management_port // 22' "$state_file")"
-    [[ -n "$build_host" && "$build_port" =~ ^[0-9]+$ ]] || {
+    [[ -n "$build_host" ]] && fleet_valid_port "$build_port" || {
       error "Create reported success but did not return a usable replacement endpoint."
       return 1
     }
@@ -7400,7 +6789,7 @@ ONECLICK_REMOVE_BOOTSTRAP
   pull_host="${pull_host:-$default_pull}"
   read -rp "${cyan}[USER]${reset} Fleet source SSH port reachable FROM the replacement [$source_mgmt_port]: " pull_port
   pull_port="${pull_port:-$source_mgmt_port}"
-  [[ -n "$pull_host" && "$pull_port" =~ ^[0-9]+$ ]] || {
+  [[ -n "$pull_host" ]] && fleet_valid_port "$pull_port" || {
     error "A source address/port reachable from the replacement is required."
     return 1
   }
@@ -7416,7 +6805,7 @@ ONECLICK_REMOVE_BOOTSTRAP
   read -rp "${cyan}[USER]${reset} External replacement SSH port [22]: " destination_port
   destination_port="${destination_port:-22}"
   destination_user="$migration_user"
-  [[ -n "$destination_host" && "$destination_port" =~ ^[0-9]+$ ]] || {
+  [[ -n "$destination_host" ]] && fleet_valid_port "$destination_port" || {
     error "A valid replacement address and SSH port are required."
     return 1
   }
@@ -8389,7 +7778,7 @@ fleet_vps_external_transfer() {
     local recovery_hypervisor recovery_ip
     recovery_hypervisor="$(jq -r '.destination.recovery_hypervisor // .destination.target_host // empty' "$state_file")"
     recovery_ip="$(jq -r '.destination.recovery_ip // empty' "$state_file")"
-    [[ -n "$destination_host" && "$destination_port" =~ ^[0-9]+$ ]] || {
+    [[ -n "$destination_host" ]] && fleet_valid_port "$destination_port" || {
       error "Migration refused: the create handoff did not include the replacement Fleet endpoint."
       return 1
     }
@@ -9188,7 +8577,7 @@ ONECLICK_MIGRATION_HELPER
   success "Whole-VPS migration completed successfully."
 }
 # ==== Fleet VPS Snapshot ====
-fleet_vps_snapshot() {
+fleet_vps_snapshot() (
   local action="" target_vm="" snap_name=""
   local inventory_json="/etc/one-click/virtualization/inventory.json"
   local inventory_file="/etc/one-click/fleet/inventory.yml"
@@ -9205,9 +8594,13 @@ fleet_vps_snapshot() {
     error "Usage: one-click --vps snapshot --action <create|restore|delete> --target <vm_name> --name <snapshot_name>"
     return 1
   fi
+  [[ "$target_vm" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$snap_name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
+  umask 077
+  exec 8>"${ledger_json}.lock" || return 1
+  flock -x 8 || return 1
   if [[ ! -f "$ledger_json" ]]; then
     echo "[]" > "$ledger_json"
-    chmod 644 "$ledger_json"
+    chmod 600 "$ledger_json" || return 1
   fi
   local target_host
   target_host=$(jq -r ".[] | select(.name == \"$target_vm\") | .host" "$inventory_json" 2>/dev/null | head -1)
@@ -9215,7 +8608,9 @@ fleet_vps_snapshot() {
     error "Target VM '$target_vm' not found in active asset ledger."
     return 1
   fi
-  local virsh_cmd=""
+  [[ "$target_host" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$target_host" != all ]] || return 1
+  jq -e 'type=="array"' "$ledger_json" >/dev/null || return 1
+  local virsh_cmd="" stat_error stat_success
   case "$action" in
     create)
       info "Capturing live disk snapshot state of '$target_vm' on [$target_host]."
@@ -9225,7 +8620,7 @@ fleet_vps_snapshot() {
       ;;
     restore)
       warn "Reverting '$target_vm' to snapshot '$snap_name'. The VM will be restarted."
-      virsh_cmd="virsh destroy $target_vm 2>/dev/null || true; virsh snapshot-revert --domain $target_vm --snapshotname \"$snap_name\" --current && virsh start $target_vm"
+      virsh_cmd="virsh snapshot-revert --domain $target_vm --snapshotname $snap_name --running"
 	  stat_error="Restoration of snapshot $snap_name has failed on [$target_host]. Please review the logs on $target_host"
 	  stat_success="The snapshot $snap_name has successfully been restored on [$target_host]"
       ;;
@@ -9240,6 +8635,7 @@ fleet_vps_snapshot() {
       return 1
       ;;
   esac
+  virsh_cmd="exec 8>/run/lock/one-click-vps-backup-${target_vm}.lock; flock -n 8 || exit 1; $virsh_cmd"
   if ANSIBLE_HOST_KEY_CHECKING=False \
     ANSIBLE_SSH_TIMEOUT=3 \
     ANSIBLE_GATHERING=explicit \
@@ -9247,18 +8643,24 @@ fleet_vps_snapshot() {
 	ansible "$target_host" \
     -i "$inventory_file" \
     -u oneclick --become \
-    -m shell -a "$virsh_cmd" </dev/null 2> /dev/null; then
-	local timestamp
+    -m shell -a "$virsh_cmd" </dev/null; then
+    local timestamp tmp
     timestamp=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-    if [[ "$action" == "create" ]]; then
-      jq ". += [{ \"name\": \"$snap_name\", \"vm\": \"$target_vm\", \"host\": \"$target_host\", \"created_at\": \"$timestamp\" }]" "$ledger_json" > "${ledger_json}.tmp" && mv "${ledger_json}.tmp" "$ledger_json"
-    elif [[ "$action" == "delete" ]]; then
-      jq "del(.[] | select(.name == \"$snap_name\" and .vm == \"$target_vm\"))" "$ledger_json" > "${ledger_json}.tmp" && mv "${ledger_json}.tmp" "$ledger_json"
+    if [[ "$action" == "create" || "$action" == "delete" ]]; then
+      tmp=$(mktemp "${ledger_json}.XXXXXXXX") || return 1
+      trap 'rm -f -- "$tmp"' EXIT
+      jq --arg vm "$target_vm" --arg snap "$snap_name" --arg stamp "$timestamp" --arg host "$target_host" --arg action "$action" '
+        map(select(.name != $snap or .vm != $vm)) |
+        if $action=="create" then .+[{name:$snap,vm:$vm,host:$host,created_at:$stamp}] else . end' \
+        "$ledger_json" > "$tmp" && mv -f -- "$tmp" "$ledger_json" || {
+          error "Snapshot command completed but the ledger could not be updated."
+          return 1
+        }
     fi
   else
     error "$stat_error"
     return 1
-  fi | sed -Eun "s/changed/${orange}&/I;s/failed/${red}&/I;N;s/([^|]*) \| ([^|]*) .*\n(.*)/[\2] \1 ${blue}=> ${magenta}\3${reset}/p;"
+  fi
   printf "$(tput setaf 152)[SNAP]${reset} %s\n" \
 	"${green}┌──────────────────────────────────────────────────────────┐${reset}" \
     "  ${blue}Operation:${reset}     Snapshot ${action^^}" \
@@ -9267,7 +8669,7 @@ fleet_vps_snapshot() {
     "  ${blue}Host Node:${reset}     $target_host" \
     "${green}└──────────────────────────────────────────────────────────┘${reset}"
   success "$stat_success"
-}
+)
 # ==== VPS Backup ====
 # Bash-only drop-in replacement for fleet_vps_backup()
 fleet_vps_backup() {
@@ -9357,14 +8759,14 @@ fleet_vps_backup() {
       error "Backup '$backup_name' is not uniquely registered for '$target_vm'."
       return 1
     }
-    if [[ "$existing_format" != 'oc-lvm-thin-v1' ]]; then
-      error "Legacy/shared-volume backups cannot be restored or deleted by the thin-LV backup workflow."
+    if [[ "$existing_format" != 'oc-lvm-thin-v1' && "$existing_format" != 'oc-qcow2-v1' ]]; then
+      error "Unsupported legacy or shared-volume backup format."
       return 1
     fi
   fi
   if [[ "$action" == restore ]]; then
     warn "Restoring '$backup_name' replaces the disk of '$target_vm' on [$target_host]."
-    warn "Only restoration may gracefully stop the VM; the existing LV is kept for rollback."
+    warn "Only restoration may gracefully stop the VM; the original disk is kept for rollback."
     if [[ ! -t 0 ]]; then
       error "Interactive confirmation is required to restore a VPS."
       return 1
@@ -9378,11 +8780,25 @@ fleet_vps_backup() {
     esac
   fi
   local remote_host_dir="${remote_backup_base}/${target_vm}"
-  local disk_archive="${remote_host_dir}/${target_vm}_${backup_name}.lvm.gz"
+  if [[ "$action" == create ]]; then
+    local disk_listing
+    disk_listing=$(ssh -T -i "$private_key" -p "$inventory_port" -o ConnectTimeout=10 \
+      -o BatchMode=yes -o StrictHostKeyChecking=accept-new "${inventory_user}@${target_ip}" \
+      "sudo -n virsh domblklist '$target_vm' --details") || return 1
+    case "$(awk '$2=="disk" {print $1}' <<< "$disk_listing")" in
+      file) existing_format=oc-qcow2-v1 ;;
+      block) existing_format=oc-lvm-thin-v1 ;;
+      *) error "Expected one supported VM disk."; return 1 ;;
+    esac
+  fi
+  disk_archive="${remote_host_dir}/${target_vm}_${backup_name}.lvm.gz"
+  if [[ "$existing_format" == oc-qcow2-v1 ]]; then
+    disk_archive="${remote_host_dir}/${target_vm}_${backup_name}.qcow2"
+  fi
   case "$action" in
     create)
       info "Initiating backup for $target_vm on [$target_host]."
-      info "Capturing live LVM snapshot, then compressing backup $backup_name."
+      info "Capturing and verifying the guest disk ($existing_format)."
       ;;
     restore)
       warn "Restoring '$backup_name'."
@@ -9395,10 +8811,11 @@ fleet_vps_backup() {
   ssh -T -i "$private_key" -p "$inventory_port" \
     -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
     "${inventory_user}@${target_ip}" \
-    "sudo -n bash -s -- '$action' '$target_vm' '$backup_name' '$allow_restore'" <<'REMOTE_VPS_LIVE_BACKUP'
+    "sudo -n bash -s -- '$action' '$target_vm' '$backup_name' '$allow_restore' '$existing_format'" <<'REMOTE_VPS_LIVE_BACKUP'
 set -Eeuo pipefail
 umask 077
 operation=${1:?}; vm=${2:?}; backup_name=${3:?}; allow_restore=${4:-0}
+backup_format=${5:?}
 vg=one_click_vg
 pool=one_click_pool
 origin_name="lv_${vm}"
@@ -9482,13 +8899,197 @@ trap backup_cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
-for cmd in virsh lvs lvcreate lvchange lvremove lvrename jq dd gzip sha256sum awk flock pv timeout; do
+for cmd in virsh jq sha256sum awk flock timeout; do
   command -v "$cmd" >/dev/null 2>&1 || fatal "Missing required hypervisor command: $cmd"
 done
 [[ ! -L "$base" && ! -L "$vm_dir" && ! -L "$archive" && ! -L "$metadata" ]] ||
   fatal 'Backup path contains a symbolic link.'
 exec 9>"/run/lock/one-click-vps-backup-${vm}.lock"
 flock -n 9 || fatal "Another backup operation is running for '$vm'."
+if [[ "$backup_format" == oc-qcow2-v1 ]]; then
+  export LC_ALL=C
+  archive="${vm_dir}/${vm}_${backup_name}.qcow2"
+  metadata="${archive}.meta.json"
+  [[ ! -L "$archive" && ! -L "$metadata" ]] || fatal 'Invalid backup path.'
+  if [[ "$operation" == delete ]]; then
+    [[ -f "$archive" && -f "$metadata" ]] || fatal 'Archive or manifest missing.'
+    jq -e --arg vm "$vm" --arg name "$backup_name" \
+      '.format=="oc-qcow2-v1" and .vm==$vm and .name==$name' "$metadata" >/dev/null ||
+      fatal 'Backup manifest does not match the selected guest and name.'
+    rm -f -- "$archive" "$metadata"
+    exit 0
+  fi
+  command -v qemu-img >/dev/null || fatal 'Missing qemu-img.'
+  vm_uuid=$(virsh domuuid "$vm") || fatal 'Cannot resolve VM identity.'
+  file_disk() {
+    virsh domblklist "$vm" --details "$@" | awk '
+      $2=="disk" {n++; if ($1=="file" && $3=="vda" && NF==4) path=$4}
+      END {if (n!=1 || !path) exit 1; print path}'
+  }
+  disk=$(file_disk) || fatal 'Expected one file-backed vda.'
+  [[ "$disk" == "/var/lib/libvirt/images/$vm.qcow2" ||
+     "$disk" == /*/one-click-libvirt/images/"$vm.qcow2" ]] ||
+    fatal 'Expected the standalone guest QCOW2. Merge any external snapshots first.'
+  [[ "$disk" =~ ^/[A-Za-z0-9_./-]+$ && -f "$disk" && ! -L "$disk" &&
+     "$(realpath -e "$disk")" == "$disk" && "$(file_disk --inactive)" == "$disk" ]] ||
+    fatal 'Active and persistent VM disks must identify the same managed file.'
+  capacity=$(virsh domblkinfo "$vm" vda | awk '/^Capacity:/ {print $2}')
+  [[ "$capacity" =~ ^[1-9][0-9]*$ ]] || fatal 'Unable to confirm VM disk capacity.'
+  state=$(virsh domstate "$vm")
+  [[ "$state" == running || "$state" == 'shut off' ]] || fatal "Unsupported VM state '$state'."
+  verify_disk() {
+    qemu-img info -f qcow2 --output=json "$1" | jq -e --argjson bytes "$capacity" \
+      '.format=="qcow2" and ."virtual-size"==$bytes and ."backing-filename"==null and
+       ."format-specific".data."data-file"==null' >/dev/null &&
+      qemu-img check -q -f qcow2 "$1"
+  }
+  file_stage=''; xml=''; temp_disk=''; copying=0; original=''; switched=0; finished=0
+  cleanup_file_backup() {
+    local rc=$? now
+    trap - EXIT HUP INT TERM
+    set +e
+    if (( frozen )); then
+      timeout 20 virsh domfsthaw "$vm" >/dev/null || { warning "Check guest filesystem thaw immediately."; rc=1; }
+      frozen=0
+    fi
+    if [[ -n "$temp_disk" ]]; then
+      if (( copying )); then
+        warning "Inspect the libvirt backup job and $temp_disk before cleanup."
+      else
+        rm -f -- "$temp_disk"
+      fi
+    fi
+    [[ -z "$xml" ]] || rm -f -- "$xml"
+    [[ -z "$file_stage" ]] || rm -f -- "$file_stage"
+    if (( ! finished && (switched || shutdown_by_tool) )); then
+      now=$(virsh domstate "$vm" 2>/dev/null) || now=unknown
+      if [[ "$now" == 'shut off' && "$(virsh domuuid "$vm")" == "$vm_uuid" && "$(file_disk)" == "$disk" ]]; then
+        if (( switched )); then
+          mv -fT -- "$original" "$disk" || { warning "Recover original disk at $original before boot."; exit 1; }
+          warning "Restore failed. Original disk reinstated."
+        fi
+        if (( shutdown_by_tool )); then
+          virsh start "$vm" >/dev/null || warning "Could not restart the original guest."
+        fi
+      else
+        warning "Check guest state before retrying. Original disk retained at ${original:-$disk}."
+      fi
+    fi
+    [[ -z "$archive_tmp" ]] || rm -f -- "$archive_tmp"
+    [[ -z "$metadata_tmp" ]] || rm -f -- "$metadata_tmp"
+    exit "$rc"
+  }
+  trap cleanup_file_backup EXIT
+  case "$operation" in
+    create)
+      mkdir -p -- "$vm_dir"
+      chmod 700 "$vm_dir"
+      [[ ! -e "$archive" && ! -e "$metadata" ]] || fatal 'Backup name already exists.'
+      if [[ "$state" == running ]]; then
+        temp_disk="${disk%/*}/.oneclick-$(cat /proc/sys/kernel/random/uuid).qcow2"
+        [[ ! -e "$temp_disk" && ! -L "$temp_disk" ]] || fatal 'Temporary file already exists.'
+        xml=$(mktemp)
+        printf '<domainbackup mode="push"><disks><disk name="vda" type="file" backup="yes"><driver type="qcow2"/><target file="%s"/></disk></disks></domainbackup>\n' "$temp_disk" > "$xml"
+        notice "Capturing a live libvirt backup of $vm."
+        freeze_rc=0
+        timeout 20 virsh domfsfreeze "$vm" >/dev/null 2>&1 || freeze_rc=$?
+        if (( freeze_rc == 0 )); then
+          frozen=1
+        elif (( freeze_rc == 124 || freeze_rc == 137 )); then
+          frozen=1
+          fatal 'Filesystem freeze timed out.'
+        else
+          warning 'Guest freeze unavailable. Capture will be crash-consistent.'
+        fi
+        copying=1
+        timeout 40 virsh backup-begin "$vm" "$xml" || fatal 'Libvirt could not start the backup.'
+        if (( frozen )); then
+          timeout 20 virsh domfsthaw "$vm" >/dev/null || fatal 'Could not thaw guest.'
+          frozen=0
+        fi
+        deadline=$((SECONDS + 7200))
+        while (( SECONDS < deadline )); do
+          job=$(timeout 30 virsh domjobinfo "$vm") || fatal 'Lost libvirt job status.'
+          if grep -Eq '^Job type:[[:space:]]+None[[:space:]]*$' <<< "$job"; then
+            result=$(timeout 30 virsh domjobinfo "$vm" --completed --anystats) ||
+              fatal 'Unable to inspect completed backup job.'
+            grep -Eiq '^Job type:[[:space:]]+Completed[[:space:]]*$' <<< "$result" &&
+              grep -Eiq '^Operation:[[:space:]]+Backup[[:space:]]*$' <<< "$result" ||
+              fatal "Live backup did not complete successfully. $result"
+            copying=0
+            break
+          fi
+          sleep 2
+        done
+        (( ! copying )) || fatal 'Timed out waiting for live backup.'
+        src="$temp_disk"
+      else
+        src="$disk"
+      fi
+      verify_disk "$src" || fatal 'Invalid or incomplete source disk.'
+      archive_tmp=$(mktemp "${archive}.partial.XXXXXXXX")
+      qemu-img convert -f qcow2 -O qcow2 -c "$src" "$archive_tmp"
+      verify_disk "$archive_tmp" && qemu-img compare -q -f qcow2 -F qcow2 "$src" "$archive_tmp" ||
+        fatal 'Backup verification failed.'
+      checksum=$(sha256sum "$archive_tmp" | awk '{print $1}')
+      metadata_tmp=$(mktemp "${metadata}.partial.XXXXXXXX")
+      jq -n --arg name "$backup_name" --arg vm "$vm" --arg uuid "$vm_uuid" --arg disk "$disk" \
+        --arg sum "$checksum" --argjson bytes "$capacity" --arg date "$(date -u +%FT%TZ)" \
+        '{format:"oc-qcow2-v1",vm:$vm,name:$name,uuid:$uuid,origin:$disk,bytes:$bytes,archive_sha256:$sum,created_at:$date}' > "$metadata_tmp"
+      ln -T -- "$archive_tmp" "$archive" || fatal 'Cannot publish verified archive.'
+      if ! ln -T -- "$metadata_tmp" "$metadata"; then
+        rm -f -- "$archive"; fatal 'Cannot publish backup manifest.'
+      fi
+      notice "Verified full disk backup at $archive."
+      ;;
+    restore)
+      (( allow_restore == 1 )) || fatal 'Restore requires controller confirmation.'
+      [[ -s "$archive" && -f "$archive" && -f "$metadata" ]] || fatal 'Missing archive or manifest.'
+      snapshots=$(virsh snapshot-list "$vm" --name)
+      [[ -z "$snapshots" ]] || fatal 'Merge or remove all snapshots before restore.'
+      checksum=$(sha256sum "$archive" | awk '{print $1}')
+      jq -e --arg name "$backup_name" --arg vm "$vm" --arg uuid "$vm_uuid" --arg disk "$disk" \
+        --arg sum "$checksum" --argjson bytes "$capacity" \
+        '.format=="oc-qcow2-v1" and .name==$name and .vm==$vm and .uuid==$uuid and
+         .origin==$disk and .archive_sha256==$sum and .bytes==$bytes' "$metadata" >/dev/null ||
+        fatal 'Backup checksum or guest identity mismatch.'
+      verify_disk "$archive" || fatal 'Invalid backup disk.'
+      file_stage=$(mktemp "${disk}.restore.XXXXXXXX")
+      qemu-img convert -f qcow2 -O qcow2 "$archive" "$file_stage"
+      verify_disk "$file_stage" && qemu-img compare -q -f qcow2 -F qcow2 "$archive" "$file_stage" ||
+        fatal 'Staged restore failed verification.'
+      if [[ "$state" == running ]]; then
+        virsh shutdown "$vm" >/dev/null || fatal 'Graceful shutdown failed.'
+        shutdown_by_tool=1
+        for ((i=0; i<90; i++)); do
+          [[ "$(virsh domstate "$vm")" == 'shut off' ]] && break
+          sleep 2
+        done
+      fi
+      [[ "$(virsh domstate "$vm")" == 'shut off' && "$(virsh domuuid "$vm")" == "$vm_uuid" &&
+         "$(file_disk)" == "$disk" && "$(stat -c %h "$disk")" == 1 ]] ||
+        fatal 'No changes made. Guest is running or disk identity changed.'
+      verify_disk "$disk" || fatal 'Cannot safely replace a damaged or dependent original disk.'
+      chown --reference="$disk" "$file_stage"
+      chmod --reference="$disk" "$file_stage"
+      original="${disk}.before-restore-$(date +%s)-$$"
+      ln -T -- "$disk" "$original" || fatal 'Could not retain original disk.'
+      mv -fT -- "$file_stage" "$disk" || fatal 'Could not switch to restored disk.'
+      file_stage=''; switched=1
+      if (( shutdown_by_tool )); then
+        virsh start "$vm" >/dev/null || fatal 'Restored VM failed to start.'
+      fi
+      finished=1
+      notice "Restored verified disk. Original retained at $original."
+      ;;
+    *) fatal 'Unsupported file backup operation.' ;;
+  esac
+  exit 0
+fi
+[[ "$backup_format" == oc-lvm-thin-v1 ]] || fatal 'Unsupported backup format.'
+for cmd in lvs lvcreate lvchange lvremove lvrename dd gzip pv; do
+  command -v "$cmd" >/dev/null 2>&1 || fatal "Missing required LVM command: $cmd"
+done
 if [[ "$operation" != delete ]]; then
   virsh domuuid "$vm" >/dev/null 2>&1 || fatal "VPS '$vm' does not exist on this hypervisor."
   actual=$(virsh domblklist "$vm" --details 2>/dev/null) || fatal 'Unable to read VM disk configuration.'
@@ -9633,7 +9234,7 @@ case "$operation" in
     lvrename "$vg" "$staging" "$origin_name" >/dev/null || fatal 'Cannot install staged LV; original name will be recovered.'
     staging=''
     restore_swapped=1
-    if ! virsh start "$vm" >/dev/null; then
+    if (( shutdown_by_tool )) && ! virsh start "$vm" >/dev/null; then
       warning 'VM restart failed; attempting to reinstate the original LV.'
       if [[ "$(virsh domstate "$vm" 2>/dev/null)" == 'shut off' ]]; then
         failed_name="ocr_failed_${vm:0:25}_$(date +%s)_${BASHPID}"
@@ -9678,7 +9279,8 @@ REMOTE_VPS_LIVE_BACKUP
       timestamp=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
       if ! jq --arg name "$backup_name" --arg vm "$target_vm" \
         --arg host "$target_host" --arg file "$disk_archive" --arg created "$timestamp" \
-        '. + [{name:$name,vm:$vm,host:$host,file:$file,created_at:$created,format:"oc-lvm-thin-v1"}]' \
+        --arg format "$existing_format" \
+        '. + [{name:$name,vm:$vm,host:$host,file:$file,created_at:$created,format:$format}]' \
         "$backup_ledger" > "$ledger_tmp"; then
         rm -f -- "$ledger_tmp"
         error "Backup exists on [$target_host], but its Controller ledger record could not be saved."
@@ -9697,13 +9299,13 @@ REMOTE_VPS_LIVE_BACKUP
     mv -f -- "$ledger_tmp" "$backup_ledger" || return 1
   fi
   case "$action" in
-    create) success "The LVM backup has successfully been compressed and stored on [$target_host]." ;;
-    restore) success "The local LVM volume $backup_name has successfully been restored on [$target_host]." ;;
+    create) success "VPS backup verified and stored on [$target_host]." ;;
+    restore) success "VPS backup $backup_name restored on [$target_host]." ;;
     delete) success "Backup $backup_name has been deleted." ;;
   esac
   printf "$(tput setaf 152)[BACKUP]${reset} %s\n" \
     "${green}┌──────────────────────────────────────────────────────────┐${reset}" \
-    "  ${blue}Operation:${reset}     LVM Backup ${action^^}" \
+    "  ${blue}Operation:${reset}     VPS Backup ${action^^}" \
     "  ${blue}Target VM:${reset}     $target_vm" \
     "  ${blue}Backup Name:${reset}   $backup_name" \
     "  ${blue}Host Node:${reset}     $target_host" \
@@ -9842,7 +9444,7 @@ $remote_script"
 }
 # ==== Fleet HAProxy Edge ====
 _ONECLICK_PROXY_ADDON_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-_fleet_proxy_manage_error() { printf '${red}[PROXY]: %s${reset}\n' "$*" >&2; }
+_fleet_proxy_manage_error() { printf '%s[PROXY]: %s%s\n' "${red:-}" "$*" "${reset:-}" >&2; }
 _fleet_proxy_manage_usage() {
   cat <<'HELP'
 One-Click HAProxy management (add-on; does not replace provisioning)
@@ -10910,17 +10512,15 @@ REMOTE_ONECLICK_PROXY_SCAN
   (( failed == 0 && reachable > 0 ))
 }
 fleet_proxy_provision() {
-  target_vm="$1"
+  local target_vm="${1:-}" website proto src_port dest_port host_ip cluster_ip mac
   website="${2:-}"
   proto="${3:-}"
   src_port="${4:-}"
   dest_port="${5:-}"
   local inventory_json="/etc/one-click/virtualization/inventory.json"
   local inventory_file="/etc/one-click/fleet/inventory.yml"
-  local identity_key_dir="/etc/one-click/fleet/keys"
-  local identity_key_file="${identity_key_dir}/id_ed25519"
   . "/etc/one-click/fleet/controller.env"
-  if [[ "${sys_ip:-}" != "${CONTROLLER_IP:-}" ]]; then
+  if [[ -z "${CONTROLLER_IP:-}" || "${sys_ip:-}" != "$CONTROLLER_IP" ]]; then
     error "Security Violation: Proxy routing can only be initiated from the Controller."
     return 1
   fi
@@ -10932,28 +10532,36 @@ fleet_proxy_provision() {
     error "Inventory matrix not found. Cannot determine network pipeline hooks."
     return 1
   fi
-  local target_host vps_internal_ip
-  target_host=$(jq -r ".[] | select(.name == \"$target_vm\") | .host" "$inventory_json" 2>/dev/null | head -1)
-  host_ip=$(jq -r ".[] | select(.name == \"$target_vm\") | .host_ip" "$inventory_json" 2>/dev/null | head -1)
-  vps_internal_ip=$(jq -r ".[] | select(.name == \"$target_vm\") | .nat_ip" "$inventory_json" 2>/dev/null | tail -1)
+  if [[ ! "$target_vm" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]]; then
+    error "Invalid VM name."
+    return 1
+  fi
+  local target_host vps_internal_ip record
+  record=$(jq -ce --arg name "$target_vm" '[.[] | select(.name == $name)] |
+    if length > 1 then error("ambiguous VM name") else .[0] // {} end' "$inventory_json") || {
+    error "Could not resolve a unique inventory entry for $target_vm."
+    return 1
+  }
+  target_host=$(jq -r '.host // empty' <<< "$record")
+  host_ip=$(jq -r '.host_ip // empty' <<< "$record")
+  cluster_ip=$(jq -r '.cluster_private_ip // empty' <<< "$record")
+  vps_internal_ip=$(jq -r '.nat_ip // empty' <<< "$record")
   if [[ "$vps_internal_ip" == "null" || -z "$vps_internal_ip" ]]; then
     mac=$(awk 'NR==3{print $5}' <(virsh domiflist "$target_vm"))
-    vps_internal_ip=$(virsh net-dhcp-leases oneclick-nat | awk -v mac=$mac '$3 == mac && $4 == "ipv4" {sub("/.*","",$5);print $5}')
+    [[ -n "$mac" ]] || { error "No virtual NIC found for $target_vm."; return 1; }
+    vps_internal_ip=$(virsh net-dhcp-leases oneclick-nat | awk -v mac="$mac" '$3 == mac && $4 == "ipv4" {sub("/.*","",$5);print $5}')
     if [[ "$target_host" == "null" || -z "$target_host" ]]; then
       target_host="$CONTROLLER_NAME"
     fi
   fi
-  cluster_ip=$(jq -r ".[] | select(.name == \"$target_vm\") | .cluster_private_ip" "$inventory_json" 2>/dev/null | tail -1)
-  if [[ -z "$target_host" || "$target_host" == "null" || -z "$vps_internal_ip" || "$vps_internal_ip" == "null" ]]; then
-    if [[ -z "$vps_internal_ip" ]]; then
-      error "Target VM '$target_vm' does not exist in active registry mapping."
-      return 1
-    fi
+  if [[ -z "$target_host" || -z "$vps_internal_ip" ]]; then
+    error "Target VM '$target_vm' does not have an active registry mapping."
+    return 1
   fi
   local proxy_mode public_port backend_port
   if [[ -n "$website" ]]; then
     proto="${proto:-http}"
-    if [[ ! "$website" =~ ^[A-Za-z0-9.-]+$ ]]; then
+    if [[ ! "$website" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ || "$website" == *..* || -n "$dest_port" ]]; then
       error "Invalid website '$website'. Only DNS hostnames are accepted."
       return 1
     fi
@@ -10971,7 +10579,7 @@ fleet_proxy_provision() {
         return 1
         ;;
     esac
-    if [[ ! "$backend_port" =~ ^[0-9]+$ ]] || (( backend_port < 1 || backend_port > 65535 )); then
+    if [[ ! "$backend_port" =~ ^[1-9][0-9]{0,4}$ ]] || (( backend_port < 1 || backend_port > 65535 )); then
       error "Invalid backend port '$backend_port'."
       return 1
     fi
@@ -10979,7 +10587,7 @@ fleet_proxy_provision() {
     proxy_mode="web"
     info "Compiling ${proto^^} proxy for $website:$public_port -> $target_vm ($vps_internal_ip:$backend_port)."
   elif [[ -n "$src_port" && -n "$dest_port" ]]; then
-    if [[ ! "$src_port" =~ ^[0-9]+$ || ! "$dest_port" =~ ^[0-9]+$ ]] || \
+    if [[ ! "$src_port" =~ ^[1-9][0-9]{0,4}$ || ! "$dest_port" =~ ^[1-9][0-9]{0,4}$ || -n "$proto" ]] || \
        (( src_port < 1 || src_port > 65535 || dest_port < 1 || dest_port > 65535 )); then
       error "Invalid TCP port mapping '$dest_port -> $src_port'."
       return 1
@@ -10991,7 +10599,7 @@ fleet_proxy_provision() {
     error "Invalid parameters. Specify either a --website/--proto mapping or a --source/--port mapping."
     return 1
   fi
-  if [[ ! "$target_vm" =~ ^[A-Za-z0-9._-]+$ || ! "$vps_internal_ip" =~ ^[0-9A-Fa-f:.]+$ ]]; then
+  if [[ ! "$target_host" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ || ! "$vps_internal_ip" =~ ^[0-9A-Fa-f:.]+$ ]]; then
     error "Unsafe target name or address in proxy mapping."
     return 1
   fi
@@ -11006,8 +10614,46 @@ fleet_proxy_provision() {
     error "Network Routing Fault: Could not map host '$target_host' to an active IP matrix."
     return 1
   fi
+  host_ip="${host_ip:-$target_ip}"
+  if [[ "$proxy_mode" == tcp && "$src_port" != 3389 ]]; then
+    local key public_key ssh_target key_added=0
+    info "Paste an SSH public key for $target_vm (for example, the contents of ~/.ssh/id_ed25519.pub)."
+    if ! IFS= read -rp "Public key (leave blank to cancel): " public_key || [[ -z "$public_key" ]]; then
+      error "Provisioning cancelled. No proxy or firewall changes made."
+      return 1
+    fi
+    if [[ ! "$public_key" =~ ^(ssh-|ecdsa-|sk-)[^[:space:]]+[[:space:]]+[^[:space:]]+ || "$public_key" == *$'\r'* ]] ||
+       ! ssh-keygen -l -f - <<< "$public_key" >/dev/null 2>&1; then
+      error "Invalid SSH public key. No proxy or firewall changes made."
+      return 1
+    fi
+    ssh_target="$cluster_ip"
+    [[ -n "$ssh_target" && "$ssh_target" != N/A && "$ssh_target" != null ]] || ssh_target="$vps_internal_ip"
+    [[ "$ssh_target" =~ ^[0-9A-Fa-f:.]+$ ]] || { error "Invalid SSH target address."; return 1; }
+    for key in /home/oneclick/.ssh/id_ed25519 /etc/one-click/fleet/keys/id_ed25519; do
+      [[ -f "$key" ]] || continue
+      if ssh -i "$key" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+          -o BatchMode=yes -o ConnectTimeout=5 "oneclick@$ssh_target" '
+            set -eu
+            umask 077
+            mkdir -p "$HOME/.ssh"
+            file="$HOME/.ssh/authorized_keys"
+            touch "$file"
+            IFS= read -r key
+            grep -Fxq -- "$key" "$file" || printf "%s\n" "$key" >> "$file"
+          ' <<< "$public_key"; then
+        key_added=1
+        break
+      fi
+    done
+    if (( key_added != 1 )); then
+      error "Failed to install the public key on $target_vm. No proxy or firewall changes made."
+      return 1
+    fi
+    success "Public key installed on $target_vm."
+  fi
   info "Orchestrating network proxy configurations on [$target_host] ($target_ip)."
-  ssh -i "$private_key" -o StrictHostKeyChecking=no "oneclick@${target_ip}" \
+  if ! ssh -i "$private_key" -o StrictHostKeyChecking=no "oneclick@${target_ip}" \
     "sudo bash -s -- '$proxy_mode' '$target_vm' '$vps_internal_ip' '$website' '$proto' '$src_port' '$dest_port' '$public_port'" <<'REMOTE_HAPROXY'
 set -euo pipefail
 
@@ -11040,10 +10686,14 @@ backup=$(mktemp /tmp/haproxy.cfg.backup.XXXXXX)
 work=$(mktemp /tmp/haproxy.cfg.work.XXXXXX)
 cp -a "$cfg" "$backup"
 commit=0
+reload_attempted=0
 restore_on_error() {
   rc=$?
   if (( commit == 0 )); then
     cp -a "$backup" "$cfg"
+    if (( reload_attempted )); then
+      systemctl reload haproxy || systemctl restart haproxy || echo "Failed to reload the restored HAProxy configuration." >&2
+    fi
   fi
   rm -f "$backup" "$work"
   exit "$rc"
@@ -11178,236 +10828,100 @@ apply_firewall_rule() {
     fi
   fi
 }
-apply_firewall_rule "$public_port"
 if ! haproxy -c -f "$cfg"; then
   echo "CRITICAL: HAProxy configuration syntax validation failure. Original configuration restored." >&2
   exit 1
 fi
+reload_attempted=1
 if ! systemctl reload haproxy; then
   systemctl restart haproxy
 fi
+apply_firewall_rule "$public_port"
 commit=1
 rm -f "$backup" "$work"
 trap - EXIT
 REMOTE_HAPROXY
-  local run_status=$?
-  if [[ $run_status -ne 0 ]]; then
+  then
     error "Failed to successfully orchestrate proxy services on [$target_host]."
     return 1
   fi
-  if [[ "$proxy_mode" == "tcp" && "$src_port" -ne 3389 ]]; then
-    printf "$(tput setaf 173)[KEY] $(tput setaf 208)%s\n" \
-      "┌─── SECURITY GATEWAY: TARGET TARGET ACCESS VERIFICATION ──────────┐" \
-      "│$(tput sgr0) To bridge access, please create a key-pair on your endpoint using$(tput setaf 208)│" \
-      "│$(tput setaf 119) ssh-keygen -t ed25519 -C "${target_vm}-endpoint"                     $(tput setaf 208)│" \
-      "│$(tput sgr0) Extract and paste the public key below with:                     $(tput setaf 208)│" \
-      "│$(tput setaf 119) cat ~/.ssh/id_ed25519.pub                                        $(tput setaf 208)│" \
-      "└───[$(tput setaf 111) PUBLIC KEY BLOCK $(tput setaf 208)]───────────────────────────────────────────┘"
-    read -rp "$(tput setaf 152)[WAIT]${reset} Paste your public key here: " public_key
-    if [[ -z "$public_key" ]]; then
-      error "Provisioning Aborted: Cryptographic authority entry appears to be empty."
-      return 1
-    else
-      info "Injecting public key into $target_vm"
-      local ssh_target=""
-      if [[ -n "$cluster_ip" && "$cluster_ip" != "null" && "$cluster_ip" != "N/A" ]]; then
-        ssh_target="oneclick@$cluster_ip"
-      elif [[ -n "$vps_internal_ip" && "$vps_internal_ip" != "null" && "$vps_internal_ip" != "N/A" ]]; then
-        ssh_target="oneclick@$vps_internal_ip"
-      else
-        error "Unable to resolve an SSH target address for $target_vm."
-        return 1
-      fi
-      local key_added=0
-      for key in /home/oneclick/.ssh/id_ed25519 /etc/one-click/fleet/keys/id_ed25519; do
-        [[ -e "$key" ]] || continue
-        if ssh -i "$key" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o ConnectTimeout=5 "$ssh_target" \
-          "echo $public_key >> ~/.ssh/authorized_keys" 2> /dev/null; then
-          key_added=1
-          break
-        fi
-      done
-      if [[ "$key_added" -ne 1 ]]; then
-        error "Failed to add the supplied public key to $target_vm using the available Fleet identities."
-        return 1
-      fi
-    fi
-    success "Public Key Added to $target_vm."
-    read -rp "Press Enter after you have added the key: "
-    success "Proxy initialization completed on [$target_host]."
-  fi
-  if [[ $? -eq 0 ]]; then
-    printf "$(tput setaf 103)[PROXY]${reset}%s\n" \
+  printf "$(tput setaf 103)[PROXY]${reset}%s\n" \
 	  "${green}┌──────────────────────────────────────────────────────────┐${reset}" \
-      "${green}│       ONE-CLICK FLEET PROXY CONFIGURATION LIVE           │${reset}" \
-      "${green}└──────────────────────────────────────────────────────────┘${reset}" \
-      "  ${blue}Target VM:${reset}          $target_vm" \
-      "  ${blue}Hypervisor Node:${reset}    $target_host" \
-      "  ${blue}Tunnel Mesh IP:${reset}     $vps_internal_ip" \
-	  "  ${blue}Internal NAT IP:${reset}    $cluster_ip" \
-      "  $(tput setaf 11)──────────────────────────────────────────────────────────${reset}"
-    if [[ -n "$website" ]]; then
-      printf "$(tput setaf 103)[PROXY]${reset}%s\n" \
-        "  ${orange}Proxy Type:${reset}             ${proto^^} Web Proxy" \
-        "  ${orange}Public Domain:${reset}          ${cyan}${proto}://$website${reset} -> Port $public_port" \
-        "  ${orange}Forward Path:${reset}           $vps_internal_ip:$src_port"
-    else
-      printf "$(tput setaf 103)[PROXY]${reset}%s\n" \
+    "${green}│       ONE-CLICK FLEET PROXY CONFIGURATION LIVE           │${reset}" \
+    "${green}└──────────────────────────────────────────────────────────┘${reset}" \
+    "  ${blue}Target VM:${reset}          $target_vm" \
+    "  ${blue}Hypervisor Node:${reset}    $target_host" \
+    "  ${blue}Tunnel Mesh IP:${reset}     ${cluster_ip:-N/A}" \
+	  "  ${blue}Internal NAT IP:${reset}    $vps_internal_ip" \
+    "  $(tput setaf 11)──────────────────────────────────────────────────────────${reset}"
+  if [[ -n "$website" ]]; then
+    printf "$(tput setaf 103)[PROXY]${reset}%s\n" \
+      "  ${orange}Proxy Type:${reset}             ${proto^^} Web Proxy" \
+      "  ${orange}Public Domain:${reset}          ${cyan}${proto}://$website${reset} -> Port $public_port" \
+      "  ${orange}Forward Path:${reset}           $vps_internal_ip:$src_port"
+  else
+    printf "$(tput setaf 103)[PROXY]${reset}%s\n" \
 	    "  ${orange}Proxy Type:${reset}      Raw TCP Stream Layer 4" \
-        "  ${orange}Public Entry:${reset}    ${cyan}$host_ip:$dest_port${reset}" \
-        "  ${orange}Forward Path:${reset}    $vps_internal_ip -p $src_port"
-    fi
+      "  ${orange}Public Entry:${reset}    ${cyan}$host_ip:$dest_port${reset}" \
+      "  ${orange}Forward Path:${reset}    $vps_internal_ip -p $src_port"
+  fi
 	echo -e "$(tput setaf 103)[PROXY]${reset}  $(tput setaf 11)──────────────────────────────────────────────────────────${reset}"
-    if [[ -z "$website" ]]; then
-      echo -e "$(tput setaf 103)[PROXY]${reset}  ${magenta}Access cmd:${reset}     ${cyan}ssh -p $dest_port oneclick@$host_ip${reset}"
-    fi
-    echo -e "$(tput setaf 103)[PROXY]${reset}  ${green}──────────────────────────────────────────────────────────${reset}"
-    success "Edge proxy configurations successfully synchronized on $target_host for $target_vm."
-  else
-    error "HAProxy update validation failed on remote hypervisor node. Modifications aborted."
-    return 1
+  if [[ -z "$website" ]]; then
+    echo -e "$(tput setaf 103)[PROXY]${reset}  ${magenta}Access cmd:${reset}     ${cyan}ssh -p $dest_port oneclick@$host_ip${reset}"
   fi
+  echo -e "$(tput setaf 103)[PROXY]${reset}  ${green}──────────────────────────────────────────────────────────${reset}"
+  success "Edge proxy configurations successfully synchronized on $target_host for $target_vm."
 }
+_oneclick_disk_dir() {
+  local mount="${1:-}" dir
+  if [[ -z "$mount" ]]; then
+    dir=/var/lib/libvirt/images
+  else
+    [[ "$mount" =~ ^/[A-Za-z0-9_./-]+$ && "$(realpath -e -- "$mount")" == "$mount" ]] &&
+      mountpoint -q -- "$mount" && [[ "$(stat -c %u "$mount")" == 0 ]] &&
+      [[ -z "$(find "$mount" -maxdepth 0 -perm /022 -print)" ]] || {
+        echo "ONECLICK_VPS_STORAGE_DIR must be an existing, root-owned mount with no group or world writes." >&2
+        return 1
+      }
+    dir="$mount/one-click-libvirt/images"
+    [[ ! -L "$mount/one-click-libvirt" && ! -L "$dir" ]] || return 1
+    (umask 022; mkdir -p -m 0755 "$dir") || return 1
+    [[ "$(realpath -e "$dir")" == "$dir" ]] || return 1
+    [[ -z "$(find "$mount/one-click-libvirt" "$dir" -maxdepth 0 \( ! -uid 0 -o -perm /022 \) -print)" ]] || return 1
+  fi
+  [[ -d "$dir" && -w "$dir" ]] || return 1
+  printf '%s\n' "$dir"
+}
+
+_oneclick_capacity() {
+  local requested_ram="$1" requested_disk="$2" dir="$3" free_mb free_bytes
+  free_mb=$(LC_ALL=C free -m | awk '/^Mem:/ {print $7}')
+  free_bytes=$(LC_ALL=C df -PB1 "$dir" | awk 'NR==2 {print $4}')
+  [[ "$free_mb" =~ ^[0-9]+$ && "$free_bytes" =~ ^[0-9]+$ ]] || return 1
+  (( free_mb >= requested_ram + 256 )) || { echo "Insufficient available RAM ($free_mb MiB)." >&2; return 1; }
+  (( free_bytes >= (requested_disk + 1) * 1073741824 )) || {
+    echo "Insufficient space for ${requested_disk} GiB plus 1 GiB reserve in $dir." >&2
+    return 1
+  }
+  echo "Verified $free_mb MiB available RAM and $free_bytes available bytes in $dir."
+}
+
 fleet_validate_hypervisor_resources() {
-  local target_host="$1"
-  local req_ram_mb="$2"
-  local req_cpus="$3"
-  local req_disk_gb="$4"
-  local vg_name="${5:-one_click_vg}"
-  local thin_pool="${6:-one_click_pool}"
-  local storage_script="/etc/one-click/virtualization/initialize_storage.sh"
-  local dest_dir="/etc/one-click/virtualization/images"
-  vg_name="one_click_vg"
-  info "Vaidating resource availability on hypervisor [$target_host]."
-  local ram_needed=${req_ram_mb//[!0-9]/}
-  [[ "$req_ram_mb" =~ [Gg] ]] && ram_needed=$((ram_needed * 1024))
-  local disk_needed=${req_disk_gb//[!0-9]/}
-  if [[ -z "$ram_needed" || -z "$req_cpus" || -z "$disk_needed" ]]; then
-    error "Invalid build parameters supplied: RAM=${req_ram_mb}, CPU=${req_cpus}, DISK=${req_disk_gb}"
+  local host="$1" ram="$2" cpu="$3" disk="$4" dir payload
+  [[ "$ram" =~ ^[1-9][0-9]{0,8}$ && "$cpu" =~ ^[1-9][0-9]{0,3}$ && "$disk" =~ ^[1-9][0-9]{0,6}G$ ]] || {
+    error "Invalid CPU, memory or disk request. Specify disk size in GiB, e.g. 5G."
     return 1
-  fi
-  local actual_ram_required=$(( (ram_needed * 300) / 1024 ))
-  local host_safety_buffer=256
-  local check_payload
-  check_payload=$(cat << EOF
-    FREE_RAM_MB=\$(free -m | awk '/^Mem:/ {print \$7}')
-    POOL_LINE=\$(lvs --noheadings --units g --nosuffix -o vg_name,lv_name,lv_size,data_percent "${vg_name}/${thin_pool}" 2>/dev/null | tr -s ' ' | sed 's/^ //')
-    if [[ -z "\$POOL_LINE" ]]; then
-      echo "\$(tput setaf 1)[ERROR]\$(tput sgr 0) LVM Thin Pool ${vg_name}/${thin_pool} not found on host."
-      exit 10
-    fi
-    POOL_SIZE_GB=\$(echo "\$POOL_LINE" | cut -d' ' -f3 | cut -d. -f1)
-    POOL_USED_PCT=\$(echo "\$POOL_LINE" | cut -d' ' -f4 | cut -d. -f1)
-    VG_FREE_GB=\$(vgs --noheadings --units g --nosuffix -o vg_free "${vg_name}" 2>/dev/null | tr -d ' ' | cut -d. -f1)
-    echo "{\\"free_ram_mb\\":\$FREE_RAM_MB,\\"pool_size_gb\\":\$POOL_SIZE_GB,\\"pool_used_pct\\":\$POOL_USED_PCT,\\"vg_free_gb\\":\$VG_FREE_GB}"
-EOF
-  )
-  local host_metrics
-  local local_hostname
-  local_hostname=$(hostname -s)
-  local ssh_key=""
-  if [ -f "/home/oneclick/.ssh/id_ed25519" ]; then
-    ssh_key="/home/oneclick/.ssh/id_ed25519"
-  elif [ -f "/etc/one-click/fleet/keys/id_ed25519" ]; then
-    ssh_key="/etc/one-click/fleet/keys/id_ed25519"
-  fi
-  local ssh_key_arg=""
-  if [ -n "$ssh_key" ]; then
-    ssh_key_arg="-i ${ssh_key}"
-  fi
-  local target_ip="$target_host"
-  if [ -f "/etc/one-click/fleet/inventory.yml" ]; then
-    local inv_ip
-    inv_ip="$(grep -A 5 "$target_host" /etc/one-click/fleet/inventory.yml | grep ansible_host | head -n 1 | awk '{print $2}')"
-    if [ -n "$inv_ip" ]; then
-      target_ip="$inv_ip"
-    fi
-  fi
-  if [[ "$target_host" == "$local_hostname" || "$target_host" == "127.0.0.1" || "$target_host" == "localhost" ]]; then
-    if ! vgdisplay "$vg_name" &>/dev/null; then
-      write_peer_vps_vg_allocation
-      bash "$storage_script" "$req_disk_gb" "$vps_name" "$dest_dir" "$VG_ALLOC" "$ALLOC_THRESHOLD"
-    fi
-    host_metrics=$(eval "$check_payload" 2>/dev/null)
+  }
+  if [[ "$host" == "$(hostname -s)" ]]; then
+    dir=$(_oneclick_disk_dir "${ONECLICK_VPS_STORAGE_DIR:-}") || return 1
+    _oneclick_capacity "$ram" "${disk%G}" "$dir" || return 1
   else
-    write_peer_vps_vg_allocation
-    if [[ "$target_ip" =~ : ]]; then
-      target_ip="[$target_ip]"
-    fi
-    scp -o StrictHostKeyChecking=no $ssh_key_arg "$storage_script" "oneclick@${target_ip}:/home/oneclick/vg.sh" &>/dev/null
-    ssh -o StrictHostKeyChecking=no $ssh_key_arg "oneclick@${target_ip//[][]}" \
-      "if ! sudo vgs 2> /dev/null | grep -q one_click_vg; then
-        sudo bash vg.sh $req_disk_gb $vps_name $dest_dir $VG_ALLOC $ALLOC_THRESHOLD
-      fi"
-    local ssh_key=""
-    if [ -f "/home/oneclick/.ssh/id_ed25519" ]; then
-      ssh_key="/home/oneclick/.ssh/id_ed25519"
-    elif [ -f "/etc/one-click/fleet/keys/id_ed25519" ]; then
-      ssh_key="/etc/one-click/fleet/keys/id_ed25519"
-    fi
-    local target_ip="$target_host"
-    if [ -f "/etc/one-click/fleet/inventory.yml" ]; then
-      local inv_ip
-      inv_ip="$(grep -A 5 "$target_host" /etc/one-click/fleet/inventory.yml | grep ansible_host | head -n 1 | awk '{print $2}')"
-      if [ -n "$inv_ip" ]; then
-        target_ip="$inv_ip"
-      fi
-    fi
-    host_metrics=$(ssh -o StrictHostKeyChecking=no ${ssh_key:+-i "$ssh_key"} "oneclick@${target_ip//[][]}" "sudo bash -s" << 'EOF'
-FREE_RAM_MB=$(free -m | grep -i Mem: | tr -s ' ' | cut -d' ' -f7)
-FREE_RAM_MB=${FREE_RAM_MB:-0}
-
-POOL_LINE=$(sudo lvs --noheadings --units g --nosuffix -o vg_name,lv_name,lv_size,data_percent "one_click_vg/one_click_pool" 2>/dev/null | tr -s ' ' | sed 's/^ //')
-if [ -z "$POOL_LINE" ]; then
-  POOL_SIZE_GB=0
-  POOL_USED_PCT=0
-else
-  POOL_SIZE_GB=$(echo "$POOL_LINE" | cut -d' ' -f3 | cut -d. -f1)
-  POOL_USED_PCT=$(echo "$POOL_LINE" | cut -d' ' -f4 | cut -d. -f1)
-fi
-
-POOL_SIZE_GB=${POOL_SIZE_GB:-0}
-POOL_USED_PCT=${POOL_USED_PCT:-0}
-
-VG_FREE_GB=$(sudo vgs --noheadings --units g --nosuffix -o vg_free "one_click_vg" 2>/dev/null | tr -d ' ' | cut -d. -f1)
-VG_FREE_GB=${VG_FREE_GB:-0}
-
-echo "{\"free_ram_mb\":${FREE_RAM_MB},\"pool_size_gb\":${POOL_SIZE_GB},\"pool_used_pct\":${POOL_USED_PCT},\"vg_free_gb\":${VG_FREE_GB}}"
-EOF
-)
+    payload="$(declare -f _oneclick_capacity)
+_oneclick_capacity $ram ${disk%G} /var/lib/libvirt/images"
+    ansible "$host" -i "$fleet_root/inventory.yml" -u oneclick -b -m shell -a "$payload executable=/bin/bash" || return 1
   fi
-  if [[ -z "$host_metrics" ]]; then
-    error "Failed to retrieve resource metrics from hypervisor [$target_host]."
-    return 1
-  fi
-  local free_ram_mb pool_size_gb pool_used_pct vg_free_gb
-  free_ram_mb=$(echo "$host_metrics" | jq -r '.free_ram_mb')
-  pool_size_gb=$(echo "$host_metrics" | jq -r '.pool_size_gb')
-  pool_used_pct=$(echo "$host_metrics" | jq -r '.pool_used_pct')
-  vg_free_gb=$(echo "$host_metrics" | jq -r '.vg_free_gb')
-  info "Metrics [$target_host] -> Host Free RAM: ${free_ram_mb}MB | Ballooned Req: ${actual_ram_required}MB | Thin Pool Used: ${pool_used_pct}% | VG Free: ${vg_free_gb}GB"
-  local failure=0
-  local min_ram_needed=$((actual_ram_required + host_safety_buffer))
-  if (( free_ram_mb < min_ram_needed )); then
-    error "Physical RAM critical on [$target_host]: Required Ballooned=${actual_ram_required}MB (+${host_safety_buffer}MB buffer), Available=${free_ram_mb}MB"
-    failure=1
-  fi
-  if (( pool_used_pct >= 95 )); then
-    error "CRITICAL: Thin Pool '${thin_pool}' on [$target_host] is full (${pool_used_pct}% utilized)."
-    failure=1
-  fi
-  if (( pool_used_pct > 85 )) && (( vg_free_gb < disk_needed )); then
-    error "CRITICAL: Storage overcommitted on [$target_host]. Thin pool at ${pool_used_pct}% and VG free space (${vg_free_gb}GB) cannot allocate ${disk_needed}GB."
-    failure=1
-  fi
-  if [[ "$failure" -eq 1 ]]; then
-    error "Validation ${red}failed${reset} for [$target_host]. Aborting deployment."
-    return 1
-  fi
-  success "Validation ${green}passed${reset} for [$target_host] (Provisioning ${req_ram_mb} RAM / ${req_disk_gb} Disk)."
-  return 0
 }
-reserve_fleet_port() {
+reserve_fleet_port() (
   local owner="$1" port sockets rules
   exec 8>"${port_pool_file}.lock" || return 1
   flock -x 8 || return 1
@@ -11430,8 +10944,9 @@ reserve_fleet_port() {
     return 0
   done < "$port_pool_file"
   return 1
-}
+)
 fleet_vps_provision() (
+  umask 077
   build_vars
   . "/etc/one-click/fleet/controller.env"
   if [[ "${sys_ip:-${sys_ipv6}}" != "$CONTROLLER_IP" ]]; then
@@ -11448,13 +10963,11 @@ fleet_vps_provision() (
   local vps_cpu="${8:-2}"
   local public_ip="${9:-}"
   local virtual_mac="${10:-}"
-  install_dep "ipcalc" "type ipcalc" "ipcalc" "$pkg_mgr" true
   local target_wg_port
   local is_windows=0
   if [[ "$base_image_name" =~ windows|win ]]; then
     is_windows=1
   fi
-  local storage_script="/etc/one-click/virtualization/initialize_storage.sh"
   local inventory_file="/etc/one-click/virtualization/inventory.json"
   port_pool_file="/etc/one-click/virtualization/ports_pool.txt"
   port_state_file="/etc/one-click/virtualization/allocated_ports.db"
@@ -11466,17 +10979,34 @@ fleet_vps_provision() (
   if [[ -e "$inventory_file" ]]; then
     jq -e --arg n "$stem" 'type=="array" and all(.[]; .name != $n and .name != ($n+"_win_path"))' "$inventory_file" >/dev/null || { error "Invalid ledger or VPS name already registered."; return 1; }
   fi
+  [[ "$network_mode" =~ ^(nat|public)$ && "$base_image_name" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || return 1
+  [[ -z "$virtual_mac" || "$virtual_mac" =~ ^([[:xdigit:]]{2}:){5}[[:xdigit:]]{2}$ ]] || return 1
+  if [[ "$target_host" == localhost || "$target_host" == 127.0.0.1 ]]; then target_host=$(hostname -s); fi
+  if [[ "$target_host" != "$(hostname -s)" ]]; then
+    hosts=$(ansible "$target_host" -i "$fleet_root/inventory.yml" --list-hosts) || return 1
+    [[ $(awk 'NR>1 {print $1}' <<< "$hosts") == "$target_host" ]] || return 1
+  fi
+  local master_image_source="/etc/one-click/virtualization/images/${base_image_name}" source_format disk_dir
+  disk_size="${disk_size^^}"
+  _oneclick_image_tools || return 1
+  source_format=$(_oneclick_verify_image "$master_image_source" "$disk_size") || {
+    error "Image '$base_image_name' is missing, invalid, or larger than $disk_size."
+    return 1
+  }
+  fleet_vps_init "$target_host" "$network_mode" || { error "Hypervisor preflight failed."; return 1; }
   probe='set -e; domains=$(virsh list --all --name); for n in NAME NAME_win_path; do
     if grep -Fxq "$n" <<< "$domains"; then exit 1; fi
-    for path in /var/lib/libvirt/images/"$n".{qcow2,raw} /dev/one_click_vg/lv_"$n"; do [[ ! -e "$path" ]] || exit 1; done
+    for path in /var/lib/libvirt/images/"$n".{qcow2,raw} /dev/one_click_vg/lv_"$n" /var/lib/libvirt/images/"${n}_cloudinit.iso"; do [[ ! -e "$path" && ! -L "$path" ]] || exit 1; done
   done; echo ONECLICK_NAME_FREE'
   probe="${probe//NAME /$stem }"
   probe="${probe//NAME_win_path/${stem}_win_path}"
-  if [[ "$target_host" == "$(hostname -s)" || "$target_host" == localhost || "$target_host" == 127.0.0.1 ]]; then
+  if [[ "$target_host" == "$(hostname -s)" ]]; then
+    disk_dir=$(_oneclick_disk_dir "${ONECLICK_VPS_STORAGE_DIR:-}") || return 1
+    for path in "$disk_dir/$stem.qcow2" "$disk_dir/${stem}_win_path.qcow2"; do
+      [[ ! -e "$path" && ! -L "$path" ]] || { error "Existing disk $path."; return 1; }
+    done
     bash -c "$probe" >/dev/null || return 1
   else
-    hosts=$(ansible "$target_host" -i "$fleet_root/inventory.yml" --list-hosts) || return 1
-    [[ $(awk 'NR>1 {print $1}' <<< "$hosts") == "$target_host" ]] || return 1
     local result
     result=$(ansible "$target_host" -i "$fleet_root/inventory.yml" -u oneclick -b -m shell -a "$probe executable=/bin/bash") || return 1
     grep -Fxq ONECLICK_NAME_FREE <<< "$result" || return 1
@@ -11486,28 +11016,12 @@ fleet_vps_provision() (
   fi
   warn "VPS Deployment initializing."
   trap 'rc=$?; if ((rc)); then error "Provisioning incomplete for $vps_name on $target_host. Inspect partial resources before retrying."; fi' EXIT
-  if ! command -v wg > /dev/null; then
-    $pkg_mgr install -y wireguard-tools
-  fi
-  rm -f "$storage_script"
   . "/etc/one-click/fleet/controller.env"
   if [[ -f /etc/one-click/dns/modules/wireguard_pool.env ]]; then
     . "/etc/one-click/dns/modules/wireguard_pool.env"
   fi
   mkdir -p "$(dirname "$port_pool_file")"
   local wg_peer_port
-  if [[ ! -f /etc/one-click/virtualization/.initialized ]]; then
-    fleet_vps_init || return 1
-  fi
-  if [[ -z "$vps_name" || -z "$target_host" || -z "$base_image_name" || -z "$disk_size" ]]; then
-    error "Usage: fleet_vps_provision <vps_name> <target_host> <nat|public> <base_image> <disk_size>"
-    return 1
-  fi
-  local master_image_source="/etc/one-click/virtualization/images/${base_image_name}"
-  if [[ ! -f "$master_image_source" ]]; then
-    error "Base image not found: $base_image_name not found in master storage."
-    return 1
-  fi
   local vps_private_ip
   vps_private_ip=$(head -n 1 "$FLEET_AVAILABLE_IPS_FILE" | tr -d ' ')
   if [[ -z "$vps_private_ip" ]]; then
@@ -11517,11 +11031,11 @@ fleet_vps_provision() (
   local pass_cloud_init=""
   if [[ -n "$raw_password" ]]; then
     local encrypted_hash
-    encrypted_hash=$(openssl passwd -6 "$raw_password")
-    pass_cloud_init="passwd: '${encrypted_hash}'"
+    encrypted_hash=$(openssl passwd -6 -stdin <<< "$raw_password") || return 1
+    pass_cloud_init="lock_passwd: false
+    passwd: '${encrypted_hash}'"
   else
     pass_cloud_init="lock_passwd: true"
-    raw_password="[Password Disabled - Locked to SSH Key Only]"
   fi
   wg_peer_port=$(reserve_fleet_port "$vps_name") || return 1
   local vps_private_key vps_public_key vps_preshared_key master_pub_key
@@ -11898,15 +11412,11 @@ users:
     groups: wheel,users
     shell: /bin/bash
     sudo: ALL=(ALL) NOPASSWD:ALL
-    lock_passwd: false
+    ${pass_cloud_init}
     ssh_authorized_keys:
       - ${host_ssh_key}
       - ${target_ssh_key}
 
-chpasswd:
-  list:
-    - oneclick:${raw_password}
-  expire: false
 
 write_files:
   - path: /etc/sysctl.d/99-oneclick-vps-routing.conf
@@ -11961,15 +11471,11 @@ users:
     groups: [wheel, sudo]
     shell: /bin/bash
     sudo: ALL=(ALL) NOPASSWD:ALL
-    lock_passwd: false
+    ${pass_cloud_init}
     ssh_authorized_keys:
       - ${host_ssh_key}
       - ${target_ssh_key}
 
-chpasswd:
-  list:
-    - oneclick:${raw_password}
-  expire: false
 
 write_files:
   - path: /etc/sysctl.d/99-oneclick-vps-routing.conf
@@ -12031,16 +11537,12 @@ users:
 
     sudo: ALL=(ALL) NOPASSWD:ALL
 
-    lock_passwd: false
+    ${pass_cloud_init}
 
     ssh_authorized_keys:
       - ${host_ssh_key}
       - ${target_ssh_key}
 
-chpasswd:
-  list:
-    - oneclick:${raw_password}
-  expire: false
 
 write_files:
 
@@ -12098,15 +11600,11 @@ users:
     groups: [wheel]
     shell: /bin/bash
     sudo: ALL=(ALL) NOPASSWD:ALL
-    lock_passwd: false
+    ${pass_cloud_init}
     ssh_authorized_keys:
       - ${host_ssh_key}
       - ${target_ssh_key}
 
-chpasswd:
-  list:
-    - oneclick:${raw_password}
-  expire: false
 
 write_files:
   - path: /etc/sysctl.d/99-oneclick-vps-routing.conf
@@ -12172,15 +11670,11 @@ users:
       - sudo
     shell: /bin/bash
     sudo: ALL=(ALL) NOPASSWD:ALL
-    lock_passwd: false
+    ${pass_cloud_init}
     ssh_authorized_keys:
       - ${host_ssh_key}
       - ${target_ssh_key}
 
-chpasswd:
-  list:
-    - oneclick:${raw_password}
-  expire: false
 
 write_files:
 
@@ -12272,17 +11766,9 @@ users:
       - ${host_ssh_key}
       - ${target_ssh_key}
 
-chpasswd:
-  list:
-    - oneclick:${raw_password}
-  expire: False
 
 runcmd:
   - sysctl --system
-  - |
-    while ! getent hosts archive.ubuntu.com >/dev/null 2>&1 && ! getent hosts google.com >/dev/null 2>&1; do
-      sleep 2
-    done
   - |
     if command -v apt-get >/dev/null; then
       while fuser /var/lib/dpkg/lock-frontends >/dev/null 2>&1; do sleep 2; done
@@ -12510,391 +11996,48 @@ EOF
     cp "$network_config_file" "$archive_net_config"
     cloud_init_net_argument="--cloud-init user-data=$user_data_file,network-config=$network_config_file"
   fi
-  local disk_path="/var/lib/libvirt/images/${vps_name}.qcow2"
-  if [[ "$target_host" == "$(hostname -s)" ]]; then
-    fleet_vps_init
-	mkdir -p "$stage_dir"
-	if ! command -v virt-install >/dev/null 2>&1; then
-      if command -v dnf >/dev/null 2>&1; then
-        dnf groupinstall -y "Virtualization Host"
-        dnf install -y libvirt-daemon-kvm qemu-kvm libvirt
-      elif command -v apt-get >/dev/null 2>&1; then
-        apt-get update
-        apt-get install -y libvirt-daemon-system libvirt-clients bridge-utils
-      else
-        return 1
-      fi
+  local log_dir="/var/log/one-click/$vps_name/virt-engine" virt_log
+  mkdir -p "$log_dir" || return 1
+  virt_log="$log_dir/$vps_name-virtoutput.log"
+  if ! (set -o pipefail; (
+    umask 077
+    input=$(mktemp -d "$stage_dir/.input.XXXXXXXX") || exit 1
+    trap 'rm -rf -- "$input"' EXIT
+    cp "$user_data_file" "$input/user-data" || exit 1
+    if [[ "$network_mode" == public ]]; then
+      cp "$network_config_file" "$input/network-config" || exit 1
     fi
-    local meta_data_file="${stage_dir}/meta-data"
-	iso_path="/var/lib/libvirt/images/${vps_name}_cloudinit.iso"
-	work_dir="/tmp/build_${vps_name}"
-    mkdir -p "$work_dir"
-	echo "instance-id: ${vps_name}-$(date +%s)" > "$meta_data_file"
-    echo "local-hostname: ${vps_name}" >> "$meta_data_file"
-    vps_vg_allocation "$disk_size" "$vps_name"
-    info "Targeting local Controller hypervisor interface."
-	cp "$master_image_source" "$disk_path"
-	if ! command -v qemu-img > /dev/null; then
-	  if command -v apt > /dev/null; then
-	    $pkg_mgr update
-		$pkg_mgr install -y qemu-utils
-	  else
-        "$pkg_mgr" -y install qemu-img
-	  fi
-	fi
-	if ! command -v iptables &> /dev/null; then
-	  if command -v apt &> /dev/null; then
-	    sudo apt-get update
-        $pkg_mgr install -y iptables iptables-persistent
-	  else
-	    $pkg_mgr install -y iptables iptables-nft iptables-services
-	  fi
-	fi
-	v4_int=$(ip route show default | awk '/default/ {print $5; exit}')
-	v6_int=$(ip -6 route show default | awk '/default/ {print $5; exit}')
-	local private_subnet="192.168.250.0/24"
-	local ipv6_private_subnet=fd00:99aa::/64
-	local sub="$private_subnet"
-    qemu-img resize "$disk_path" "${disk_size}" &>/dev/null || true
-	if [[ "$network_mode" != "public" ]] && ! ip rule show | grep -q "from $sub lookup 200"; then
-      ip route add "$sub" dev ocbr0 proto kernel scope link table 200 2>/dev/null || true
-      if [[ -n "${ipv6_private_subnet:-}" ]]; then
-        ip -6 route add "$ipv6_private_subnet" dev ocbr0 proto kernel scope link table 200 2>/dev/null || true
-      fi
-      ip rule add from "$sub" table 200 2>/dev/null || true
-      if [[ -n "${ipv6_private_subnet:-}" ]]; then
-        ip -6 rule add from "$ipv6_private_subnet" table 200 2>/dev/null || true
-      fi
-      if [[ -n ${v4_init:-} ]]; then
-	    iptables -I FORWARD -i ocbr0 -o ${v4_int} -j ACCEPT
-	    if ! iptables -C INPUT -i ocbr0 -j ACCEPT 2>/dev/null; then
-          iptables -I INPUT -i ocbr0 -j ACCEPT
-        fi
-        if ! iptables -C OUTPUT -o ocbr0 -j ACCEPT 2>/dev/null; then
-          iptables -I OUTPUT -o ocbr0 -j ACCEPT
-        fi
-	  fi
-	  if [[ -n "${v6_init:-}" ]]; then
-  	    ip6tables -I FORWARD -i ocbr0 -o ${v6_int} -j ACCEPT
-  	    if ! ip6tables -C INPUT -i ocbr0 -j ACCEPT 2>/dev/null; then
-          ip6tables -I INPUT -i ocbr0 -j ACCEPT
-        fi
-        if ! ip6tables -C OUTPUT -o ocbr0 -j ACCEPT 2>/dev/null; then
-          ip6tables -I OUTPUT -o ocbr0 -j ACCEPT
-        fi
-	  fi
-      if [[ "$network_mode" != "public" ]]; then
-        if ! iptables -t nat -C POSTROUTING -s "$private_subnet" ! -d "$private_subnet" -j MASQUERADE 2>/dev/null; then
-          nft add table ip nat 2>/dev/null || true
-          nft add table ip6 nat 2>/dev/null || true
-          nft add chain ip nat POSTROUTING '{ type nat hook postrouting priority srcnat ; policy accept ; }' 2>/dev/null
-          nft add chain ip6 nat POSTROUTING '{ type nat hook postrouting priority srcnat ; policy accept ; }' 2>/dev/null
-          nft add table ip filter 2>/dev/null || true
-          nft add chain ip filter FORWARD '{ type filter hook forward priority filter; policy accept; }' 2>/dev/null || true
-          nft add chain ip filter INPUT '{ type filter hook input priority filter; policy accept; }' 2>/dev/null || true
-          nft add chain ip filter OUTPUT '{ type filter hook output priority filter; policy accept; }' 2>/dev/null || true
-          if ! nft list chain ip filter INPUT | grep -q "iifname \"ocbr0\" accept"; then
-            nft add rule ip filter INPUT iifname "ocbr0" accept
-          fi
-          if ! nft list chain ip filter OUTPUT | grep -q "iifname \"ocbr0\" accept"; then
-            nft add rule ip filter OUTPUT iifname "ocbr0" accept
-          fi
-          if ! nft list chain ip nat POSTROUTING | grep -q "ip saddr $private_subnet ip daddr != $private_subnet masquerade"; then
-            nft add rule ip nat POSTROUTING ip saddr "$private_subnet" ip daddr != "$private_subnet" masquerade 2>/dev/null
-            nft add rule ip6 nat POSTROUTING ip6 saddr "$ipv6_private_subnet" ip6 daddr != "$ipv6_private_subnet" masquerade 2>/dev/null
-          fi
-        fi
-      fi
-      ip rule add from "$sub" table 200 2>/dev/null || true
-	  ip -6 rule add from fd00:99aa::/64 table 200 2>/dev/null || true
+    if [[ "$target_host" == "$(hostname -s)" ]]; then
+      _oneclick_install_guest "$vps_name" "$master_image_source" "$source_format" "$disk_size" "$vps_ram" \
+        "$vps_cpu" "$os_version" "$net_flag" "$input" "${ONECLICK_VPS_STORAGE_DIR:-}" || exit 1
+    else
+      remote_dir="/var/lib/libvirt/images/${input##*/}"
+      remote_cmd=(ansible "$target_host" -i "$fleet_root/inventory.yml" -u oneclick -b)
+      "${remote_cmd[@]}" -m command -a "mkdir -m 0700 $remote_dir" || exit 1
+      trap 'rm -rf -- "$input"; "${remote_cmd[@]}" -m file -a "path=$remote_dir state=absent" || true' EXIT
+      "${remote_cmd[@]}" -m copy -a "src=$input/ dest=$remote_dir/ mode=0600" || exit 1
+      "${remote_cmd[@]}" -m copy -a "src=$master_image_source dest=$remote_dir/image mode=0600" || exit 1
+      {
+        echo '#!/bin/bash'
+        declare -f _oneclick_disk_dir _oneclick_install_guest
+        printf '_oneclick_install_guest '
+        printf '%q ' "$vps_name" "$remote_dir/image" "$source_format" "$disk_size" "$vps_ram" \
+          "$vps_cpu" "$os_version" "$net_flag" "$remote_dir"
+        echo
+      } > "$input/install" || exit 1
+      "${remote_cmd[@]}" -m script -a "$input/install" || exit 1
     fi
-    virsh destroy "$vps_name" 2>/dev/null || true
-    virsh undefine "$vps_name" 2>/dev/null || true
-	if ! command -v genisoimage &>/dev/null; then
-      if command -v apt-get &>/dev/null; then
-        apt-get update
-		apt-get install -y genisoimage &>/dev/null
-      elif command -v dnf &>/dev/null; then
-	    if ! dnf install -y genisoimage &> /dev/null; then
-          dnf install -y cdrkit-genisoimage &>/dev/null || dnf -y install xorriso &> /dev/null
-		fi
-		if command -v xorrisofs &> /dev/null; then
-		  ln -s /usr/bin/xorrisofs /usr/bin/genisoimage 2>/dev/null
-		  systemctl enable --now virtqemud.socket
-          systemctl enable --now virtqemud-ro.socket
-          systemctl enable --now virtqemud-admin.socket
-          systemctl enable --now virtnetworkd.socket
-          systemctl enable --now virtstoraged.socket
-          systemctl enable --now virtnodedevd.socket
-          systemctl enable --now virtqemud.service
-		fi
-      fi
-    fi
-	cp "$meta_data_file" "$work_dir/meta-data"
-    cp "$user_data_file" "$work_dir/user-data"
-    rm -f "$iso_path"
-	if command -v genisoimage &> /dev/null; then
-      if [[ "$is_windows" -eq 1 ]]; then
-        mkisofs -o "$iso_path" -V cidata -J -r -iso-level 1 "$work_dir/"
-      elif [[ -f "$network_config_file" ]]; then
-        cp "$network_config_file" "$work_dir/network-config"
-        genisoimage -output "$iso_path" -volid CIDATA -joliet -rock "$work_dir/user-data" "$work_dir/meta-data" "$work_dir/network-config"
-      else
-        genisoimage -output "$iso_path" -volid CIDATA -joliet -rock "$work_dir/user-data" "$work_dir/meta-data"
-      fi
-	else
-	  error "genisoimage has not been installed properly."
-	fi
-    sync
-    sleep 1
-    if [ ! -s "$iso_path" ]; then
-      error '=== ISO GENERATION CRASH: File not written or empty ===' >&2
-      return 1
-    fi
-    VIRT_TYPE_FLAG="--virt-type kvm"
-    if virt-install --help 2>&1 | grep -q -- '\-\-type'; then
-      if ! virt-install --help 2>&1 | grep -q -- '\-\-virt-type'; then
-        VIRT_TYPE_FLAG="--type kvm"
-      fi
-    fi
-	if ! command -v virt-install >/dev/null 2>&1; then
-      if command -v dnf >/dev/null 2>&1; then
-        dnf groupinstall -y "Virtualization Host"
-        dnf install -y libvirt-daemon-kvm qemu-kvm libvirt
-      elif command -v apt-get >/dev/null 2>&1; then
-        apt-get update
-        apt-get install -y libvirt-daemon-system libvirt-clients bridge-utils
-      else
-        return 1
-      fi
-    fi
-	install_dep "virt-install" "type virt-install" "virt-install" "$pkg_mgr" true
-	mkdir -p /var/log/one-click/${vps_name}/virt-engine
-    virt-install \
-      --name "$vps_name" \
-      --memory $vps_ram \
-      --vcpus $vps_cpu \
-      --cpu host-passthrough \
-      --disk path="$disk_path",format=qcow2,bus=virtio,boot.order=1 \
-      --disk path="$iso_path",device=cdrom,format=raw,boot.order=2 \
-      $net_flag \
-      $VIRT_TYPE_FLAG \
-      --osinfo $os_version \
-      --import \
-      --graphics vnc,listen=0.0.0.0 \
-      --console pty,target_type=serial \
-      --noautoconsole | tee "/var/log/one-click/virt-engine/${vps_name}-virtoutput.log"
-	rm -f /tmp/${vps_name}_user_data.yml /tmp/${vps_name}_meta_data.yml
-  else
-    info "Preparing ${target_host}'s LVM script."
-	local remote_target_script="/etc/one-click/virtualization/initialize_storage.sh"
-    local meta_data_file="${stage_dir}/meta-data"
-	write_peer_vps_vg_allocation
-	info "Pushing VG creation script to [$target_host] hypervisor."
-	remote_dest_dir=$(dirname "$remote_target_script")
-    ANSIBLE_HOST_KEY_CHECKING=False \
-    ANSIBLE_INTERPRETER_DISCOVERY=ignore \
-    ANSIBLE_SSH_TIMEOUT=3 \
-    ANSIBLE_GATHERING=explicit \
-    ANSIBLE_SSH_ARGS='-C -o IdentityFile=/home/oneclick/.ssh/id_ed25519 -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519' \
-      ansible "$target_host" \
-      -i /etc/one-click/fleet/inventory.yml \
-      -u oneclick --become \
-      -m command \
-      -a "mkdir -p $remote_dest_dir $IMG_STORAGE_PATH" 2>/dev/null | sed -En "{
-	    s/([^|]*) \| ([^|!=]*) .*/${orange}[\2] Controller => \1 ${magenta}Ensuring directories exist on $vps_name.${reset}/p
-      }
-	"
-    ANSIBLE_HOST_KEY_CHECKING=False \
-    ANSIBLE_INTERPRETER_DISCOVERY=ignore \
-	ANSIBLE_SSH_TIMEOUT=3 \
-    ANSIBLE_GATHERING=explicit \
-    ANSIBLE_SSH_ARGS='-C -o IdentityFile=/home/oneclick/.ssh/id_ed25519 -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519' \
-      ansible "$target_host" \
-      -i /etc/one-click/fleet/inventory.yml \
-      -u oneclick --become \
-      -m copy -a "src=$storage_script dest=$remote_target_script mode=0755" 2> /dev/null | sed -En "{
-	    s/([^|]*) \| ([^|!=]*) .*/${orange}[\2] Controller => \1 ${magenta}LVM preparation on $vps_name currently processing.${reset}/p
-      }
-	"
-	info "Preparing LVM partitioning on [$target_host]."
-    ANSIBLE_HOST_KEY_CHECKING=False \
-    ANSIBLE_INTERPRETER_DISCOVERY=ignore \
-    ANSIBLE_SSH_TIMEOUT=3 \
-    ANSIBLE_GATHERING=explicit \
-    ANSIBLE_SSH_ARGS='-C -o IdentityFile=/home/oneclick/.ssh/id_ed25519 -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519' \
-      ansible "$target_host" \
-      -i /etc/one-click/fleet/inventory.yml \
-      -u oneclick --become \
-      -m shell -a "sudo bash $remote_target_script $disk_size $vps_name $IMG_STORAGE_PATH $VG_ALLOC" 2> /dev/null | sed -E "{
-	    /changed/I s/([^|]*) \| ([^|!=]*) .*/${orange}[\2] Controller => \1 ${magenta}Preparing logical volume for $vps_name on $target_host.${reset}/
-      }
-    "
-    echo "instance-id: ${vps_name}" > "$meta_data_file"
-    ANSIBLE_HOST_KEY_CHECKING=False \
-	ANSIBLE_SSH_TIMEOUT=3 \
-    ANSIBLE_GATHERING=explicit \
-	  ANSIBLE_SSH_ARGS='-C -o IdentityFile=/home/oneclick/.ssh/id_ed25519 -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519' \
-	  ansible "$target_host" \
-      -i /etc/one-click/fleet/inventory.yml \
-      -u oneclick --become \
-      -m copy -a "src=$user_data_file dest=/tmp/${vps_name}_user_data.yml" &> /dev/null
-    echo "${orange}[CHANGED]${yellow} Controller => $target_host ${magenta} Copied $user_data_file to /tmp/${vps_name}_user_data.yml${reset}"
-	ANSIBLE_HOST_KEY_CHECKING=False \
-	ANSIBLE_SSH_TIMEOUT=3 \
-    ANSIBLE_GATHERING=explicit \
-	  ANSIBLE_SSH_ARGS='-C -o IdentityFile=/home/oneclick/.ssh/id_ed25519 -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519' \
-	  ansible "$target_host" \
-      -i /etc/one-click/fleet/inventory.yml \
-      -u oneclick --become \
-      -m copy -a "src=$meta_data_file dest=/tmp/${vps_name}_meta_data.yml" &> /dev/null
-    echo "${orange}[CHANGED]${yellow} Controller => $target_host ${magenta} Copied $meta_data_file to /tmp/${vps_name}_meta_data.yml${reset}"
-    if [[ "$network_mode" == "public" ]]; then
-      info "Syncing static Netplan network configuration matrix metadata."
-      ANSIBLE_HOST_KEY_CHECKING=False \
-	  ANSIBLE_SSH_TIMEOUT=3 \
-      ANSIBLE_GATHERING=explicit \
-	    ANSIBLE_SSH_ARGS='-C -o IdentityFile=/home/oneclick/.ssh/id_ed25519 -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519' \
-		ansible "$target_host" \
-        -i /etc/one-click/fleet/inventory.yml \
-        -u oneclick --become \
-        -m copy -a "src=$network_config_file dest=/tmp/${vps_name}_network_config.yml" &> /dev/null
-	  echo "${orange}[CHANGED]${yellow} Controller => $target_host ${magenta} Copied $network_config_file to /tmp/${vps_name}_network_config.yml${reset}"
-    fi
-    info "Streaming OS image to $target_host."
-    ANSIBLE_HOST_KEY_CHECKING=False \
-	  ANSIBLE_SSH_TIMEOUT=3 \
-      ANSIBLE_GATHERING=explicit \
-	  ANSIBLE_SSH_ARGS='-C -o IdentityFile=/home/oneclick/.ssh/id_ed25519 -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519' \
-	  ansible "$target_host" \
-      -i /etc/one-click/fleet/inventory.yml \
-      -u oneclick --become \
-      -m copy -a "src=$master_image_source dest=$disk_path" &> /dev/null
-    echo "${orange}[CHANGED]${yellow} Controller => $target_host ${magenta} Copied $master_image_source to $disk_path ${reset}"
-    info "Deploying server with cloud-init on $target_host hypervisor"
-	local private_subnet="192.168.250.0/24"
-	local ipv6_private_subnet=fd00:99aa::/64
-	local sub="$private_subnet"
-	mkdir -p /var/log/one-click/virt-engine/
-    ANSIBLE_HOST_KEY_CHECKING=False \
-	  ANSIBLE_SSH_TIMEOUT=3 \
-      ANSIBLE_GATHERING=explicit \
-	  ANSIBLE_SSH_ARGS='-C -o IdentityFile=/home/oneclick/.ssh/id_ed25519 -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519' \
-	  ansible "$target_host" \
-      -i /etc/one-click/fleet/inventory.yml \
-      -u oneclick --become \
-      -m shell -a "
-        qemu-img resize \"$disk_path\" \"${disk_size}\" 2>/dev/null
-        if [[ "${network_mode}" != "public" ]] && ! ip rule show | grep -q \"$sub table 200\"; then
-          ip route add \"$sub\" dev ocbr0 proto kernel scope link table 200 2>/dev/null || true
-          if [[ -n \"${ipv6_private_subnet:-}\" ]]; then
-            ip -6 route add "$ipv6_private_subnet" dev ocbr0 proto kernel scope link table 200 2>/dev/null || true
-          fi
-          ip rule add from \"$sub\" table 200 2>/dev/null || true
-          if [[ -n \"${ipv6_private_subnet:-}\" ]]; then
-            ip -6 rule add from \"$ipv6_private_subnet\" table 200 2>/dev/null || true
-          fi
-		  iptables -I FORWARD -i ocbr0 -o $(ip route show default | awk '/default/ {print $5; exit}') -j ACCEPT 2>/dev/null || true
-		  ip6tables -I FORWARD -i ocbr0 -o $(ip -6 route show default | awk '/default/ {print $5; exit}') -j ACCEPT 2>/dev/null || true
-          #iptables -I FORWARD -i $(ip route show default | awk '/default/ {print $5; exit}') -o ocbr0 -m state --state RELATED,ESTABLISHED -j ACCEPT
-          if ! iptables -t nat -C POSTROUTING -s \"$private_subnet\" ! -d \"$private_subnet\" -j MASQUERADE 2>/dev/null; then
-            if ! iptables -t nat -I POSTROUTING -s \"$private_subnet\" ! -d \"$private_subnet\" -j MASQUERADE 2>/dev/null; then
-              nft add table ip nat 2>/dev/null || true
-			  nft add table ip6 nat 2>/dev/null || true
-              nft add chain ip nat POSTROUTING '{ type nat hook postrouting priority srcnat \; policy accept \; }' 2>/dev/null
-			  nft add chain ip6 nat POSTROUTING '{ type nat hook postrouting priority srcnat \; policy accept \; }' 2>/dev/null
-              if ! nft list chain ip nat POSTROUTING | grep -q \"ip saddr $private_subnet ip daddr != $private_subnet masquerade\"; then
-                nft add rule ip nat POSTROUTING ip saddr \"$private_subnet\" ip daddr != \"$private_subnet\" masquerade 2>/dev/null
-				nft add rule ip6 nat POSTROUTING ip saddr \"$ipv6_private_subnet\" ip daddr != \"$ipv6_private_subnet\" masquerade 2>/dev/null
-              fi
-            fi
-          fi
-          ip rule add from 192.168.250.0/24 table 200 2>/dev/null || true
-		  ip -6 rule add from fd00:99aa::/64 table 200 2>/dev/null || true
-        fi
-        virsh destroy \"$vps_name\" 2>/dev/null || true
-        virsh undefine \"$vps_name\" 2>/dev/null || true
-        work_dir=\"/tmp/build_${vps_name}\"
-        mkdir -p \"\$work_dir\"
-		if ! command -v genisoimage &>/dev/null; then
-          if command -v apt-get &>/dev/null; then
-            sudo apt-get update
-		    sudo apt-get install -y genisoimage &>/dev/null
-          elif command -v dnf &>/dev/null; then
-            if ! sudo dnf install -y genisoimage &> /dev/null; then
-              sudo dnf install -y cdrkit-genisoimage &>/dev/null || dnf -y install xorriso &> /dev/null
-		    fi
-		    if command -v xorrisofs &> /dev/null; then
-              sudo ln -s /usr/bin/xorrisofs /usr/bin/genisoimage 2>/dev/null
-              sudo systemctl enable --now virtqemud.socket
-              sudo systemctl enable --now virtqemud-ro.socket
-              sudo systemctl enable --now virtqemud-admin.socket
-              sudo systemctl enable --now virtnetworkd.socket
-              sudo systemctl enable --now virtstoraged.socket
-              sudo systemctl enable --now virtnodedevd.socket
-              sudo systemctl enable --now virtqemud.service
-		    fi
-          fi
-        fi
-        cp /tmp/${vps_name}_user_data.yml \"\$work_dir/user-data\"
-        cp /tmp/${vps_name}_meta_data.yml \"\$work_dir/meta-data\"
-        iso_path=\"/var/lib/libvirt/images/${vps_name}_cloudinit.iso\"
-        rm -f \"\$iso_path\"
-		if [ -f "/tmp/${vps_name}_network_config.yml" ]; then
-          cp /tmp/${vps_name}_network_config.yml \"\$work_dir/network-config\"
-          genisoimage -output \"\$iso_path\" -volid CIDATA -joliet -rock \"\$work_dir/user-data\" \"\$work_dir/meta-data\" \"\$work_dir/network-config\" #&>/dev/null
-        else
-          genisoimage -output \"\$iso_path\" -volid CIDATA -joliet -rock \"\$work_dir/user-data\" \"\$work_dir/meta-data\" #&>/dev/null
-        fi
-        sync
-		chmod 644 \"\$iso_path\"
-        sleep 1
-        if [ ! -s \"\$iso_path\" ]; then
-          echo '=== ISO GENERATION CRASH: File not written or empty ===' >&2
-          exit 1
-        fi
-        VIRT_TYPE_FLAG=\"--virt-type kvm\"
-        if virt-install --help 2>&1 | grep -q -- '--type'; then
-          if ! virt-install --help 2>&1 | grep -q -- '--virt-type'; then
-            VIRT_TYPE_FLAG=\"--type kvm\"
-          fi
-        fi
-        mkdir -p /var/log/one-click/${vps_name}/virt-engine
-        virt-install \
-          --name \"$vps_name\" \
-          --memory $vps_ram \
-          --vcpus $vps_cpu \
-          --cpu host-passthrough \
-          --disk path=\"$disk_path\",format=qcow2,bus=virtio \
-          --disk path=\"\$iso_path\",device=cdrom \
-          $net_flag \
-          \$VIRT_TYPE_FLAG \
-          --osinfo $os_version \
-          --import \
-          --graphics vnc,listen=0.0.0.0 \
-          --console pty,target_type=serial \
-          --noautoconsole
-        rm -rf \"\$work_dir\"
-        rm -f /tmp/${vps_name}_user_data.yml /tmp/${vps_name}_meta_data.yml
-      " | tee "/var/log/one-click/virt-engine/${vps_name}-virtoutput.log" | sed -En '/Starting install./,$p'
+  ) 2>&1 | tee "$virt_log"); then
+    error "VM creation failed on [$target_host]. See $virt_log."
+    return 1
   fi
-  virt_error=$(sed -n "/ERROR/s/ERROR/${red}[&]${reset}/p" "/var/log/one-click/virt-engine/${vps_name}-virtoutput.log")
-  if [[ -z "$virt_error" ]]; then
-    success "VPS successfully deployed."
-  else
-    echo "$virt_error"
-    if [[ "$virt_error" =~ "Unknown OS name" ]]; then
-      warn "Deployment failed due to unknown OS release."
-    fi
-    error "VPS deployement failed!"
-	return 1
-  fi
+  info "Confirmed boot disk for $vps_name. Waiting for the guest."
   if [[ "$is_windows" -eq 1 ]]; then
     info "Launching VNC console"
     fleet_vps_web_console "$vps_name" "$target_host"
   fi
   if [[ "$network_mode" != "public" ]]; then
-    info "Aquiring IP."
+    info "Requesting IP address."
     sed -i "1d" "$FLEET_AVAILABLE_IPS_FILE"
     echo "$vps_private_ip" >> "$FLEET_USED_IPS_FILE"
     rm -rf "$stage_dir"
@@ -12903,186 +12046,48 @@ EOF
     echo "${public_ip%%/*}" >> "$FLEET_USED_IPS_FILE"
   fi
   local ledger_file="/etc/one-click/virtualization/inventory.json"
-  [[ ! -f "$ledger_file" ]] && echo "[]" > "$ledger_file"
-  if [[ "$network_mode" == "public" ]]; then
-    local mode_ip="$public_ip"
-	local mode_int="br0"
+  local mode_int=oneclick-nat mode_ip=$vps_private_ip path_ip=nat_ip
+  local target_mac="" target_vps_ip="" remote_vps_ip="" local_vps_ip=""
+  local deadline=$((SECONDS + 600)) lease_data temp_ledger
+  if [[ "$network_mode" == public ]]; then
+    mode_ip="$public_ip"
+    path_ip=public_ip
+    target_vps_ip="${public_ip%%/*}"
   else
-    local mode_ip="$vps_private_ip"
-	local mode_int="oneclick-nat"
-  fi
-  [[ "$network_mode" == "public" ]] && mode_ip="$public_ip"
-  if [[ "$target_host" == "$(hostname -s)" ]]; then
-    local_vps_ip=$(while true; do
-      if virsh list --state-running --name | grep -q "^$vps_name$"; then
-        break
-      else
-        sleep 2
-      fi
-    done
-    mac=$(virsh domiflist "$vps_name" | awk -v intf="$mode_int" '$0 ~ intf {print $5}')
-    echo "$mac" > macfile
-    vps_f_ip=""
-    while [ -z "$vps_f_ip" ]; do
-	  if [[ "$network_mode" == "public" ]]; then
-	    vps_f_ip="${public_ip%%/*}"
-	  else
-        vps_f_ip=$(virsh net-dhcp-leases "$mode_int" | awk -v m="$mac" '$3==m && $5 !~ ":" {sub("/24","",$5);print $5}')
-	  fi
-      [ -n "$vps_f_ip" ] && break
-      sleep 2
-    done
-    echo "$vps_f_ip" | grep -E -o "([0-9]{1,3}\.){3}[0-9]{1,3}" | head -n 1)
-  else
-    remote_vps_ip=$(ANSIBLE_HOST_KEY_CHECKING=False \
-	    ANSIBLE_SSH_TIMEOUT=3 \
-        ANSIBLE_GATHERING=explicit \
-        ANSIBLE_SSH_ARGS='-C -o IdentityFile=/home/oneclick/.ssh/id_ed25519 -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519' \
-        ansible "$target_host" \
-        -i /etc/one-click/fleet/inventory.yml \
-        -u oneclick --become \
-        -m shell -a "
-		target_mac=\$(virsh domiflist \"$vps_name\" | awk -v intf=\"$mode_int\" '\$0 ~ intf {print \$5}')
-		virsh net-dhcp-leases \"$mode_int\" | awk -v m=\"\$target_mac\" '\$3==m && \$5 !~ \":\" {sub(\"/24\",\"\",\$5);print \$5}'
-	  " 2> /dev/null
-	)
-  fi
-  [[ "$network_mode" == "public" ]] && path_ip=public_ip || path_ip=nat_ip
-  local updated_json
-  updated_json=$(jq ". += [{
-    \"name\": \"$vps_name\",
-    \"host\": \"$target_host\",
-    \"mode\": \"$network_mode\",
-    \"primary_ip\": \"$mode_ip\",
-    \"password\": \"$raw_password\",
-    \"cluster_private_ip\": \"${vps_private_ip:-N/A}\",
-    \"$path_ip\": \"${remote_vps_ip:-${local_vps_ip:-N/A}}\",
-    \"ram\": \"${vps_ram}MB\",
-    \"cpu\": \"$vps_cpu\",
-    \"disk\": \"$disk_size\",
-    \"image\": \"$base_image_name\",
-    \"created_at\": \"$(date -u +"%Y-%m-%dT%H:%M:%SZ")\"
-  }]" "$ledger_file")
-  echo "$updated_json" > "$ledger_file"
-  if [[ "$network_mode" == "public" ]]; then
-    local_vps_ip="${public_ip%%/*}"
-    remote_vps_ip="${public_ip%%/*}"
-  fi
-  if [ -z "${remote_vps_ip:-${local_vps_ip:-}}" ]; then
-    error "Failed to capture allocation state for $vps_name"
-    exit 1
-  fi
-  if [[ "$target_host" == "$CONTROLLER_NAME" ]]; then
-    while true; do
-      vm_state=$(virsh list --state-running --name 2> /dev/null)
-      if echo "$vm_state" | grep -q "$vps_name"; then
-        success "Hypervisor state active: QEMU container has successfully locked hardware."
-        break
-      fi
-      printf "\r$(tput setaf 79)[PROBE]${reset}    -> Probing hypervisor state."
-      sleep 3
-    done
-  else
-    while true; do
-      local vm_state=$(ANSIBLE_HOST_KEY_CHECKING=False \
-	    ANSIBLE_SSH_TIMEOUT=3 \
-        ANSIBLE_GATHERING=explicit \
-	    ANSIBLE_SSH_ARGS='-C -o IdentityFile=/home/oneclick/.ssh/id_ed25519 -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519' \
-	    ansible "$target_host" \
-        -i /etc/one-click/fleet/inventory.yml \
-        -u oneclick --become \
-        -m shell -a "sudo virsh -c qemu:///system list --name --state-running 2>/dev/null | sed '/^\$/d' | xargs")
-      if echo "$vm_state" | grep -q "$vps_name"; then
-        success "Hypervisor state active: QEMU container has successfully locked hardware."
-        break
-      fi
-      printf "\r$(tput setaf 79)[PROBE]${reset}    -> Probing hypervisor state."
-      sleep 3
-    done
-  fi
-  echo
-  if [[ -z "$public_ip" ]]; then
-    local info_msg="Polling hypervisor DHCP table for dynamic MAC allocation."
-  else
-    local info_msg="Aquiring MAC if virtual MAC was not provided"
-  fi
-  info "$info_msg"
-  if [[ -z "$virtual_mac" ]]; then
-    if [[ "$target_host" == "$(hostname -s)" ]]; then
-      local target_mac=$(cat macfile)
-      rm -f macfile
-    else
-      local target_mac=$(ANSIBLE_HOST_KEY_CHECKING=False \
-        ANSIBLE_SSH_TIMEOUT=3 \
-        ANSIBLE_GATHERING=explicit \
-        ANSIBLE_SSH_ARGS='-C -o IdentityFile=/home/oneclick/.ssh/id_ed25519 -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519' \
-        ansible "$target_host" \
-        -i /etc/one-click/fleet/inventory.yml \
-        -u oneclick --become \
-        -m shell -a "virsh domiflist '$vps_name' | awk -v intf=\"$mode_int\" '\$0 ~ intf {print \$5}'" 2>/dev/null \
-        | grep -E -o "([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}" | head -n 1)
-    fi
-  else
-    local target_mac="$virtual_mac"
-  fi
-  if [ -z "$target_mac" ]; then
-    error "Unable to resolve interface MAC link layer."
-    exit 1
-  fi
-  remote_vps_ip=""
-  local_vps_ip=""
-  local loop_counter=0
-  set +e
-  local saved_err_trap
-  saved_err_trap=$(trap -p ERR)
-  trap '' ERR
-  while [ $loop_counter -lt 45 ]; do
-    if [[ "$network_mode" != "public" ]]; then
+    info "Waiting for $vps_name to acquire a DHCP lease."
+    while (( SECONDS < deadline )); do
       if [[ "$target_host" == "$(hostname -s)" ]]; then
-        local_vps_ip=$(virsh net-dhcp-leases "$mode_int" | awk -v m="$target_mac" '$3==m {print $5}' | cut -d'/' -f1 | grep -E -o "([0-9]{1,3}\.){3}[0-9]{1,3}" | head -n 1)
-	  else
-        printf "\r$(tput setaf 49)[POLL]${reset} Querying network lease table (Attempt $((loop_counter + 1))/45).$(tput el)"
-        remote_vps_ip=$(ANSIBLE_HOST_KEY_CHECKING=False \
-	      ANSIBLE_SSH_TIMEOUT=3 \
-          ANSIBLE_GATHERING=explicit \
-          ANSIBLE_SSH_ARGS='-C -o IdentityFile=/home/oneclick/.ssh/id_ed25519 -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519' \
-          ansible "$target_host" \
-            -i /etc/one-click/fleet/inventory.yml \
-            -u oneclick --become \
-            -m shell -a "virsh net-dhcp-leases \"$mode_int\" | awk -v m='$target_mac' '\$3==m {print \$5}' | cut -d'/' -f1" 2>/dev/null \
-            | grep -E -o "([0-9]{1,3}\.){3}[0-9]{1,3}" | head -n 1)
-	  fi
-	fi
-	if [[ "$network_mode" != "public" ]]; then
-      if [ -n "${remote_vps_ip:-${local_vps_ip}}" ]; then
-        break
+        if [[ -z "$target_mac" ]]; then
+          target_mac=$(virsh domiflist "$vps_name" | awk -v net="$mode_int" '$3==net && !seen++ {print $5}') || return 1
+        fi
+        lease_data=$(virsh net-dhcp-leases "$mode_int") || return 1
+        target_vps_ip=$(awk -v m="$target_mac" '$3==m && $4=="ipv4" {split($5,ip,"/"); print ip[1]; exit}' <<< "$lease_data")
+      else
+        lease_data=$(ANSIBLE_HOST_KEY_CHECKING=False ANSIBLE_SSH_TIMEOUT=20 ansible "$target_host" \
+          -i /etc/one-click/fleet/inventory.yml -u oneclick -b -m shell \
+          -a "mac=\$(virsh domiflist '$vps_name' | awk '\$3==\"oneclick-nat\" && !seen++ {print \$5}')
+              virsh net-dhcp-leases oneclick-nat | awk -v m=\"\$mac\" '\$3==m && \$4==\"ipv4\" {print \$5}'") || return 1
+        target_vps_ip=$(awk -F/ '/^[0-9.]+\/[0-9]+$/ {print $1; exit}' <<< "$lease_data")
       fi
-	else
-  	  if [[ -n "$public_ip" ]]; then
-	    break
-	  fi
-	fi
-    loop_counter=$((loop_counter + 1))
-    sleep 2
-  done
-  if [[ -n "$saved_err_trap" ]]; then
-    eval "$saved_err_trap"
-  else
-    trap - ERR
+      [[ -z "$target_vps_ip" ]] || break
+      sleep 4
+    done
   fi
-  set -e
-  if [[ "$network_mode" != "public" ]]; then
-    target_vps_ip="${local_vps_ip:-${remote_vps_ip:-${vps_private_ip:-}}}"
-  else
-    target_vps_ip="${public_ip///*}"
-  fi
-  if [[ -z "$target_vps_ip" ]]; then
-    if [[ "$network_mode" == "public" ]]; then
-	  error "Failed to bond $target_vps_ip"
-	else
-      error "Target failed to broadcast a DHCP lease request in time."
-	fi
-    exit 1
+  [[ -n $target_vps_ip ]] || { error "No DHCP lease for $vps_name within 600 seconds."; return 1; }
+  remote_vps_ip=$target_vps_ip
+  local_vps_ip=$target_vps_ip
+  if [[ ! -e $ledger_file ]]; then (umask 077; echo '[]' >"$ledger_file") || return 1; fi
+  chmod 600 "$ledger_file" || return 1
+  temp_ledger=$(mktemp "$ledger_file.XXXXXX") || return 1
+  if ! jq --arg name "$vps_name" --arg host "$target_host" --arg mode "$network_mode" \
+    --arg primary_ip "$mode_ip" --arg cluster_private_ip "${vps_private_ip:-N/A}" \
+    --arg ip_field "$path_ip" --arg ip "$target_vps_ip" --arg ram "${vps_ram}MB" \
+    --arg cpu "$vps_cpu" --arg disk "$disk_size" --arg image "$base_image_name" \
+    'map(del(.password)) + [{ $name, $host, $mode, $primary_ip, $cluster_private_ip,
+       ($ip_field): $ip, $ram, $cpu, $disk, $image, created_at: (now | todateiso8601)}]' \
+       "$ledger_file" >"$temp_ledger" || ! mv -f "$temp_ledger" "$ledger_file"; then
+    rm -f -- "$temp_ledger"
+    return 1
   fi
   echo
   if [[ "$network_mode" != "public" ]]; then
@@ -13092,42 +12097,16 @@ EOF
   fi
   sleep 2
   info "Finalizing the build of $vps_name ($target_vps_ip)"
-  set +e
   if [[ "$target_host" == "$(hostname -s)" ]]; then
-    info "Initiating local hypervisor deployment for ${vps_name}."
-	virsh autostart $vps_name &> /dev/null || true
-    sleep 2
-    if sudo virsh start $vps_name &> /dev/null; then
-      sleep 20
-      ssh_ready=0
-    else
-      sleep 20
-      if ! ping -c1 ${target_vps_ip%%/*} &> /dev/null; then
-        error "$vps_name is down"
-        return 1
-      fi
-    fi
-    sleep 15
-    ssh_ready=0
-    counter=0
-    local_reset_check="/tmp/reset-check-${vps_name}"
-    if [[ -z "$target_vps_ip" ]]; then
-      error "Failed to resolve valid target IP address mapping properties for ${vps_name}"
-      return 1
-    fi
-    warn "Please wait! This may take some time."
+    info "Checking guest readiness on $target_host."
+    virsh autostart "$vps_name" || return 1
+    local ssh_ready=0 counter=0
     while [ $counter -lt 50 ]; do
       if [[ "$is_windows" -eq 1 ]]; then
         if virsh qemu-agent-command "$vps_name" \
           '{"execute":"guest-ping"}' &>/dev/null; then
           ssh_ready=1
           break
-        else
-          if [[ ! -f "$local_reset_check" ]]; then
-            touch "$local_reset_check"
-            virsh reset "$vps_name"
-            sleep 20
-          fi
         fi
         counter=$((counter + 1))
         sleep 2
@@ -13135,23 +12114,16 @@ EOF
         if ssh -i /etc/one-click/fleet/keys/id_ed25519 \
           -o StrictHostKeyChecking=no \
           -o UserKnownHostsFile=/dev/null \
-          -o ConnectTimeout=2 \
+          -n -o BatchMode=yes -o ConnectTimeout=12 \
           -o PasswordAuthentication=no \
           oneclick@"$target_vps_ip" "echo HEALTH_CHECK_OK" &> /dev/null; then
             ssh_ready=1
             break
-        else
-          if [[ ! -f "$local_reset_check" ]]; then
-            touch "$local_reset_check"
-            virsh reset "$vps_name"
-            sleep 20
-          fi
         fi
         counter=$((counter + 1))
         sleep 2
       fi
     done
-    rm -f "$local_reset_check"
     if [ "$ssh_ready" -ne 1 ]; then
       error "Local boot validation timed out. Target guest $vps_name is unresponsive."
       return 1
@@ -13161,11 +12133,11 @@ EOF
       info "Use the VNC link above to track the progress"
     else
       success "Guest network active. Executing payload."
-      ssh \
+      if ! timeout 1200 ssh -o BatchMode=yes -o ConnectTimeout=20 \
         -i /etc/one-click/fleet/keys/id_ed25519 \
-        -o StrictHostKeyChecking=no \
-        -o UserKnownHostsFile=/dev/null \
-          oneclick@"$target_vps_ip" << EOC
+        -o StrictHostKeyChecking=accept-new \
+        oneclick@"$target_vps_ip" 'bash -se' << EOC
+set -e
 if command -v apt-get >/dev/null; then
   sudo apt-get update -y
   sudo apt-get install -y -o DPkg::Lock::Timeout=120 \
@@ -13191,13 +12163,20 @@ elif command -v yum >/dev/null; then
     curl \
     qemu-guest-agent \
     iptables-services
+else
+  echo "Unsupported package manager" >&2
+  exit 1
 fi
 sudo systemctl daemon-reload
-echo "$(cat $fleet_root/keys/id_ed25519.pub)" >> /home/oneclick/.ssh/authorized_keys
-sudo systemctl enable --now qemu-guest-agent 2>/dev/null || true
-sudo systemctl enable --now wg-quick@one-click 2>/dev/null || true
+sudo systemctl start qemu-guest-agent
+sudo systemctl enable --now wg-quick@one-click
+sudo systemctl is-active --quiet qemu-guest-agent
+sudo systemctl is-active --quiet wg-quick@one-click
 EOC
-      success "Local Linux KVM node ${vps_name} deployed successfully!"
+      then
+        error "Guest package or service setup failed for $vps_name."
+        return 1
+      fi
     fi
   else
     info "Initiating remote hypervisor deployment for ${vps_name}."
@@ -13210,67 +12189,20 @@ EOC
       -i /etc/one-click/fleet/inventory.yml \
       -u oneclick --become \
       -m shell -a "
-        sudo virsh autostart $vps_name &> /dev/null || true
-        sleep 2
-        if sudo virsh start $vps_name &> /dev/null; then
-          sleep 20
-          ssh_ready=0
-        else
-          if ! ping -c1 $remote_vps_ip &> /dev/null; then
-            echo \"[ERROR] $vps_name is down\"
-          fi
-        fi
+        set -e
+        sudo virsh autostart '$vps_name'
         counter=0
-        ssh_ready=0
-        local_reset_check="/tmp/reset-check-${vps_name}"
-        while [ \$counter -lt 50 ]; do
-          if [[ \"$is_windows\" -eq 1 ]]; then
-            if virsh qemu-agent-command "$vps_name" \
-              '{\"execute\":\"guest-ping\"}' &>/dev/null; then
-              ssh_ready=1
-              break
-            else
-              if [[ ! -f \"\$local_reset_check\" ]]; then
-                touch \"\$local_reset_check\"
-                virsh reset \"$vps_name\"
-                sleep 20
-              fi
-            fi
-            counter=$((counter + 1))
-            sleep 2
-          else
-            if ssh -i /home/oneclick/.ssh/id_ed25519 \\
-              -o StrictHostKeyChecking=no \\
-              -o UserKnownHostsFile=/dev/null \\
-              -o ConnectTimeout=2 \\
-              -o PasswordAuthentication=no \\
-               oneclick@$remote_vps_ip \"echo HEALTH_CHECK_OK\" &> /dev/null; then
-                ssh_ready=1
-                break
-            else
-              if [[ ! -f reset-check ]]; then
-                touch reset-check
-                echo \"Health Check \$counter\"
-                if [[ \"\$counter\" =~ ^[2468]\$ || \"\$counter\" =~ ^[0-9][24680] ]]; then
-                  sudo virsh reset $vps_name
-			    fi
-                sleep 20
-              fi
-            fi
-            counter=\$((\$counter + 1))
-            sleep 2
-          fi
+        while [ \"\$counter\" -lt 50 ]; do
+          if ssh -n -i /home/oneclick/.ssh/id_ed25519 -o ConnectTimeout=12 -o BatchMode=yes \
+              -o StrictHostKeyChecking=accept-new oneclick@$remote_vps_ip true 2>/dev/null; then break; fi
+          counter=\$((counter+1))
+          sleep 3
         done
-        rm -f reset-check
-        if [[ \"$is_windows\" -eq 1 ]]; then
-          printf \"\$(tput setaf 2)[SUCCESS]\$(tput sgr 0) %s\n\" \"Local Windows KVM node ${vps_name} deployed successfully!\" \"Payload executing in the background\"
-          echo \"[INFO] Use the VNC link above to track the progress\"
-        else
-          ssh \\
-            -i /home/oneclick/.ssh/id_ed25519 \\
-            -o StrictHostKeyChecking=no \\
-            -o UserKnownHostsFile=/dev/null \\
+        [ \"\$counter\" -lt 50 ] || exit 1
+        if [ \"$is_windows\" != 1 ]; then
+          ssh -i /home/oneclick/.ssh/id_ed25519 -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=20 \\
             oneclick@$remote_vps_ip << 'EOC'
+set -e
 if command -v apt-get >/dev/null; then
   while sudo fuser /var/lib/dpkg/lock-frontends >/dev/null 2>&1; do
     sleep 2
@@ -13304,19 +12236,17 @@ elif command -v yum >/dev/null; then
     iptables-services
 fi
 sudo systemctl daemon-reload
-sudo systemctl enable --now qemu-guest-agent 2> /dev/null || true
-sudo systemctl enable --now wg-quick@one-click 2> /dev/null || true
-sudo wg-quick up one-click 2> /dev/null || true
+sudo systemctl start qemu-guest-agent
+sudo systemctl enable --now wg-quick@one-click
+sudo systemctl is-active --quiet qemu-guest-agent
+sudo systemctl is-active --quiet wg-quick@one-click
 echo \"$(cat $fleet_root/keys/id_ed25519.pub)\" >> /home/oneclick/.ssh/authorized_keys
-echo \"${green}[SUCCESS]${reset} Remote guest kvm node ${vps_name} deployed successfully!\"
 EOC
         fi
-      " 2> /dev/null
+      " || { error "Remote guest setup failed."; return 1; }
   fi
-  success "$vps_name built on $target_host successfully."
-  sleep 5
   info "Adding $vps_name to fleet"
-  fleet_add "$target_vps_ip" "$vps_name" 22 "" "$vps_private_ip" no "vps-peer"
+  fleet_add "$target_vps_ip" "$vps_name" 22 "" "$vps_private_ip" no "vps-peer" || return 1
   for current_domain in "${domains_to_provision[@]}"; do
     dns_bind_create_zone "$current_domain"
   done
@@ -13352,7 +12282,6 @@ EOC
       "${cyan}Cluster Mesh IP:${reset}   $vps_private_ip" \
       "${cyan}Remote Desktop:${reset}    RDP Port 3389" \
       "${cyan}User Account:${reset}      Administrator" \
-      "${cyan}Access Password:${reset}   $raw_password" \
       "================================================================="
     success "Windows Virtual Private Server $vps_name successfully spawned on target host: $target_host!"
     info "" "Preparing visual finalization of $vps_name installation."
@@ -13365,11 +12294,7 @@ EOC
       "=================================================================" \
       "         ${lime}INSTALLING ONE-CLICK ON $vps_name${reset}" \
       "================================================================="
-    set +e
-    fl_ssh "${vps_private_ip:-${target_vps_ip}}"
-    set -e
-    sleep 5
-    clear
+    fl_ssh "${vps_private_ip:-${target_vps_ip}}" || return 1
     printf "$(tput setaf 197)[VPS] ${blue}%s${reset}\n" \
       "=================================================================" \
       "                ${green}VIRTUAL PRIVATE SERVER DEPLOYED${reset}" \
@@ -13388,14 +12313,12 @@ EOC
       "${cyan}Mesh Routing GW:${reset}   10.10.0.1" \
       "${cyan}Resource Profile:${reset}  $vps_cpu Cores / $vps_ram MB RAM / $disk_size Disk" \
       "${cyan}User Account:${reset}      oneclick" \
-      "${cyan}Access Password:${reset}   $raw_password" \
 	  "${lime}Use${blue} one-click --ssh $vps_name${lime} to connect to your peer" \
       "================================================================="
     success "Virtual private server $vps_name successfully spawned on target host: $target_host!"
     trap - EXIT INT TERM ERR
     exit 0
   fi
-  rm -f "/tmp/build_${clean_vps_name}" 2>/dev/null || true
 )
 write_win_files() {
   local dir="$1"
@@ -13817,7 +12740,6 @@ prep_windows() {
   local build_dir="/etc/one-click/tmp/win_builder_${out_name}"
   local password="$4"
   local required_gb="${5:-${REQ_BUFFER:-50}}"
-  local storage_script="/etc/one-click/virtualization/initialize_storage.sh"
   local virtio_iso_url="https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.262-1/virtio-win.iso"
   local cloudbase_url="https://www.cloudbase.it/downloads/CloudbaseInitSetup_Stable_x64.msi"
   local cloudbase_github_url="https://github.com/cloudbase/cloudbase-init/releases/download/1.1.8/CloudbaseInitSetup_1_1_8_x64.msi"
@@ -13846,16 +12768,6 @@ prep_windows() {
   local inv_ip=""
   local free_kb free_gb build_pid
   mkdir -p "$build_dir" "$dest_dir"
-  vg_name=one_click_vg
-  if ! vgdisplay "$vg_name" &>/dev/null; then
-    write_peer_vps_vg_allocation
-    bash "$storage_script" \
-      "$disk_size" \
-      "$vps_name" \
-      "$dest_dir" \
-      "$VG_ALLOC" \
-      "$ALLOC_THRESHOLD"
-  fi
   if [ -f "/etc/one-click/fleet/keys/id_ed25519" ]; then
     ssh_key="/etc/one-click/fleet/keys/id_ed25519"
   elif [ -f "/home/oneclick/.ssh/id_ed25519" ]; then
@@ -14775,7 +13687,8 @@ fleet_vps_reinstall() {
   local raw_password="$3"
   local win_language="${4:-}"
   local target_vps_ip="${5:-}"
-  local is_windows=${6:-0}
+  local is_windows=${6:-0} management_port="${7:-22}"
+  fleet_valid_port "$management_port" || { error "Invalid management SSH port."; return 1; }
   local inventory="/etc/one-click/fleet/inventory.yml"
   local clean_os=""
   local os_version_raw=""
@@ -14920,59 +13833,57 @@ fleet_vps_reinstall() {
     fi
   fi
 
-  local install_cmd=""
-  info "Packaging WireGuard profile for Linux target [$vps_name]."
-  if ! scp -i /etc/one-click/fleet/keys/id_ed25519 \
+  local install_cmd="" scp_host="${pass//[][]}"
+  [[ "$scp_host" != *:* ]] || scp_host="[$scp_host]"
+  info "Packaging WireGuard profile for target [$vps_name]."
+  if ! scp -P "$management_port" -i /etc/one-click/fleet/keys/id_ed25519 \
       -o StrictHostKeyChecking=no \
       -o UserKnownHostsFile=/dev/null \
-      "$local_wg_src" "oneclick@${pass//[][]}:/tmp/one-click.conf"; then
-    error "Failed to stage WireGuard profile on ${vps_name} [${pass}]."
+      "$local_wg_src" "oneclick@$scp_host:/tmp/one-click.conf"; then
+    error "Failed to stage WireGuard profile on $vps_name [$pass]."
     return 1
   fi
-
+  local -a install_args
   if [[ "$clean_os" == "netboot.xyz" || -z "$os_version" ]]; then
-    install_cmd="sudo bash reinstall.sh ${clean_os} \"/tmp/one-click.conf\""
+    install_args=("$clean_os" /tmp/one-click.conf)
   elif [[ "$is_windows" -eq 1 ]]; then
-    install_cmd="sudo bash reinstall.sh windows --image-name \"${iso_name}\" \
-      --username \"onclick-admin\" \
-      --password \"${raw_password}\" \
-      --lang \"${WIN_LANG}\" \
-      --iso \"${iso_url}\" \
-      --rdp-port 3389"
+    install_args=(windows --image-name "$iso_name" --username onclick-admin --password "$raw_password"
+      --lang "$WIN_LANG" --iso "$iso_url" --rdp-port 3389)
   else
-    install_cmd="sudo bash reinstall.sh ${clean_os} ${os_version} --ssh-key \"${keys}\" \"/tmp/one-click.conf\""
+    install_args=("$clean_os" "$os_version" --ssh-key "$keys" /tmp/one-click.conf)
   fi
+  printf -v install_cmd '%q ' "${install_args[@]}"
   info "Resolved Targeting Parameter Context: [${clean_os} ${os_version}]"
-  info "Triggering unattended target re-image sequence on ${vps_name} [${pass}]."
+  info "Triggering unattended target re-image sequence on $vps_name [$pass]."
   local ssh_opts=(
     -i /etc/one-click/fleet/keys/id_ed25519
+    -p "$management_port"
     -o StrictHostKeyChecking=no
     -o UserKnownHostsFile=/dev/null
     -o ConnectTimeout=5
     -q -T
   )
   local ssh_success=1
-  ssh "${ssh_opts[@]}" "oneclick@${pass//[][]}" << EOF
-    set -e
-    rm -f reinstall || true
-    cat > reinstall << RST
-    (curl -O -s https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.sh || wget -qO- https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.sh > reinstall.sh ) \
-      || { echo "Download failed"; exit 1; }
-    chmod +x reinstall.sh || { echo "chmod failed"; exit 1; }
-    ${install_cmd} \
-      | sed -Eu '/(Password: .)....(.).*/s//\1xxxx\2x/' \
-      | sed -Eu "N;s,\nUsername:,\n                         _ _      _    \n  ___  _ __   ___    ___\| \(_\) ___\| \| __\n / _ \\\| '_ \\\ / _ \\\  / __\| \| \|/ __\| \|/ /\n\| \(_\) \| \| \| \|  __/ \| \(__\| \| \| \(__\|   < \n \\\___/\|_\| \|_\|\\\___\|  \\\___\|_\|_\|\\\___\|_\|\\\_\\\&,"
-
-      echo "ONE-CLICK IS AWAITING A REBOOT"
-      sleep 3 && sudo reboot || true
-RST
-      bash reinstall
+  if ssh "${ssh_opts[@]}" "oneclick@${pass//[][]}" 'bash -s' <<EOF
+set -euo pipefail
+umask 077
+work=\$(mktemp -d)
+trap 'rm -rf -- "\$work"' EXIT
+cd "\$work"
+curl -fsSL --proto '=https' --proto-redir '=https' --max-time 90 -o reinstall.sh https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.sh ||
+  wget -qO reinstall.sh https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.sh
+test -s reinstall.sh
+bash -n reinstall.sh
+sudo bash reinstall.sh $install_cmd | sed -Eu 's/(Password:[[:space:]]*).*/\1xxxxxxxx/I'
+echo "ONE-CLICK IS AWAITING A REBOOT"
+sleep 3
+sudo reboot
 EOF
-  if [[ "$?" -eq 0 ]]; then
+  then
     ssh_success=0
   fi
   if [[ "$ssh_success" -eq 0 ]]; then
-    success "Fleet peer ${vps_name} has successfully restarteds."
+    success "Fleet peer ${vps_name} accepted the reboot request."
     info "Please use the following VNC console settings to track the rest of the installation." \
       "Or start a new session with ${lime}one-click --vnc $vps_name${reset} to configure Windows if the session has expired."
   else
@@ -15274,21 +14185,16 @@ fl_ssh() {
   fi
   for key in /home/oneclick/.ssh/id_ed25519 /etc/one-click/fleet/keys/id_ed25519; do
     [[ -e "$key" ]] || continue
-    ssh -tt -i "$key" -p "$port" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 "$ssh_target" "
-      echo -e \"nameserver 10.10.0.1\\nnameserver 8.8.8.8\\nnameserver 1.1.1.1\\nnameserver fd00:99aa::1\\nnameserver 2001:4860:4860::8888\" | sudo tee -a /etc/resolv.conf >/dev/null
-	  if [[ -d /tmp ]]; then
-	    oc_path=/tmp/one-click.sh
-	  else
-        oc_path=/root/one-click.sh
-	  fi
-	  if [ ! -f /usr/local/bin/one-click ]; then
-	    sudo curl -fsSL https://raw.githubusercontent.com/SiteHUB-NG/One-Click/main/one-click.sh -o \"\$oc_path\" && \
-          sudo bash \"\$oc_path\" setup && \
-          sudo rm -f \"\$oc_path\"
-	  fi
-	  exit 0
-	"
-    if [[ $? -eq 0 ]]; then
+    if ssh -n -i "$key" -p "$port" -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
+        -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 "$ssh_target" 'sudo -n bash -ec "
+          test -s /etc/one-click/state/services.state
+          test -s /etc/one-click/fleet/inventory.yml
+          test -s /etc/one-click/virtualization/inventory.json
+          systemctl is-active --quiet wg-quick@one-click
+          systemctl is-active --quiet qemu-guest-agent
+          test -s /home/oneclick/.ssh/id_ed25519
+          /usr/local/bin/one-click --version
+        "'; then
       return 0
     fi
   done
@@ -15339,7 +14245,7 @@ fleet_console() {
   if [[ "$active" != "yes" ]]; then
     ANSIBLE_HOST_KEY_CHECKING=False
     ANSIBLE_SSH_TIMEOUT=5
-    ansible-playbook -i /etc/one-click/fleet/inventory.yml /etc/one-click/fleet/playbooks/vps_console.yml -e "target=$parent_host" &> /dev/null | sed -En "/task/I {
+    ansible-playbook -i /etc/one-click/fleet/inventory.yml /etc/one-click/fleet/playbooks/vps_console.yml -e "target=$parent_host" 2>&1 | sed -En "/task/I {
 	    N;
 		s/.*\[([^]]*).*\n(.*)/$(tput setaf 244)\2 ${blue}=> ${magenta}\1${reset}/p
 	  };
@@ -15515,40 +14421,60 @@ normalize_memory() {
       ;;
   esac
 }
-fleet_vps_image_fetch() {
-  local image_url="$1"
-  local custom_name="${2:-}"
-  local is_windows="${3:-}"
-  local host="${4:-}"
-  local password="${5:-}"
-  local storage_dir="/etc/one-click/virtualization/images"
-  mkdir -p "$storage_dir"
-  local file_name
-  if [[ -n "$custom_name" ]]; then
-    file_name="$custom_name"
-  else
-    file_name=$(basename "$image_url")
-  fi
-  local destination_path="${storage_dir}/${file_name}"
-  if [[ -f "$destination_path" ]]; then
-    warn "Image asset '$file_name' is already available in the local cache. Skipping download."
+fleet_vps_image_fetch() (
+  local image_url="$1" custom_name="${2:-}" is_windows="${3:-0}" host="${4:-}" password="${5:-}"
+  local storage_dir="/etc/one-click/virtualization/images" file_name destination_path tmp
+  file_name="${custom_name:-$(basename "${image_url%%\?*}")}"
+  [[ "$file_name" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || { error "Invalid image name."; return 1; }
+  mkdir -p "$storage_dir" || return 1
+  destination_path="${storage_dir}/${file_name}"
+  _oneclick_image_tools || return 1
+  if [[ -e "$destination_path" || -L "$destination_path" ]]; then
+    _oneclick_verify_image "$destination_path" >/dev/null || { error "Cached image '$file_name' failed validation."; return 1; }
+    info "Using verified cached image '$file_name'."
     return 0
   fi
-  info "Fetching base cloud image asset from: $image_url"
-  printf "${cyan}[DOWNLOAD]${blue} Saving target destination to: ${magenta}${destination_path}${reset}\n"
-  if [[ "$is_windows" -eq 1 ]]; then
-    prep_windows "$image_url" "${custom_name/.*}" "$host" "$password"
-  else
-    if curl -L -o "$destination_path" "$image_url"; then
-      chmod 644 "$destination_path"
-      success "Image '$file_name' successfully fetched and registered into local master storage."
-    else
-      error "Failed to download cloud image from the remote provider."
-      rm -f "$destination_path"
-      return 1
-    fi
+  if [[ "$is_windows" == 1 ]]; then
+    prep_windows "$image_url" "${custom_name/.*}" "$host" "$password" || return 1
+    _oneclick_verify_image "$destination_path" >/dev/null || { error "Prepared Windows image failed validation."; return 1; }
+    return 0
   fi
-}
+  info "Fetching cloud image '$file_name'."
+  tmp=$(mktemp "$storage_dir/.download.XXXXXXXX") || return 1
+  trap 'rm -f -- "$tmp"' EXIT
+  if ! curl --fail --location --show-error --proto '=http,https' --proto-redir '=http,https' \
+      --connect-timeout 20 --speed-limit 1024 --speed-time 120 --output "$tmp" -- "$image_url"; then
+    error "Image download failed."
+    return 1
+  fi
+  _oneclick_verify_image "$tmp" >/dev/null || { error "Downloaded image '$file_name' failed validation."; return 1; }
+  ln -T -- "$tmp" "$destination_path" || return 1
+  success "Downloaded and validated image '$file_name'."
+)
+_oneclick_expand_disk() (
+  local vm="$1" size="$2" disk current requested state after
+  export LC_ALL=C
+  [[ "$size" =~ ^[1-9][0-9]{0,6}[MGT]$ ]] || return 1
+  exec 8>"/run/lock/one-click-vps-backup-${vm}.lock" || return 1
+  flock -n 8 || return 1
+  disk=$(virsh domblklist "$vm" --details | awk '$1=="file" && $2=="disk" && $3=="vda" {print $4}') || return 1
+  [[ "$disk" == "/var/lib/libvirt/images/$vm.qcow2" || "$disk" == /*/one-click-libvirt/images/"$vm.qcow2" ]] &&
+    [[ -f "$disk" && ! -L "$disk" && "$(realpath -e "$disk")" == "$disk" ]] || return 1
+  current=$(virsh domblkinfo "$vm" vda | awk '/^Capacity:/ {print $2}') || return 1
+  requested=$(numfmt --from=iec "$size") || return 1
+  [[ "$current" =~ ^[1-9][0-9]*$ && "$requested" =~ ^[1-9][0-9]*$ ]] && (( requested > current )) || {
+    echo "Disk expansion requires a larger size than the current capacity." >&2
+    return 1
+  }
+  state=$(virsh domstate "$vm") || return 1
+  case "$state" in
+    running) virsh blockresize "$vm" vda "${requested}B" || return 1 ;;
+    'shut off') qemu-img resize -f qcow2 "$disk" "$requested" || return 1 ;;
+    *) return 1 ;;
+  esac
+  after=$(virsh domblkinfo "$vm" vda | awk '/^Capacity:/ {print $2}') || return 1
+  [[ "$after" == "$requested" ]]
+)
 fleet_vps_modify() {
   local vps_name="$1"
   local target_host="$2"
@@ -15568,6 +14494,12 @@ fleet_vps_modify() {
       *) error "Invalid hardware modification option specified."; return 1 ;;
     esac
   done
+  [[ "$vps_name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$target_host" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
+  [[ -z "$new_ram" || "$new_ram" =~ ^[1-9][0-9]{0,8}[MmGg]?$ ]] || return 1
+  [[ -z "$new_cpu" || "$new_cpu" =~ ^[1-9][0-9]{0,3}$ ]] || return 1
+  [[ -z "$expand_disk" || "$expand_disk" =~ ^[1-9][0-9]{0,6}[MGTmgt]$ ]] || return 1
+  if [[ -n "$new_ram" ]]; then new_ram=$(normalize_memory "$new_ram") || return 1; fi
+  expand_disk="${expand_disk^^}"
   . "/etc/one-click/fleet/controller.env"
   info "Initiating target configuration adjustments for instance: $vps_name."
   local libvirt_cmds=""
@@ -15584,25 +14516,7 @@ fleet_vps_modify() {
       virsh setvcpus "$vps_name" "$new_cpu" --config || local_fail=1
     fi
     if [[ -n "$expand_disk" ]]; then
-      local target_disk_path="/var/lib/libvirt/images/${vps_name}.qcow2"
-      if [[ -f "$target_disk_path" ]]; then
-        local current_virtual_bytes
-        current_virtual_bytes=$(qemu-img info --output=json "$target_disk_path" | jq -r '."virtual-size"')
-        local requested_bytes
-        requested_bytes=$(numfmt --from=iec "$expand_disk" 2>/dev/null)
-        if [[ -z "$requested_bytes" ]]; then
-          error "Invalid storage formatting suffix token passed: $expand_disk (Use format like 20G, 100G)"
-          return 1
-        fi
-        if [[ "$requested_bytes" -le "$current_virtual_bytes" ]]; then
-          error "Storage Fault: Shrinking QCOW2 virtual disks is completely blocked to prevent volume corruption."
-          echo "Current Virtual Size: $(numfmt --to=iec --format="%.1f" "$current_virtual_bytes")"
-          echo "Requested Size:       $(numfmt --to=iec --format="%.1f" "$requested_bytes")"
-          return 1
-        fi
-      fi
-      qemu-img resize "$target_disk_path" "$expand_disk" || local_fail=1
-      virsh blockresize "$vps_name" "$target_disk_path" "$expand_disk" || local_fail=1
+      _oneclick_expand_disk "$vps_name" "$expand_disk" || local_fail=1
     fi
     if [[ "$local_fail" -eq 0 ]] && virsh list --all | grep -q " $vps_name "; then
       warn "Hardware modifications written locally to XML storage. Please power cycle the VM to apply changes."
@@ -15630,25 +14544,8 @@ if [[ -n "$new_cpu" ]]; then
   virsh setvcpus "$vps_name" "$new_cpu" --config
 fi
 
-if [[ -n "$expand_disk" ]]; then
-  target_disk_path="/var/lib/libvirt/images/${vps_name}.qcow2"
-  if [[ ! -f "\$target_disk_path" ]]; then
-    echo "VM disk not found: \$target_disk_path" >&2
-    exit 1
-  fi
-  current_virtual_bytes=\$(qemu-img info --output=json "\$target_disk_path" | jq -r '."virtual-size"')
-  requested_bytes=\$(numfmt --from=iec "$expand_disk" 2>/dev/null || true)
-  if [[ -z "\$requested_bytes" ]]; then
-    echo "Invalid storage formatting suffix token: $expand_disk" >&2
-    exit 1
-  fi
-  if [[ "\$requested_bytes" -le "\$current_virtual_bytes" ]]; then
-    echo "Storage shrinking is blocked. Requested size must be larger than the current virtual disk." >&2
-    exit 1
-  fi
-  qemu-img resize "\$target_disk_path" "$expand_disk"
-  virsh blockresize "$vps_name" "\$target_disk_path" "$expand_disk"
-fi
+$(declare -f _oneclick_expand_disk)
+if [[ -n "$expand_disk" ]]; then _oneclick_expand_disk "$vps_name" "$expand_disk" || exit 1; fi
 virsh dumpxml --inactive "$vps_name" | python3 -c '
 import sys
 import xml.etree.ElementTree as ET
@@ -15660,7 +14557,6 @@ vcpu = root.find("vcpu")
 if cpu and (vcpu is None or vcpu.text != cpu or vcpu.get("current", cpu) != cpu):
     sys.exit(1)
 ' "$new_ram" "$new_cpu"
-if [[ -n "$expand_disk" ]]; then [[ \$(qemu-img info --output=json "\$target_disk_path" | jq -r '."virtual-size"') == \$requested_bytes ]] || exit 1; fi
 echo ONECLICK_MODIFY_CONFIRMED
 EOF
 )
@@ -15682,14 +14578,15 @@ EOF
 }
 fleet_vps_list() {
   local json_inventory="/etc/one-click/virtualization/inventory.json"
-  if [[ ! -f "$json_inventory" ]]; then
-    echo -e "${red}Error: JSON inventory file not found at $json_inventory${reset}"
-    return 1
+  if [[ ! -e "$json_inventory" ]]; then
+    echo "No VPS instances found."
+    return 0
   fi
   if ! command -v jq &>/dev/null; then
     echo -e "${red}Error: 'jq' is required to parse $json_inventory${reset}"
     return 1
   fi
+  jq -e 'type=="array"' "$json_inventory" >/dev/null || { error "Invalid VPS inventory."; return 1; }
   local vps_names=()
   local hypervisors=()
   local ip_addrs=()
@@ -15721,7 +14618,7 @@ fleet_vps_list() {
   printf "${blue}└──────┴───────────────────┴──────────────────────────┴────────────────────┘${reset}\n"
   local selection
   while true; do
-    read -rp "Select a VPS number [0-${total_nodes}] to view it's information: " selection
+    read -rp "Select a VPS number [0-${total_nodes}] for details: " selection || return 0
     if [[ "$selection" == "0" ]]; then
       return 0
     elif [[ "$selection" =~ ^[0-9]+$ ]] && (( selection >= 1 && selection <= total_nodes )); then
@@ -15739,8 +14636,9 @@ fleet_vps_info() {
   local inventory_json="/etc/one-click/virtualization/inventory.json"
   local inventory_file="/etc/one-click/fleet/inventory.yml"
   local target_host
-  target_host=$(jq -r ".[] | select(.name == \"$target_vm\") | .host" "$inventory_json" 2>/dev/null | head -1)
-  if [[ -z "$target_host" || "$target_host" == "null" ]]; then
+  [[ "$target_vm" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
+  target_host=$(jq -r --arg vm "$target_vm" '[.[] | select(.name==$vm) | .host] | if length==1 then .[0] else empty end' "$inventory_json") || return 1
+  if [[ ! "$target_host" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
     error "Target VM '$target_vm' could not be resolved to an active cluster hypervisor."
     return 1
   fi
@@ -15749,59 +14647,49 @@ fleet_vps_info() {
   if [[ ! -f "$private_key" ]]; then
     private_key="/home/oneclick/.ssh/id_ed25519"
   fi
-  local target_ip
-  target_ip=$(ANSIBLE_SSH_ARGS="-C -o IdentityFile=$private_key" ansible-inventory -i "$inventory_file" --host "$target_host" 2>/dev/null | jq -r '.ansible_host // empty')
-  if [[ -z "$target_ip" ]]; then
-    error "Network Routing Fault: Could not map host '$target_host' to an active IP matrix."
+  local metric_payload inventory_host target_port target_ip
+  inventory_host=$(ansible-inventory -i "$inventory_file" --host "$target_host") || return 1
+  target_ip=$(jq -er '.ansible_host' <<< "$inventory_host") || return 1
+  target_port=$(jq -er '.ansible_port // 22' <<< "$inventory_host") || return 1
+  [[ "$target_ip" =~ ^[A-Za-z0-9][A-Za-z0-9.:%-]*$ && "$target_port" =~ ^[0-9]{1,5}$ ]] || return 1
+  if ! metric_payload=$(ssh -T -i "$private_key" -p "$target_port" -o BatchMode=yes -o ConnectTimeout=10 \
+    -o StrictHostKeyChecking=accept-new "oneclick@${target_ip}" "sudo -n bash -s -- '$target_vm'" <<'METRICS'
+set -euo pipefail
+export LC_ALL=C
+vm=$1
+state=$(virsh domstate "$vm")
+domain=$(virsh dominfo "$vm")
+live=$(awk '/^Used memory:/ {print $3}' <<< "$domain")
+config=$(awk '/^Max memory:/ {print $3}' <<< "$domain")
+cpus=$(awk '/^CPU\(s\):/ {print $2}' <<< "$domain")
+target=$(virsh domblklist "$vm" --details | awk '$2=="disk" && !found {print $3; found=1}')
+[[ -n "$target" ]]
+block=$(virsh domblkinfo "$vm" "$target")
+capacity=$(awk '/^Capacity:/ {print $2}' <<< "$block")
+allocated=$(awk '/^Allocation:/ {print $2}' <<< "$block")
+rx=0; tx=0
+if [[ "$state" == running ]]; then
+  iface=$(virsh domiflist "$vm" | awk '$1 ~ /^vnet/ && !found {print $1; found=1}')
+  if [[ -n "$iface" ]] && stats=$(virsh domifstat "$vm" "$iface"); then
+    rx=$(awk '$2=="rx_bytes" {print $3}' <<< "$stats")
+    tx=$(awk '$2=="tx_bytes" {print $3}' <<< "$stats")
+  fi
+fi
+printf '%s|%s|%s|%s|%s|%s|%s|%s\n' "$state" "$live" "$config" "$cpus" "$capacity" "$allocated" "${rx:-0}" "${tx:-0}"
+METRICS
+  ); then
+    error "Failed to retrieve live metrics for '$target_vm' on [$target_host]."
     return 1
   fi
-  local metric_payload
-  metric_payload=$(ssh -i "$private_key" -o StrictHostKeyChecking=no "oneclick@${target_ip}" "sudo bash -c '
-    VM_STATE=\$(virsh domstate \"$target_vm\" 2>/dev/null || echo \"UNKNOWN\")
-    if [ \"\$VM_STATE\" = \"UNKNOWN\" ]; then
-      echo \"ERROR: VM not registered on this node core layer.\"
-      exit 1
-    fi
-    LIVE_MEM=\$(virsh dominfo \"$target_vm\" | grep \"Used memory:\" | awk \"{print \\\$3}\" | tr -d \"[:space:]\")
-    CONF_MEM=\$(virsh dominfo \"$target_vm\" | grep \"Max memory:\" | awk \"{print \\\$3}\" | tr -d \"[:space:]\")
-    VCPUS=\$(virsh dominfo \"$target_vm\" | grep \"CPU(s):\" | awk \"{print \\\$2}\" | tr -d \"[:space:]\")
-    REBOOT_PENDING=\"NO\"
-    if [ \"\$VM_STATE\" = \"running\" ] && [ -n \"\$LIVE_MEM\" ] && [ -n \"\$CONF_MEM\" ] && [ \"\$LIVE_MEM\" -ne \"\$CONF_MEM\" ]; then
-      REBOOT_PENDING=\"YES\"
-    fi
-    DISK_PATH=\"/var/lib/libvirt/images/${target_vm}.qcow2\"
-    VIRT_SIZE=\"0\"
-    DISK_SIZE=\"0\"
-    if [ -f \"\$DISK_PATH\" ]; then
-      VIRT_SIZE=\$(qemu-img info --output=json \"\$DISK_PATH\" | jq -r \".\\\"virtual-size\\\"\")
-      DISK_SIZE=\$(qemu-img info --output=json \"\$DISK_PATH\" | jq -r \".\\\"actual-size\\\"\")
-    fi
-    VNET_INT=\$(virsh domiflist \"$target_vm\" | grep \"vnet\" | awk \"{print \\\$1}\" | head -n 1)
-    RX_BYTES=0
-    TX_BYTES=0
-    if [ -n \"\$VNET_INT\" ] && [ \"\$VM_STATE\" = \"running\" ]; then
-      RX_BYTES=\$(virsh domifstat \"$target_vm\" \"\$VNET_INT\" | grep \"rx bytes\" | awk \"{print \\\$3}\")
-      TX_BYTES=\$(virsh domifstat \"$target_vm\" \"\$VNET_INT\" | grep \"tx bytes\" | awk \"{print \\\$3}\")
-    fi
-    echo \"STATE=\\\"\$VM_STATE\\\"\"
-    echo \"LIVEMEM=\\\"\${LIVE_MEM:-0}\\\"\"
-    echo \"CONFMEM=\\\"\${CONF_MEM:-0}\\\"\"
-    echo \"VCPUS=\\\"\${VCPUS:-0}\\\"\"
-    echo \"REBOOT=\\\"\$REBOOT_PENDING\\\"\"
-    echo \"VIRTSIZE=\\\"\${VIRT_SIZE:-0}\\\"\"
-    echo \"DISKSIZE=\\\"\${DISK_SIZE:-0}\\\"\"
-    echo \"RXBYTES=\\\"\${RX_BYTES:-0}\\\"\"
-    echo \"TXBYTES=\\\"\${TX_BYTES:-0}\\\"\"
-  '")
-  if [[ $? -ne 0 || "$metric_payload" == *"ERROR"* ]]; then
-    error "Failed to retrieve real-time data metrics from target host subsystem."
-    echo "$metric_payload"
-    return 1
-  fi
-  local STATE LIVEMEM CONFMEM VCPUS REBOOT VIRTSIZE DISKSIZE RXBYTES TXBYTES
-  eval "$(echo "$metric_payload" | grep -E '^(STATE|LIVEMEM|CONFMEM|VCPUS|REBOOT|VIRTSIZE|DISKSIZE|RXBYTES|TXBYTES)=')"
+  local STATE LIVEMEM CONFMEM VCPUS REBOOT=NO VIRTSIZE DISKSIZE RXBYTES TXBYTES metric
+  IFS='|' read -r STATE LIVEMEM CONFMEM VCPUS VIRTSIZE DISKSIZE RXBYTES TXBYTES <<< "$metric_payload"
+  for metric in "$LIVEMEM" "$CONFMEM" "$VCPUS" "$VIRTSIZE" "$DISKSIZE" "$RXBYTES" "$TXBYTES"; do
+    [[ "$metric" =~ ^[0-9]+$ ]] || { error "Incomplete metrics for '$target_vm'."; return 1; }
+  done
+  [[ "$VIRTSIZE" != 0 ]] || { error "No guest disk capacity reported by libvirt."; return 1; }
+  if [[ "$STATE" == running && "$LIVEMEM" != "$CONFMEM" ]]; then REBOOT=YES; fi
   local formatted_live_mem="0 KB (VM Offline)"
-  if [[ "$LIVEMEM" =~ ^[0-9]+$ ]] && [[ "$LIVEMEM" -gt 0 ]]; then
+  if [[ "$STATE" != "shut off" && "$LIVEMEM" -gt 0 ]]; then
     formatted_live_mem=$(numfmt --to=iec --from-unit=1024 "$LIVEMEM")
   fi
   local formatted_conf_mem="0 KB"
@@ -15828,15 +14716,15 @@ fleet_vps_info() {
   if [[ "$STATE" == "running" ]]; then
     state_color="${green}"
     STATE="RUNNING"
-  else
-    state_color="${red}"
+  elif [[ "$STATE" == "shut off" ]]; then
     STATE="POWERED OFF"
+  else
+    STATE="${STATE^^}"
   fi
   local reboot_output="${green}NO (Persistent Config Synced)${reset}"
   if [[ "$REBOOT" == "YES" ]]; then
     reboot_output="${red}YES (Pending Power Cycle to apply hardware edits)${reset}"
   fi
-  clear
   printf '%s\n' \
     "${blue}======================================================================${reset}" \
     "  ${magenta}VIRTUAL SERVER SPECIFICATION LEDGER:${reset}  ${yellow}$target_vm${reset}" \
@@ -15849,7 +14737,7 @@ fleet_vps_info() {
     "Active Running Memory (RAM):" "$formatted_live_mem" \
     "Scheduled Boot Memory (RAM):" "$formatted_conf_mem" \
     "Storage Allocation (Virtual):" "$formatted_virt_disk" \
-    "Storage Physical Footprint:" "$formatted_phys_disk (Thin-Pool Sliced)" \
+    "Storage Physical Footprint:" "$formatted_phys_disk" \
     "Network Traffic Ingress (RX):" "$formatted_rx" \
     "Network Traffic Egress (TX):" "$formatted_tx"
 
@@ -15968,7 +14856,7 @@ fleet_wg_add_user() {
     fi
   done
   if [[ -z "$allocated_ip" ]]; then
-    error "Subnet Exhaustion: The carved user /24 scope allocation block ($10.10.255.0/24$) has no free IPs remaining."
+    error "Subnet Exhaustion: The carved user /24 scope allocation block (10.10.255.0/24) has no free IPs remaining."
 	info "You can increase  the allocation in $user_json"
     return 1
   fi
@@ -16551,27 +15439,27 @@ password_strength() {
   # ==== Check pw length ====
   if [ ${#password} -le 7 ]; then
       error "${red}Weak${reset}: Password must be more than 7 characters."
-      set_password
+      return 1
   fi
   # ==== Ensure uppercase present ====
   if ! [[ "$password" =~ [A-Z] ]]; then
       error "${red}Weak${reset}: Must contain at least one uppercase letter."
-      set_password
+      return 1
   fi
   # ==== Ensure lowercase present ====
   if ! [[ "$password" =~ [a-z] ]]; then
       error "${red}Weak${reset}: Must contain at least one lowercase letter."
-      set_password
+      return 1
   fi
   # ==== Ensure integers are present ====
   if [[ ! "$password" =~ [0-9] ]]; then
       error "${red}Weak${reset}: Must contain at least one digit."
-      set_password
+      return 1
   fi
   # ==== Ensure special characters are present ====
   if [[ ! "$password" =~ [^a-zA-Z0-9] ]]; then
       error "${red}Weak${reset}: Must contain at least one special character."
-      set_password
+      return 1
   fi
   success "${green}Strong${reset}: Password meets all requirements."
   return 0
@@ -16581,12 +15469,12 @@ password_strength() {
 _one_click_fw_manager_decode() {
   local cmd="${1:-}" re
   oc_mgr_backend="" oc_mgr_zone="" oc_mgr_action="" oc_mgr_proto=""
-  oc_mgr_port="" oc_mgr_src="" oc_mgr_kind="" oc_mgr_family=""
-  re='^ufw (allow|deny|reject) proto (tcp|udp) from ([a-zA-Z0-9.:/]+) to any port ([0-9]+([:-][0-9]+)?)$'
+  oc_mgr_port="" oc_mgr_src="" oc_mgr_dst="" oc_mgr_kind="" oc_mgr_family=""
+  re='^ufw (allow|deny|reject) proto (tcp|udp) from ([a-zA-Z0-9.:/]+) to ([a-zA-Z0-9.:/]+) port ([0-9]+([:-][0-9]+)?)$'
   if [[ "$cmd" =~ $re ]]; then
     oc_mgr_backend=ufw oc_mgr_action="${BASH_REMATCH[1]}"
     oc_mgr_proto="${BASH_REMATCH[2]}" oc_mgr_src="${BASH_REMATCH[3]}"
-    oc_mgr_port="${BASH_REMATCH[4]}" oc_mgr_kind=port
+    oc_mgr_dst="${BASH_REMATCH[4]}" oc_mgr_port="${BASH_REMATCH[5]}" oc_mgr_kind=port
   else
     re='^firewall-cmd --zone=([a-zA-Z0-9_-]+) --add-port=([0-9]+(-[0-9]+)?)/(tcp|udp)$'
     if [[ "$cmd" =~ $re ]]; then
@@ -16594,12 +15482,12 @@ _one_click_fw_manager_decode() {
       oc_mgr_port="${BASH_REMATCH[2]}" oc_mgr_proto="${BASH_REMATCH[4]}"
       oc_mgr_action=allow oc_mgr_kind=port
     else
-      re='^firewall-cmd --zone=([a-zA-Z0-9_-]+) --add-rich-rule=.rule family="(ipv4|ipv6)" source address="([a-zA-Z0-9.:/]+)" port port="([0-9]+(-[0-9]+)?)" protocol="(tcp|udp)" (accept|drop|reject).$'
+      re='^firewall-cmd --zone=([a-zA-Z0-9_-]+) --add-rich-rule=.rule family="(ipv4|ipv6)"( source address="([a-zA-Z0-9.:/]+)")?( destination address="([a-zA-Z0-9.:/]+)")? port port="([0-9]+(-[0-9]+)?)" protocol="(tcp|udp)" (accept|drop|reject).$'
       if [[ "$cmd" =~ $re ]]; then
         oc_mgr_backend=firewalld oc_mgr_zone="${BASH_REMATCH[1]}"
-        oc_mgr_family="${BASH_REMATCH[2]}" oc_mgr_src="${BASH_REMATCH[3]}"
-        oc_mgr_port="${BASH_REMATCH[4]}" oc_mgr_proto="${BASH_REMATCH[6]}"
-        oc_mgr_action="${BASH_REMATCH[7]}" oc_mgr_kind=rich
+        oc_mgr_family="${BASH_REMATCH[2]}" oc_mgr_src="${BASH_REMATCH[4]}" oc_mgr_dst="${BASH_REMATCH[6]}"
+        oc_mgr_port="${BASH_REMATCH[7]}" oc_mgr_proto="${BASH_REMATCH[9]}"
+        oc_mgr_action="${BASH_REMATCH[10]}" oc_mgr_kind=rich
       else
         re="^firewall-cmd --zone=([a-zA-Z0-9_-]+) --add-rich-rule='rule port port=\"([0-9]+(-[0-9]+)?)\" protocol=\"(tcp|udp)\" (drop|reject)'$"
         if [[ "$cmd" =~ $re ]]; then
@@ -16615,23 +15503,27 @@ _one_click_fw_manager_decode() {
   fi
   [[ "$oc_mgr_proto" == tcp || "$oc_mgr_proto" == udp ]] || return 1
   valid_port "$oc_mgr_port" || return 1
-  if [[ -n "$oc_mgr_src" && "$oc_mgr_src" != any ]]; then
-    if [[ "$oc_mgr_src" == *:* ]]; then
-      valid_ipv6 "$oc_mgr_src" || return 1
-      [[ "$oc_mgr_backend" != firewalld || "$oc_mgr_family" == ipv6 ]] || return 1
+  local endpoint family=""
+  for endpoint in "$oc_mgr_src" "$oc_mgr_dst"; do
+    [[ -n "$endpoint" ]] || continue
+    [[ "$endpoint" == any && "$oc_mgr_backend" == ufw ]] && continue
+    if [[ "$endpoint" == *:* ]]; then
+      valid_ipv6 "$endpoint" && [[ "$family" != ipv4 ]] || return 1
+      family=ipv6
     else
-      valid_ip "$oc_mgr_src" || return 1
-      [[ "$oc_mgr_backend" != firewalld || "$oc_mgr_family" == ipv4 ]] || return 1
+      valid_ip "$endpoint" && [[ "$family" != ipv6 ]] || return 1
+      family=ipv4
     fi
-  fi
+  done
+  [[ "$oc_mgr_backend" != firewalld || "$oc_mgr_family" == "$family" ]] || return 1
   case "$oc_mgr_backend:$oc_mgr_kind:$oc_mgr_action" in
     ufw:port:allow|ufw:port:deny|ufw:port:reject|firewalld:port:allow|firewalld:rich:accept|firewalld:rich:drop|firewalld:rich:reject) ;;
     *) return 1 ;;
   esac
   [[ "$oc_mgr_backend" != firewalld || "$oc_mgr_zone" == public ]] || return 1
   if [[ "$oc_mgr_backend" == firewalld && "$oc_mgr_kind" == rich ]]; then
-    [[ ( -n "$oc_mgr_family" && -n "$oc_mgr_src" ) ||
-       ( -z "$oc_mgr_family" && -z "$oc_mgr_src" && "$oc_mgr_action" != accept ) ]] || return 1
+    [[ ( -n "$oc_mgr_family" && -n "$oc_mgr_src$oc_mgr_dst" ) ||
+       ( -z "$oc_mgr_family" && -z "$oc_mgr_src$oc_mgr_dst" && "$oc_mgr_action" != accept ) ]] || return 1
   fi
 }
 _one_click_fw_command_argv() {
@@ -16658,33 +15550,32 @@ _one_click_fw_command_argv() {
 }
 _one_click_fw_manager_plan() {
   _one_click_fw_manager_decode "$1" || return 1
-  printf '%s|%s|%s|%s|%s|%s|%s|%s\n' \
+  printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
     "$oc_mgr_backend" "$oc_mgr_zone" "$oc_mgr_action" "$oc_mgr_proto" \
-    "$oc_mgr_port" "$oc_mgr_src" "$oc_mgr_kind" "$oc_mgr_family"
+    "$oc_mgr_port" "$oc_mgr_src" "$oc_mgr_kind" "$oc_mgr_family" "$oc_mgr_dst"
 }
 _one_click_fw_manager_from_plan() {
-  local backend zone action proto port src kind family extra reconstructed
-  IFS='|' read -r backend zone action proto port src kind family extra <<< "${1:-}"
+  local backend zone action proto port src kind family dst extra reconstructed rich
+  IFS='|' read -r backend zone action proto port src kind family dst extra <<< "${1:-}"
   [[ -z "$extra" ]] || return 1
   case "$backend:$kind" in
     ufw:port)
-      reconstructed="ufw $action proto $proto from $src to any port $port" ;;
+      dst="${dst:-any}"
+      reconstructed="ufw $action proto $proto from $src to $dst port $port" ;;
     firewalld:port)
       reconstructed="firewall-cmd --zone=$zone --add-port=$port/$proto" ;;
     firewalld:rich)
-      if [[ -n "$family" && -n "$src" ]]; then
-        reconstructed="firewall-cmd --zone=$zone --add-rich-rule='rule family=\"$family\" source address=\"$src\" port port=\"$port\" protocol=\"$proto\" $action'"
-      elif [[ -z "$family" && -z "$src" ]]; then
-        reconstructed="firewall-cmd --zone=$zone --add-rich-rule='rule port port=\"$port\" protocol=\"$proto\" $action'"
-      else
-        return 1
-      fi
+      rich="rule"
+      [[ -z "$family" ]] || rich+=" family=\"$family\""
+      [[ -z "$src" ]] || rich+=" source address=\"$src\""
+      [[ -z "$dst" ]] || rich+=" destination address=\"$dst\""
+      reconstructed="firewall-cmd --zone=$zone --add-rich-rule='$rich port port=\"$port\" protocol=\"$proto\" $action'"
       ;;
     *) return 1 ;;
   esac
   _one_click_fw_manager_decode "$reconstructed" || return 1
-  [[ "$backend|$zone|$action|$proto|$port|$src|$kind|$family" == \
-     "$oc_mgr_backend|$oc_mgr_zone|$oc_mgr_action|$oc_mgr_proto|$oc_mgr_port|$oc_mgr_src|$oc_mgr_kind|$oc_mgr_family" ]]
+  [[ "$backend|$zone|$action|$proto|$port|$src|$kind|$family|$dst" == \
+     "$oc_mgr_backend|$oc_mgr_zone|$oc_mgr_action|$oc_mgr_proto|$oc_mgr_port|$oc_mgr_src|$oc_mgr_kind|$oc_mgr_family|$oc_mgr_dst" ]]
 }
 _one_click_fw_manager_argv() {
   local mode="${1:-apply}" rich
@@ -16692,8 +15583,8 @@ _one_click_fw_manager_argv() {
   case "$oc_mgr_backend" in
     ufw)
       case "$mode" in
-        apply) fw_argv=(ufw "$oc_mgr_action" proto "$oc_mgr_proto" from "$oc_mgr_src" to any port "$oc_mgr_port") ;;
-        undo) fw_argv=(ufw --force delete "$oc_mgr_action" proto "$oc_mgr_proto" from "$oc_mgr_src" to any port "$oc_mgr_port") ;;
+        apply) fw_argv=(ufw "$oc_mgr_action" proto "$oc_mgr_proto" from "$oc_mgr_src" to "$oc_mgr_dst" port "$oc_mgr_port") ;;
+        undo) fw_argv=(ufw --force delete "$oc_mgr_action" proto "$oc_mgr_proto" from "$oc_mgr_src" to "$oc_mgr_dst" port "$oc_mgr_port") ;;
         *) return 1 ;;
       esac ;;
     firewalld)
@@ -16706,11 +15597,9 @@ _one_click_fw_manager_argv() {
         esac
       elif [[ "$oc_mgr_kind" == rich ]]; then
         rich='rule'
-        if [[ -n "$oc_mgr_family" && -n "$oc_mgr_src" ]]; then
-          rich+=" family=\"$oc_mgr_family\" source address=\"$oc_mgr_src\""
-        elif [[ -n "$oc_mgr_family" || -n "$oc_mgr_src" ]]; then
-          return 1
-        fi
+        [[ -z "$oc_mgr_family" ]] || rich+=" family=\"$oc_mgr_family\""
+        [[ -z "$oc_mgr_src" ]] || rich+=" source address=\"$oc_mgr_src\""
+        [[ -z "$oc_mgr_dst" ]] || rich+=" destination address=\"$oc_mgr_dst\""
         rich+=" port port=\"$oc_mgr_port\" protocol=\"$oc_mgr_proto\" $oc_mgr_action"
         case "$mode" in
           apply) fw_argv=(firewall-cmd "--zone=$oc_mgr_zone" "--add-rich-rule=$rich") ;;
@@ -16804,7 +15693,7 @@ fleet_rule_engine_init() {
   for file in "$fleet_root"/state/*.conf; do
     [[ ! -f "$file" ]] && continue
     local peer_ip
-    peer_ip=$((grep '^IP=' "$file" | cut -d= -f2-) || true)
+    peer_ip=$( (grep '^IP=' "$file" | cut -d= -f2-) || true)
     [[ -n "$peer_ip" ]] && authorized_ips+=("$peer_ip")
   done
   [[ ${#authorized_ips[@]} -eq 0 ]] && authorized_ips+=("$CONTROLLER_IP")
@@ -17108,7 +15997,7 @@ fleet_rule_engine_init() {
   success "Global fleet baseline security deployed securely!"
   return
 }
-sync_fleet_controller_authority() {
+sync_fleet_controller_authority() (
   if [[ -f "/etc/one-click/fleet/controller.env" ]]; then
     . "/etc/one-click/fleet/controller.env"
   else
@@ -17120,37 +16009,39 @@ sync_fleet_controller_authority() {
     return 1
   fi
   info "Initializing fleet controller authority synchronization."
-  set +e
-  ANSIBLE_HOST_KEY_CHECKING=False \
+  set -o pipefail
+  if ! ANSIBLE_HOST_KEY_CHECKING=False \
   ANSIBLE_INTERPRETER_DISCOVERY=ignore \
   ANSIBLE_SSH_TIMEOUT=3 \
   ANSIBLE_GATHERING=explicit \
   ANSIBLE_SSH_ARGS='-C -o IdentityFile=/home/oneclick/.ssh/id_ed25519 -o IdentityFile=/etc/one-click/fleet/keys/id_ed25519' \
     ansible all \
-    -e "ansible_ignore_unreachable=True" \
     -e "MASTER_IP=${CONTROLLER_IP}" \
     -e "MASTER_NAME=${CONTROLLER_NAME}" \
     -i /etc/one-click/fleet/inventory.yml \
     -u oneclick --become \
     -m shell -a '
+      set -eu
       env_file="/etc/one-click/fleet/controller.env"
       identity_file="/etc/one-click/fleet/identity.conf"
       local_ip=$(hostname -I | awk "{print \$1}")
       node_name=$(hostname -s)
       mkdir -p "/etc/one-click/fleet"
-      if [[ "$local_ip" == "{{ MASTER_IP }}" || "$node_name" == "{{ MASTER_NAME }}" ]]; then
+      if [ "$local_ip" = "{{ MASTER_IP }}" ] || [ "$node_name" = "{{ MASTER_NAME }}" ]; then
+        role="controller"
         is_master="true"
         role_type="controller"
         status="active"
         target_ip="127.0.0.1"
       else
+        role="peer"
         is_master="false"
         role_type="hypervisor-peer"
         status="managed"
         target_ip="{{ MASTER_IP }}"
       fi
       cat <<EOF > "$identity_file"
-ROLE=peer
+ROLE=$role
 FLEET_IDENTITY=$node_name
 STATUS=$status
 CONTROLLER_TARGET_IP=$target_ip
@@ -17166,7 +16057,7 @@ EOF
       } >> "$env_file"
       chmod 600 "$identity_file" "$env_file"
       echo "ALIGNED: Node $node_name pinned to controller {{ MASTER_NAME }} ({{ MASTER_IP }}), IS_MASTER=$is_master."
-    ' 2>/dev/null | sed -En "
+    ' | sed -En "
       /^\[/ {
         /\|/ {
           N;
@@ -17177,9 +16068,12 @@ EOF
       /UNREACHABLE|ERROR/s/([^!=>]*).*/${red}\1${reset}/p;
       /ok/I s/.*/${green}&${reset}/p
     "
-  set -e
+  then
+    error "Fleet synchronization failed. Check the affected nodes before retrying."
+    return 1
+  fi
   success "Global fleet mesh synchronization complete. Authority enforced."
-}
+)
 sync_custom_ssh_keys() {
   local target_ip="$1"
   local private_key="${2:-}"
@@ -17288,226 +16182,83 @@ apply_node_firewall_transition() {
     fi
   fi
 }
-dry_run() {
-  local cmds ns critical_ports broken check_list ssh_port used_ports=()
-  local cmd port_num proto_type action key
-  local -A expected_ports=()
-  cmds=("$@")
-  ns="one-click_dry-run_namespace"
-  broken=0
-  for cmd in "${cmds[@]}"; do
-    if ! _one_click_fw_manager_decode "$cmd"; then
-      if ! _one_click_fw_command_argv "$cmd"; then
-        printf '%s\n' "[DRY-RUN][FAIL] Cannot validate native command: $cmd"
-        return 1
-      fi
-      local -a argv=("${fw_argv[@]}")
-      local i
-      oc_mgr_src="" oc_mgr_port="" oc_mgr_proto="" oc_mgr_action=""
-      case "${argv[0]}" in
-        iptables|ip6tables)
-          if [[ "${argv[0]}" == ip6tables ]]; then
-            printf '%s\n' '[DRY-RUN][FAIL] IPv6 requires an IPv6 probe fixture.'
-            return 1
-          fi
-          for ((i=0; i<${#argv[@]}; i++)); do
-            case "${argv[i]}" in
-              --dport) oc_mgr_port="${argv[i+1]:-}" ;;
-              -p) oc_mgr_proto="${argv[i+1]:-}" ;;
-              -j) oc_mgr_action="${argv[i+1]:-}" ;;
-              -s|-d) oc_mgr_src="${argv[i+1]:-}" ;;
-            esac
-          done
-          ;;
-        nft)
-          [[ "${argv[1]:-}" == add && "${argv[2]:-}" == rule &&
-             "${argv[3]:-}" == inet && "${argv[4]:-}" == filter ]] || return 1
-          for ((i=5; i<${#argv[@]}; i++)); do
-            [[ "${argv[i]}" == dport ]] && oc_mgr_port="${argv[i+1]:-}"
-            [[ "${argv[i]}" == tcp || "${argv[i]}" == udp ]] && oc_mgr_proto="${argv[i]}"
-            case "${argv[i]}" in accept|drop|reject) oc_mgr_action="${argv[i]}" ;; esac
-            case "${argv[i]}" in saddr) oc_mgr_src="${argv[i+1]:-}" ;; esac
-          done
-          ;;
-        *) return 1 ;;
-      esac
-      [[ "$oc_mgr_port" =~ ^[0-9]+$ ]] || return 1
-    fi
-    if [[ "$oc_mgr_src" != any && -n "$oc_mgr_src" ]]; then
-      printf '%s\n' '[DRY-RUN][FAIL] Source-scoped rules need a source-aware sandbox fixture.'
-      return 1
-    fi
-    if [[ "$oc_mgr_port" == *-* || "$oc_mgr_port" == *:* ]]; then
-      printf '%s\n' '[DRY-RUN][FAIL] Port ranges need a range-aware sandbox fixture.'
-      return 1
-    fi
-    if [[ "$oc_mgr_proto" != tcp ]]; then
-      printf '%s\n' '[DRY-RUN][FAIL] UDP requires a UDP-specific reachability probe.'
-      return 1
-    fi
-    case "$oc_mgr_action" in
-      allow|accept) action=ALLOW ;;
-      drop|deny|reject) action=DROP ;;
-      *) printf '%s\n' '[DRY-RUN][FAIL] Unsupported action'; return 1 ;;
-    esac
-    key="$oc_mgr_port"
-    if [[ -n "${expected_ports[$key]:-}" && "${expected_ports[$key]}" != "$action" ]]; then
-      printf '%s\n' "[DRY-RUN][FAIL] Conflicting rule intentions on TCP/$key"
-      return 1
-    fi
-    expected_ports[$key]="$action"
-  done
-  ssh_port=$(awk '/\./{split($5,a,":");print a[2]}' <(ss -taulpn | grep -i ssh))
-  check_list=("${ssh_port}:SSH" "53:DNS" "80:HTTP" "443:HTTPS")
-  printf '%s\n' "${magenta}[DRY-RUN]${reset} Preparing dry run isolated environment for safe testing."
-  # ==== Setup Isolated Namespace ====
-  if ip netns list 2>/dev/null | grep -q "^${ns}\([[:space:]]\|$\)"; then
-    printf '%s\n' '[DRY-RUN][FAIL] Namespace name is already in use; refusing to destroy it.'
-    return 1
-  fi
+dry_run() (
+  local ns="oneclick-fw-${BASHPID}-$RANDOM" cmd cleanup chain action bin port
+  local -a argv=()
+  local -A expected=() nft_chains=()
+  (( $# > 0 )) || return 1
+  printf -v cleanup 'ip netns delete %q || { echo "Failed to remove firewall preview namespace %s" >&2; exit 1; }' "$ns" "$ns"
   ip netns add "$ns" || return 1
-  trap 'ip link delete oneclick_vethst 2>/dev/null || true; ip netns delete "$ns" 2>/dev/null || true' EXIT
+  trap "$cleanup" EXIT
+  trap 'exit 1' HUP INT TERM
   ip -n "$ns" link set lo up || return 1
-  ip link add oneclick_vetdry type veth peer name oneclick_vethst || return 1
-  ip link set oneclick_vetdry netns "$ns" || return 1
-  ip addr add 10.200.200.1/24 dev oneclick_vethst 2>/dev/null || true
-  ip link set oneclick_vethst up || return 1
-  ip -n "$ns" addr add 10.200.200.2/24 dev oneclick_vetdry || return 1
-  ip -n "$ns" link set oneclick_vetdry up || return 1
-  ip -n "$ns" route add default via 10.200.200.1 || return 1
-  # ==== Initialize Backend Ruleset inside Namespace ====
-  case "${firewall_backend:-iptables}" in
-    nft)
-      ip netns exec "$ns" nft flush ruleset 2>/dev/null || true
-      ip netns exec "$ns" nft add table inet filter
-      ip netns exec "$ns" nft add chain inet filter input \{ type filter hook input priority 0 \; policy accept \; \}
-      ;;
-    *)
-      ip netns exec "$ns" iptables -F 2>/dev/null || true
-      ip netns exec "$ns" iptables -X 2>/dev/null || true
-      ;;
-  esac
-  # ==== Apply & Test Rules in Isolated Namespace ====
-  for cmd in "${cmds[@]}"; do
-    cmd="${cmd#raw: }"
-    case "${firewall_backend:-iptables}" in
-      ufw)
-        if ! ufw --dry-run $cmd &>/dev/null; then
-          printf '%s\n' "${red}[DRY-RUN]${reset} Invalid UFW rule syntax: $cmd"
-          broken=1
-        fi
-        _one_click_fw_manager_decode "$cmd" || { broken=1; continue; }
-        port_num="$oc_mgr_port"
-        proto_type="$oc_mgr_proto"
-        if [[ "$oc_mgr_action" == deny || "$oc_mgr_action" == reject ]]; then
-          ip netns exec "$ns" iptables -A INPUT -p "$proto_type" --dport "$port_num" -j DROP &>/dev/null || { broken=1; }
-        elif [[ "$oc_mgr_action" == allow ]]; then
-          ip netns exec "$ns" iptables -I INPUT -p "$proto_type" --dport "$port_num" -j ACCEPT &>/dev/null || { broken=1; }
-        fi
-        ;;
-      firewalld)
-        if ! firewall-cmd --check-config &>/dev/null; then
-          printf '%s\n' "${red}[DRY-RUN]${reset} Firewalld configuration error detected."
-          broken=1
-        fi
-        _one_click_fw_manager_decode "$cmd" || { broken=1; continue; }
-        port_num="$oc_mgr_port"
-        proto_type="$oc_mgr_proto"
-        if [[ "$oc_mgr_action" == drop || "$oc_mgr_action" == reject ]]; then
-          ip netns exec "$ns" iptables -A INPUT -p "$proto_type" --dport "$port_num" -j DROP &>/dev/null || { broken=1; }
-        else
-          ip netns exec "$ns" iptables -I INPUT -p "$proto_type" --dport "$port_num" -j ACCEPT &>/dev/null || { broken=1; }
-        fi
+  if [[ "${firewall_backend:-iptables}" == nft ]]; then
+    ip netns exec "$ns" nft add table inet filter || return 1
+  fi
+  for cmd in "$@"; do
+    _one_click_fw_command_argv "$cmd" || return 1
+    argv=("${fw_argv[@]}")
+    case "${argv[0]}" in
+      ufw|firewall-cmd)
+        _one_click_fw_manager_decode "$cmd" || return 1
+        case "$oc_mgr_action" in
+          allow|accept) action=ACCEPT ;;
+          drop|deny) action=DROP ;;
+          reject) action=REJECT ;;
+          *) return 1 ;;
+        esac
+        bin=iptables
+        [[ "$oc_mgr_src$oc_mgr_dst" != *:* ]] || bin=ip6tables
+        argv=("$bin" -A INPUT -p "$oc_mgr_proto" --dport "${oc_mgr_port//-/:}")
+        [[ -z "$oc_mgr_src" || "$oc_mgr_src" == any ]] || argv+=(-s "$oc_mgr_src")
+        [[ -z "$oc_mgr_dst" || "$oc_mgr_dst" == any ]] || argv+=(-d "$oc_mgr_dst")
+        argv+=(-j "$action")
+        printf '%s\n' '[DRY-RUN] Checking the equivalent packet filter in isolation.'
         ;;
       nft)
-        if ! ip netns exec "$ns" eval "$cmd" &>/dev/null; then
-          printf '%s\n' "${red}[DRY-RUN]${reset} Failed to apply nftables rule in namespace: $cmd"
-          broken=1
-        fi
-        ;;
-      iptables|*)
-        read -r -a arr <<< "$cmd"
-        if ! ip netns exec "$ns" "${arr[@]}" &>/dev/null; then
-          printf '%s\n' "${red}[DRY-RUN]${reset} Failed to apply iptables rule in namespace: $cmd"
-          broken=1
-        fi
-        ;;
+        [[ "${argv[1]:-}" == add && "${argv[2]:-}" == rule &&
+           "${argv[3]:-}" == inet && "${argv[4]:-}" == filter ]] || return 1
+        chain="${argv[5]:-}"
+        case "$chain" in input|output|forward) ;; *) return 1 ;; esac
+        if [[ -z "${nft_chains[$chain]:-}" ]]; then
+          ip netns exec "$ns" nft add chain inet filter "$chain" \
+            "{ type filter hook $chain priority 0; policy accept; }" || return 1
+          nft_chains[$chain]=1
+        fi ;;
+      iptables|ip6tables) ;;
+      *) return 1 ;;
     esac
-  done
-  # ==== Test Connectivity in Namespace ====
-  local check_list=()
-  mapfile -t check_list < <(
-    ss -taulpn | awk '/\(/{print $NF}' | awk -F'"' '{print $2}' | while read -r line; do
-        awk -v service="$line" '/\./{split($5,a,":"); print a[2]":"service}' <(ss -taulpn | grep -i "$line")
-    done | sort -u
-  )
-  for port_num in "${!expected_ports[@]}"; do
-    if ! printf '%s\n' "${check_list[@]}" | grep -q "^${port_num}:"; then
-      check_list+=("${port_num}:rule-target")
-    fi
-  done
-  printf '%s\n' "${magenta}[DRY-RUN]${reset} Isolated simulation uses IPv4/TCP; IPv6 and real firewalld zone precedence are not proven by this test."
-  printf '%s\n' "${magenta}[DRY-RUN]${reset} Verifying system accessibility."
-  if ! ip netns exec "$ns" ping -c 1 -W 1 127.0.0.1 &>/dev/null; then
-    printf "${magenta}[DRY-RUN]${reset} %s\n" "${red}Loopback (lo) is BLOCKED!${reset}"
-    broken=1
-  fi
-  for entry in "${check_list[@]}"; do
-    local c_port="${entry%%:*}"
-    local c_name="${entry##*:}"
-    local expected_action="${expected_ports[$c_port]:-}"
-    [[ -z "$c_port" || ! "$c_port" =~ ^[0-9]+$ ]] && continue
-    ip netns exec "$ns" timeout 2 nc -l -p "$c_port" &
-    local nc_pid=$!
-    sleep 0.2
-    if ! nc -zv -w 1 10.200.200.2 "$c_port" &>/dev/null; then
-      if [[ "$expected_action" == DROP ]]; then
-        printf "${magenta}[DRY-RUN]${green}[SUCCESS] %s${reset}\n" "TCP/$c_port ($c_name) is blocked as requested in the sandbox."
-      elif [[ "$expected_action" == ALLOW ]]; then
-        printf "${magenta}[DRY-RUN]${red}[FAIL] %s${reset}\n" "TCP/$c_port ($c_name) is blocked despite ALLOW."
-        broken=1
-      elif [[ "$c_port" == "${ssh_port:-22}" || "$c_name" == sshd ]]; then
-        printf "${magenta}[DRY-RUN]${red}[FAIL] %s${reset}\n" "SSH unexpectedly unreachable in sandbox."
-        broken=1
-      elif [[ "$c_name" =~ (mariadb|mysql|redis|nginx|httpd) ]]; then
-        printf "${magenta}[DRY-RUN]${red}[FAIL] %s${reset}\n" "Critical service TCP/$c_port unexpectedly unreachable."
-        broken=1
-      else
-        printf "${magenta}[DRY-RUN]${yellow}[WARN] %s${reset}\n" "TCP/$c_port ($c_name) is unreachable in sandbox."
-        broken=1 
+    ip netns exec "$ns" "${argv[@]}" || return 1
+    if [[ "${argv[*]}" =~ ^iptables([[:space:]]-t[[:space:]]filter)?[[:space:]]-(I|A)[[:space:]]INPUT[[:space:]]-p[[:space:]]tcp[[:space:]]--dport[[:space:]]([0-9]+)[[:space:]]-j[[:space:]](ACCEPT|DROP|REJECT)$ ]]; then
+      port="${BASH_REMATCH[3]}" action="${BASH_REMATCH[4]}"
+      if [[ -n "${expected[$port]:-}" && "${expected[$port]}" != "$action" ]]; then
+        printf '[DRY-RUN] Conflicting TCP actions on port %s.\n' "$port" >&2
+        return 1
       fi
-    else
-      if [[ "$expected_action" == DROP ]]; then
-        printf "${magenta}[DRY-RUN]${red}[FAIL] %s${reset}\n" "TCP/$c_port ($c_name) remains reachable despite DROP."
-        broken=1
-      elif [[ "$expected_action" == ALLOW ]]; then
-        printf "${magenta}[DRY-RUN]${green}[SUCCESS] %s${reset}\n" "TCP/$c_port ($c_name) is reachable as requested."
-      else
-        printf "${magenta}[DRY-RUN]${green}[SUCCESS] %s${reset}\n" "Service $c_name (TCP/$c_port) remains accessible."
-      fi
+      expected[$port]="$action"
     fi
-    kill "$nc_pid" 2>/dev/null || true
   done
-  ip link delete oneclick_vethst 2>/dev/null || true
-  ip netns delete "$ns" 2>/dev/null || true
-  if [[ "$broken" -eq 1 ]]; then
-    printf '%s\n' "${magenta}[DRY-RUN]${red}[FAIL] Firewall rules failed dry-run test.${reset}"
-    return 1
-  fi
-  printf '%s\n' "${magenta}[DRY-RUN]${green}[SUCCESS] Rules passed dry-run test.${reset}"
-  if [[ "${y_interactive:-}" -eq 1 ]]; then
-    apply_rules="y"
-  else
-    read -rp "${cyan}[USER]${reset} Would you like to apply these rules now? (y|n): " apply_rules
-    apply_rules="${apply_rules,,}"
-    if [[ "$apply_rules" =~ ^(y|yes)$ ]]; then
-      return 0
-    else
-      warn "Rule Engine will now abort!"
-      return 1
-    fi
-  fi
-}
+  for port in "${!expected[@]}"; do
+    ip netns exec "$ns" python3 - "$port" "${expected[$port]}" <<'TEST_TCP' || return 1
+import socket, sys
+port, action = int(sys.argv[1]), sys.argv[2]
+with socket.socket() as listener, socket.socket() as probe:
+    listener.bind(("127.0.0.1", port))
+    listener.listen(1)
+    probe.settimeout(1)
+    try:
+        probe.connect(listener.getsockname())
+        accepted = True
+    except (ConnectionRefusedError, socket.timeout):
+        accepted = False
+    if accepted != (action == "ACCEPT"):
+        sys.exit(f"Unexpected result for TCP port {port} ({action})")
+    print(f"[DRY-RUN] TCP port {port} matched {action}.")
+TEST_TCP
+  done
+  printf '%s\n' '[DRY-RUN] Isolated preview passed. No live firewall changes made.'
+)
+
 match_rule_handles() {
   local backend="$1" chain="${2:-INPUT}" action="$3" proto="$4" port="$5" src_ip="$6"
   local matches=()
@@ -17923,7 +16674,38 @@ _one_click_fw_tx_prepare() {
         if command -v "$save" >/dev/null 2>&1; then
           command -v "$restore" >/dev/null 2>&1 || { error "Missing $restore"; return 1; }
           "$save" > "$tx_dir/$family.rules" || { error "Unable to snapshot $family"; return 1; }
-          [[ -s "$tx_dir/$family.rules" ]] || { error "Empty $family firewall snapshot"; return 1; }
+          local binary="${save%-save}" plan arg idx table chains chain policies expected
+          local -a tables=(filter) fw_argv=()
+          for plan in "${apply_cmds[@]}"; do
+            _one_click_fw_command_argv "$plan" || return 1
+            [[ "${fw_argv[0]}" == "$binary" ]] || continue
+            for ((idx=1;idx<${#fw_argv[@]};idx++)); do
+              arg="${fw_argv[idx]}"
+              case "$arg" in
+                -t|--table) tables+=("${fw_argv[idx+1]:-}") ;;
+                --table=*) tables+=("${arg#*=}") ;;
+                -t?*) tables+=("${arg#-t}") ;;
+              esac
+            done
+          done
+          for table in "${tables[@]}"; do
+            grep -Fxq "*$table" "$tx_dir/$family.rules" && continue
+            case "$table" in
+              filter) chains="INPUT FORWARD OUTPUT" ;;
+              nat) chains="PREROUTING INPUT OUTPUT POSTROUTING" ;;
+              mangle) chains="PREROUTING INPUT FORWARD OUTPUT POSTROUTING" ;;
+              raw) chains="PREROUTING OUTPUT" ;;
+              *) error "Cannot verify the $family table $table"; return 1 ;;
+            esac
+            policies=$("$binary" -w 5 -t "$table" -S) || return 1
+            expected=$(for chain in $chains; do printf '%s\n' "-P $chain ACCEPT"; done)
+            [[ $policies == "$expected" ]] || { error "Incomplete $family snapshot for $table"; return 1; }
+            {
+              printf '*%s\n' "$table"
+              for chain in $chains; do printf ':%s ACCEPT [0:0]\n' "$chain"; done
+              printf 'COMMIT\n'
+            } >> "$tx_dir/$family.rules" || return 1
+          done
           grep -q '^COMMIT$' "$tx_dir/$family.rules" || { error "Incomplete $family firewall snapshot"; return 1; }
           "$restore" --test < "$tx_dir/$family.rules" || { error "Invalid $family firewall snapshot"; return 1; }
         elif [[ "$backend" == ip6tables && "$family" == ipv6 ]] || [[ "$backend" == iptables && "$family" == ipv4 ]]; then
@@ -18004,10 +16786,10 @@ _one_click_fw_tx_prepare() {
   return 1
 }
 build_native_cmd() {
-  local backend="$1" action="$2" proto="$3" port="$4" src_ip="$5" chain="$6"
+  local backend="$1" action="$2" proto="$3" port="$4" src_ip="$5" chain="$6" dst_ip="${7:-}"
   case "$backend" in
     iptables)
-      echo "iptables -A ${chain:-INPUT} -p $proto --dport $port ${src_ip:+-s $src_ip} -j $action" ;;
+      echo "iptables -A ${chain:-INPUT} -p $proto --dport $port ${src_ip:+-s $src_ip} ${dst_ip:+-d $dst_ip} -j $action" ;;
     nft)
       local nft_action
       case "$action" in
@@ -18016,9 +16798,13 @@ build_native_cmd() {
         *) return 1 ;;
       esac
       local nft_family=ip nft_chain="${chain:-INPUT}"
-      [[ "$src_ip" == *:* ]] && nft_family=ip6
+      [[ "$src_ip$dst_ip" == *:* ]] && nft_family=ip6
       case "$nft_chain" in INPUT|OUTPUT|FORWARD) nft_chain="${nft_chain,,}" ;; esac
-      echo "nft add rule inet filter $nft_chain ${src_ip:+$nft_family saddr $src_ip} $proto dport $port $nft_action" ;;
+      local native="nft add rule inet filter $nft_chain"
+      [[ -z "$src_ip" ]] || native+=" $nft_family saddr $src_ip"
+      [[ -z "$dst_ip" ]] || native+=" $nft_family daddr $dst_ip"
+      [[ "$port" == any ]] || native+=" $proto dport ${port//:/-}"
+      echo "$native $nft_action" ;;
     ufw)
       local ufw_action
       case "$action" in
@@ -18027,18 +16813,21 @@ build_native_cmd() {
         REJECT) ufw_action=reject ;;
         *) return 1 ;;
       esac
-      echo "ufw $ufw_action proto $proto from ${src_ip:-any} to any port ${port//-/:}" ;;
+      echo "ufw $ufw_action proto $proto from ${src_ip:-any} to ${dst_ip:-any} port ${port//-/:}" ;;
     firewalld)
       local rich_action nft_family=ipv4
-      [[ "$src_ip" == *:* ]] && nft_family=ipv6
+      [[ "$src_ip$dst_ip" == *:* ]] && nft_family=ipv6
       case "$action" in
         ACCEPT) rich_action=accept ;;
         DROP) rich_action=drop ;;
         REJECT) rich_action=reject ;;
         *) return 1 ;;
       esac
-      if [[ -n "$src_ip" ]]; then
-        echo "firewall-cmd --zone=public --add-rich-rule='rule family=\"$nft_family\" source address=\"$src_ip\" port port=\"${port//:/-}\" protocol=\"$proto\" $rich_action'"
+      if [[ -n "$src_ip$dst_ip" ]]; then
+        local rich="rule family=\"$nft_family\""
+        [[ -z "$src_ip" ]] || rich+=" source address=\"$src_ip\""
+        [[ -z "$dst_ip" ]] || rich+=" destination address=\"$dst_ip\""
+        echo "firewall-cmd --zone=public --add-rich-rule='$rich port port=\"${port//:/-}\" protocol=\"$proto\" $rich_action'"
       elif [[ "$action" == ACCEPT ]]; then
         echo "firewall-cmd --zone=public --add-port=${port//:/-}/$proto"
       else
@@ -18298,7 +17087,8 @@ record_event() {
   reason="$5"
   user="$6"
   ts=$(date +%s)
-  echo "{\"ts\":$ts,\"ip\":\"$ip\",\"proto\":\"$proto\",\"port\":\"$port\",\"reason\":\"$reason\",\"user\":\"$user\"}" >> "$file"
+  jq -cn --argjson ts "$ts" --arg ip "$ip" --arg proto "$proto" --arg port "$port" \
+    --arg reason "$reason" --arg user "$user" '{ts:$ts,ip:$ip,proto:$proto,port:$port,reason:$reason,user:$user}' >> "$file"
 }
 alert_if_threshold() {
   local ip file threshold message count
@@ -18306,7 +17096,7 @@ alert_if_threshold() {
   file="$2"
   threshold="$3"
   message="$4"
-  count=$(grep -c "\"ip\":\"$ip\"" "$file")
+  count=$(grep -Fc "\"ip\":\"$ip\"" "$file")
   if (( count >= threshold )); then
     printf '[ALERT] %s for IP %s (%d occurrences)\n' "$message" "$ip" "$count"
   fi
@@ -18319,7 +17109,9 @@ apply_block() {
   action="$4"
   duration="$5"
   file="$6"
-  $fw_bin -I INPUT -p "$proto" --dport "$port" -s "$ip" -j "$action"
+  local fw_bin="${fw_bin:-iptables}"
+  [[ "$ip" != *:* ]] || fw_bin=ip6tables
+  "$fw_bin" -I INPUT -p "$proto" --dport "$port" -s "$ip" -j "$action" || return 1
   local ts
   ts=$(date +%s)
   echo "{\"ts\":$ts,\"ip\":\"$ip\",\"proto\":\"$proto\",\"port\":\"$port\",\"action\":\"$action\",\"duration\":$duration}" >> "$monitor_history_file"
@@ -18333,18 +17125,12 @@ apply_block() {
 }
 # ==== Dispatcher ====
 start_journal_dispatcher() {
-  local pid_file="/var/run/one_click_journal.pid"
+  local pid_file="/var/run/one_click_journal.pid" previous ssh_service
   touch "$monitor_ssh_file"
-  if [[ -f "$pid_file" ]]; then
-    local old_pid=($(cat "$pid_file"))
-	local service_name=$(awk 'NR==2{print $NF}' <(ps -p "$old_pid"))
-    if ps -p "${old_pid[@]}" > /dev/null 2>&1; then
-	  if [[ "$service_name" != "journalctl" ]]; then
-	    awk '{print $1}' <(pgrep -af journalctl) | while read line; do
-		  kill "$line"
-		  rm "$pid_file"
-		done
-	  fi
+  if [[ -s "$pid_file" ]]; then
+    previous=$(<"$pid_file")
+    if [[ "$previous" =~ ^[1-9][0-9]*$ ]] && kill -0 "$previous" 2>/dev/null; then
+      return 0
     fi
   fi
   if [[ -f /etc/redhat-release ]]; then
@@ -18357,7 +17143,7 @@ start_journal_dispatcher() {
 	  guard_ssh "$line"
 	fi
   done &
-  awk '{print $1}' <(pgrep -af journalctl) > "$pid_file"
+  echo $! > "$pid_file"
 }
 toggle_mitigation() {
   echo -e "${cyan}--- Mitigation Settings ---${reset}"
@@ -18395,12 +17181,12 @@ show_mitigation_audit() {
 }
 # ==== SSH Monitor ====
 guard_ssh() {
-  local line ip user fail_threshold
-  line="$1"
-  fail_threshold=5
-  ip=$(sed -E 's/.*from ([0-9.]+|[0-9:a-fA-F:]+).*/\1/' <<< "$line")
-  user=$(sed -E 's/.*for (invalid user )?([a-zA-Z0-9_-]+).*/\2/' <<< "$line")
-  [[ -z "$ip" ]] && return
+  local ip user
+  [[ "$1" =~ Failed[[:space:]]+password[[:space:]]+for[[:space:]]+(invalid[[:space:]]+user[[:space:]]+)?([^[:space:]]+)[[:space:]]+from[[:space:]]+([[:xdigit:]:.]+)([[:space:]]|$) ]] || return 0
+  user="${BASH_REMATCH[2]}"
+  ip="${BASH_REMATCH[3]}"
+  ip="${ip#::ffff:}"
+  valid_ip "$ip" || valid_ipv6 "$ip" || return 0
   record_event "$monitor_ssh_file" "$ip" "tcp" 22 "SSH failed login" "$user"
   if (( auto_mitigate == 1 )); then
     apply_block "$ip" "tcp" 22 "DROP" 300 "$monitor_ssh_file"
@@ -18408,12 +17194,23 @@ guard_ssh() {
 }
 # ==== DDoS Monitor ====
 monitor_ddos() {
-  [[ -f /var/run/monitor_ddos.pid ]] && return
+  local previous
+  if [[ -s /var/run/monitor_ddos.pid ]]; then
+    previous=$(</var/run/monitor_ddos.pid)
+    if [[ "$previous" =~ ^[1-9][0-9]*$ ]] && kill -0 "$previous" 2>/dev/null; then return 0; fi
+  fi
   touch "$monitor_ddos_file"
   while true; do
-    ss -Htn src : | awk '{print $5}' | sort | uniq -c | while read -r count ip; do
+    ss -Htn | awk '$1=="ESTAB" {
+      ip=$5
+      sub(/:[0-9]+$/, "", ip)
+      sub(/^\[/, "", ip)
+      sub(/\]$/, "", ip)
+      sub(/^::ffff:/, "", ip)
+      if (ip!="") print ip
+    }' | sort | uniq -c | while read -r count ip; do
       (( count > 50 )) || continue
-      record_event "$monitor_ddos_file" "$ip" "tcp" "any" "High connection rate ($count)"
+      record_event "$monitor_ddos_file" "$ip" "tcp" "any" "High connection rate ($count)" ""
       alert_if_threshold "$ip" "$monitor_ddos_file" 50 "Possible DDoS detected"
     done
       sleep 1
@@ -18421,8 +17218,11 @@ monitor_ddos() {
   echo $! > /var/run/monitor_ddos.pid
 }
 start_monitors() {
-  start_journal_dispatcher
-  monitor_ddos
+  (
+    if [[ "${engine_fd:-}" =~ ^[0-9]+$ ]]; then exec {engine_fd}>&-; fi
+    start_journal_dispatcher
+    monitor_ddos
+  ) </dev/null >/dev/null 2>&1
 }
 view_ssh_stats() {
   local last_view_ts=$(cat "$last_audit" 2>/dev/null || echo 0)
@@ -18542,7 +17342,7 @@ show_rules() {
 		  fi
           if [[ "$line" == *"@addr-set"* ]]; then
             local set_name=$(echo "$line" | grep -oP '@\K[a-zA-Z0-9_-]+')
-             ips=$((nft list set "$family" "$table_name" "$set_name" 2>/dev/null | grep -oP '(\d{1,3}\.){3}\d{1,3}') || true)
+             ips=$( (nft list set "$family" "$table_name" "$set_name" 2>/dev/null | grep -oP '(\d{1,3}\.){3}\d{1,3}') || true)
              for ip in $ips; do
                printf "          │    └── [${cnt}] $current_pkts pkts ▶ ${red}Banned IP:${reset} %s\n" "$ip"
 			   ((cnt++))
@@ -18551,7 +17351,7 @@ show_rules() {
         done <<< "$table_output"
       done 3< <(nft list tables)
     fi
-    tables=($((${fw_bin:-iptables}-save 2>/dev/null | grep '^*' | cut -d'*' -f2) || true))
+    tables=($( (${fw_bin:-iptables}-save 2>/dev/null | grep '^*' | cut -d'*' -f2) || true))
 	set +o pipefail
     printf '%s\n' \
       "${blue}╔══════════════════════════════╗" \
@@ -18658,41 +17458,81 @@ view_guard_history() {
   done
   printf "${blue}╚══════════════════╩═════════════════╩═════════════════════════════════╝${reset}\n"
 }
-add_fail2ban_jail() {
+add_fail2ban_jail() (
   local name="$1" port="$2" maxretry="$3" bantime="$4"
-  local log_path
-  if [[ -f /var/log/auth.log ]]; then
-    log_path="/var/log/auth.log"
-  elif [[ -f /var/log/secure ]]; then
-    log_path="/var/log/secure"
+  local log_path=/var/log/auth.log work had_file=0
+  [[ "$name" =~ ^[a-z0-9_-]+$ && "$port" =~ ^[0-9]+$ && "$maxretry" =~ ^[1-9][0-9]{0,8}$ ]] &&
+    valid_port "$port" || { error "Invalid jail, port or retry count."; return 1; }
+  [[ -d /etc/fail2ban/action.d && ! -L "$f2b_conf" ]] || { error "Fail2Ban configuration unavailable."; return 1; }
+  if [[ ! -f "$log_path" && -f /var/log/secure ]]; then log_path=/var/log/secure; fi
+  umask 077
+  work=$(mktemp -d /etc/fail2ban/.one-click.XXXXXXXX) || return 1
+  trap 'rm -rf -- "$work"' EXIT
+  if [[ -e "$f2b_conf" ]]; then
+    cp -p -- "$f2b_conf" "$work/original" || return 1
+    had_file=1
   else
-    log_path="/var/log/auth.log"
+    : > "$work/original"
   fi
-  [[ ! -f /etc/fail2ban/action.d/one-click_abuseipdb-report.conf ]] && setup_abuse_reporting
-  cat <<EOF >> "$f2b_conf"
+  if ! awk -v section="[$name]" '
+    function finish() { if (skip && !managed) bad=1 }
+    /^[[:space:]]*\[/ {
+      finish()
+      header=$0
+      sub(/^[[:space:]]*/, "", header)
+      sub(/\].*/, "]", header)
+      skip=(header==section)
+      managed=0
+    }
+    skip && /^[[:space:]]+(one-click_)?abuseipdb-report\[/ {managed=1}
+    !skip {print}
+    END {finish(); if (bad) exit 1}
+  ' "$work/original" > "$work/jail"; then
+    error "Existing jail '$name' is not managed by One-Click."
+    return 1
+  fi
+  cat <<EOF >> "$work/jail" || return 1
 [$name]
 enabled = true
 port    = $port
 filter  = sshd
-logpath = ${log_path:-/var/log/secure}
+logpath = $log_path
 maxretry = $maxretry
 bantime  = $bantime
 action   = iptables-multiport[name=$name, port="$port", protocol=tcp]
-           abuseipdb-report[name=$name]
+           one-click_abuseipdb-report[name=$name]
 EOF
-  success "Jail '$name' added."
-}
-setup_abuse_reporting() {
-  cat << EOF > /etc/fail2ban/action.d/one-click_abuseipdb-report.conf
+  setup_abuse_reporting || return 1
+  mv -Tf -- "$work/jail" "$f2b_conf" || return 1
+  if ! systemctl reload-or-restart fail2ban; then
+    if ((had_file)); then
+      mv -Tf -- "$work/original" "$f2b_conf" || return 1
+    else
+      rm -f -- "$f2b_conf" || return 1
+    fi
+    systemctl reload-or-restart fail2ban || true
+    error "Fail2Ban activation failed. Restored the prior jail configuration."
+    return 1
+  fi
+  success "Jail '$name' configured."
+)
+setup_abuse_reporting() (
+  local target=/etc/fail2ban/action.d/one-click_abuseipdb-report.conf tmp
+  umask 077
+  tmp=$(mktemp "$target.XXXXXXXX") || return 1
+  trap 'rm -f -- "$tmp"' EXIT
+  cat <<EOF > "$tmp" || return 1
 [Definition]
-actionban = curl https://api.abuseipdb.com/api/v2/report \
+actionban = test ! -s /etc/one-click/rule-engine/guard/abuseipdb.key || \
+  sed 's/^/Key: /' /etc/one-click/rule-engine/guard/abuseipdb.key | \
+  curl -fsS https://api.abuseipdb.com/api/v2/report \
   --data-urlencode "ip=<ip>" \
   --data-urlencode "categories=18,22" \
   --data-urlencode "comment=Brute force detected by One-Click Rule-Engine Guard" \
-  -H "Key: $(cat /etc/one-click/rule-engine/guard/abuseipdb.key)" \
-  -H "Accept: application/json"
+  -H @- -H "Accept: application/json"
 EOF
-}
+  mv -Tf -- "$tmp" "$target"
+)
 view_global_banlist() {
     printf "${blue}%s\n${reset}" \
 	  "╔═══════════════════════════════════════════════════════════════╗" \
@@ -18838,51 +17678,40 @@ rule_exists_iptables() {
   fi
 }
 rule_exists_backend() {
-  local backend="$1" proto="$2" port="$3" src_ip="$4" action="$5" chain="${6:-INPUT}"
+  local backend="$1" proto="$2" port="$3" src_ip="$4" action="$5" chain="${6:-INPUT}" dst_ip="${7:-}"
+  local candidate report line expression
   case "$backend" in
     iptables|ip6tables)
-      local cmd=("$fw_bin" -C "${chain^^}" -p "$proto" --dport "$port")
-      [[ -n "$src_ip" ]] && cmd+=("-s" "$src_ip")
-      [[ -n "$action" ]] && cmd+=("-j" "$action")
+      local -a cmd=("$backend" -C "${chain^^}" -p "$proto" --dport "$port")
+      [[ -z "$src_ip" ]] || cmd+=(-s "$src_ip")
+      [[ -z "$dst_ip" ]] || cmd+=(-d "$dst_ip")
+      [[ -z "$action" ]] || cmd+=(-j "$action")
       "${cmd[@]}" &>/dev/null
       return $? ;;
-    ufw)
-      local ufw_act="ALLOW"
-      [[ "$action" == DROP || "$action" == REJECT || "$action" == DENY ]] && ufw_act=DENY
-      if [[ -n "$src_ip" ]]; then
-        ufw status | grep -E -q "${port}/${proto}.*${ufw_act}.*${src_ip}"
-      else
-        ufw status | grep -E -q "${port}/${proto}.*${ufw_act}.*ANYWHERE"
-      fi
-      return $? ;;
+  esac
+  candidate=$(build_native_cmd "$backend" "$action" "$proto" "$port" "$src_ip" "$chain" "$dst_ip") || return 1
+  case "$backend" in
     nft)
-      local nft_act=accept
-      [[ "$action" == DROP || "$action" == REJECT ]] && nft_act=drop
-      if [[ -n "$src_ip" ]]; then
-        nft list ruleset 2>/dev/null | grep -E -q "ip saddr ${src_ip}.*${proto} dport ${port}.*${nft_act}"
-      else
-        nft list ruleset 2>/dev/null | grep -E -q "${proto} dport ${port}.*${nft_act}"
-      fi
-      return $? ;;
-    firewalld)
-      local rich_act family=ipv4
-      case "$action" in
-        ACCEPT) rich_act=accept ;;
-        DROP) rich_act=drop ;;
-        REJECT) rich_act=reject ;;
-        *) return 1 ;;
-      esac
-      if [[ -z "$src_ip" && "$action" == ACCEPT ]]; then
-        firewall-cmd --zone=public --query-port="${port}/${proto}" &>/dev/null
-      else
-        if [[ -n "$src_ip" ]]; then
-          [[ "$src_ip" == *:* ]] && family=ipv6
-          firewall-cmd --zone=public --query-rich-rule="rule family=\"$family\" source address=\"$src_ip\" port port=\"$port\" protocol=\"$proto\" $rich_act" &>/dev/null
-        else
-          firewall-cmd --zone=public --query-rich-rule="rule port port=\"$port\" protocol=\"$proto\" $rich_act" &>/dev/null
+      case "$chain" in INPUT|OUTPUT|FORWARD) chain="${chain,,}" ;; esac
+      report=$(nft -n list chain inet filter "$chain" 2>/dev/null) || return 1
+      expression="${candidate#nft add rule inet filter "$chain" }"
+      while read -r line; do
+        [[ "$line" != "$expression" ]] || return 0
+      done <<< "$report"
+      return 1 ;;
+    ufw)
+      report=$(LC_ALL=C ufw show added 2>/dev/null) || return 1
+      _one_click_fw_manager_decode "$candidate" || return 1
+      while read -r line; do
+        [[ "$line" != "$candidate" ]] || return 0
+        if [[ -z "$src_ip$dst_ip" && "$line" == "ufw $oc_mgr_action $oc_mgr_port/$proto" ]]; then
+          return 0
         fi
-      fi
-      return $? ;;
+      done <<< "$report"
+      return 1 ;;
+    firewalld)
+      _one_click_fw_manager_decode "$candidate" || return 1
+      _one_click_fw_manager_exists ;;
     *) return 1 ;;
   esac
 }
@@ -19082,23 +17911,364 @@ check_sensitive_ports() {
     fi
   done
 }
+_one_click_fw_alias_edit() {
+  local op name addr original="" item entry confirm tmp
+  local -a args=() before=() after=()
+  read -ra args <<< "$1"
+  op="${args[0]%:}"
+  name="${args[1]:-}"
+  if [[ ! "$name" =~ ^[a-z0-9_-]+$ ]] || (( ${#args[@]} < 3 )); then
+    error "Specify an alias name followed by one or more IP addresses."
+    return 1
+  fi
+  for addr in "${args[@]:2}"; do
+    valid_ip "$addr" || valid_ipv6 "$addr" || { error "Invalid address '$addr'."; return 1; }
+  done
+  while IFS='=' read -r item entry; do
+    if [[ "$item" == "$name" ]]; then original="$entry"; break; fi
+  done < "$alias_file"
+  IFS=, read -ra before <<< "$original"
+  case "$op" in
+    alias-create)
+      if [[ -n "$original" ]]; then
+        read -rp "Replace alias $name? [y/n] " confirm || return 1
+        [[ "${confirm,,}" =~ ^(y|yes)$ ]] || return 1
+      fi
+      after=("${args[@]:2}")
+      ;;
+    alias-append)
+      [[ -n "$original" ]] || { error "Unknown alias '$name'."; return 1; }
+      after=("${before[@]}" "${args[@]:2}")
+      ;;
+    alias-remove|alias-delete|alias-prune)
+      (( ${#args[@]} == 3 )) || { error "Specify a single address to remove."; return 1; }
+      for addr in "${before[@]}"; do
+        [[ "$addr" == "${args[2]}" ]] || after+=("$addr")
+      done
+      (( ${#after[@]} < ${#before[@]} )) || { error "No matching address in '$name'."; return 1; }
+      ;;
+    *) error "Unknown alias command."; return 1 ;;
+  esac
+  tmp=$(mktemp "${alias_file}.XXXXXX") || return 1
+  if ! awk -F= -v name="$name" '$1!=name' "$alias_file" > "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if (( ${#after[@]} )); then
+    local joined=""
+    for addr in "${after[@]}"; do
+      [[ ",$joined," == *",$addr,"* ]] || joined+="${joined:+,}$addr"
+    done
+    printf '%s=%s\n' "$name" "$joined" >> "$tmp" || { rm -f "$tmp"; return 1; }
+  fi
+  mv -f "$tmp" "$alias_file" || { rm -f "$tmp"; return 1; }
+  info "Alias '$name' updated."
+}
+_one_click_fw_sensitive_edit() {
+  local op p existing
+  local -a parts=() kept=()
+  read -ra parts <<< "${1//,/ }"
+  op="${parts[0]%:}"
+  load_sensitive_ports
+  if [[ "$op" == sensitive-list ]]; then
+    printf '%s\n' "${sensitive_ports[@]}"
+    return 0
+  fi
+  (( ${#parts[@]} > 1 )) || { error "Supply one or more sensitive ports."; return 1; }
+  for p in "${parts[@]:1}"; do
+    [[ "$p" =~ ^[0-9]+$ ]] && valid_port "$p" || { error "Invalid port '$p'."; return 1; }
+    if [[ "$op" == sensitive-remove ]]; then
+      kept=()
+      for existing in "${sensitive_ports[@]}"; do
+        [[ "$existing" == "$p" ]] || kept+=("$existing")
+      done
+      sensitive_ports=("${kept[@]}")
+    elif [[ " ${sensitive_ports[*]} " != *" $p "* ]]; then
+      sensitive_ports+=("$p")
+    fi
+  done
+  save_sensitive_ports || return 1
+  info "Sensitive ports updated: ${sensitive_ports[*]}"
+}
+_one_click_fw_addresses() {
+  local value="$1" item
+  local -n result="$2"
+  if [[ -z "$value" || "$value" == any ]]; then
+    result=("")
+    return 0
+  fi
+  if [[ "$value" =~ ^[a-z0-9_-]+$ ]]; then
+    value="${host_aliases[$value]:-}"
+  fi
+  [[ -n "$value" && "$value" != ,* && "$value" != *, && "$value" != *,,* ]] || return 1
+  IFS=, read -ra result <<< "$value"
+  for item in "${result[@]}"; do
+    valid_ip "$item" || valid_ipv6 "$item" || return 1
+  done
+}
+
+_one_click_fw_plan_clause() {
+  local clause="$1" token next entry service raw_services requested="" family="" interface=""
+  local table="" chain="" source="" destination="" state="" invert="" reject_with=""
+  local action="" mode=-I number="" policy=0 all=0 i p proto mapped match
+  local -a words=() targets=() tcp_ports=() udp_ports=() sources=() destinations=()
+  local -A service_ports=() seen_ports=()
+  raw_services="tcpmux:1 echo:7 discard:9 systat:11 daytime:13 qotd:17 chargen:19 ftp-data:20 ftp:21 ssh:22 telnet:23 smtp:25 time:37 whois:43 tacacs:49 dhcp-server:67 dhcp-client:68 tftp:69 gopher:70 finger:79 http:80 kerberos:88 pop3:110 sunrpc:111 ident:113 nntp:119 ntp:123 imap:143 snmp:udp:161,tcp:161 snmptrap:udp:162,tcp:162 bgp:179 irc:194 ldap:389 https:443 microsoft-ds:445 smtps:465 syslog:udp:514,tcp:514 ldaps:636 ftps-data:989 ftps:990 imaps:993 pop3s:995 rsync:873 mysql:3306 postgresql:5432 rdp:3389 vnc:5900 redis:6379 mongodb:27017 sip:udp:5060,tcp:5060 sips:udp:5061,tcp:5061 pptp:1723 l2tp:1701 ipsec-isakmp:500 openvpn:udp:1194,tcp:1194 docker:2375 docker-tls:2376 kubernetes-api:6443 etcd:2379 grafana:3000 prometheus:9090 elasticsearch:9200 kibana:5601 zabbix-agent:10050 zabbix-server:10051 jenkins:8080 tomcat:8080 http-alt:8080 https-alt:8443 webmin:10000 cockpit:9090 cassandra:9042 memcached:11211 rabbitmq:5672 amqp:5672 mqtt:1883 mqtts:8883 git:9418 svn:3690 teamspeak:9987 minecraft:25565 wireguard:udp:51820 one-click-wg:udp:51821 plex:32400 nfs:2049 samba:137 samba-nbt:138 samba-ssn:139 cups:631 tor:9001 tor-socks:9050 rdp-alt:3390 oracle:1521 ms-sql:1433 ms-sql-browser:1434 radius:1812 radius-acct:1813 freeipa-ldap:7389 freeipa-ldaps:7636 xmpp-client:5222 xmpp-server:5269 asterisk:5038 iscsi:3260 glusterfs:24007 vault:8200 consul:8500 dns:tcp:53,udp:53 apache:tcp:80,tcp:443 nginx:tcp:80,tcp:443 bind9:tcp:53,udp:53 haproxy:tcp:80,tcp:443 postfix:tcp:25 dovecot:tcp:143,tcp:993 cyrus-imap:tcp:143,tcp:993"
+  for entry in $raw_services; do
+    service="${entry%%:*}"
+    mapped="${entry#*:}"
+    service_ports[$service]="${mapped//,/ }"
+  done
+  if [[ "$clause" =~ ^chain[[:space:]]+create[[:space:]]+([a-z0-9_][a-z0-9_.+-]{0,27})$ ]]; then
+    [[ "$firewall_backend" == iptables ]] || { error "Chain creation requires iptables."; return 1; }
+    generated_cmds+=("iptables -N ${BASH_REMATCH[1]^^}")
+    return 0
+  fi
+  read -ra words <<< "$clause"
+  for ((i=0; i<${#words[@]}; i++)); do
+    token="${words[i]}"
+    next="${words[i+1]:-}"
+    case "$token" in
+      drop|deny|block|stop|close|exclude|disable|reject|decline|bounce|open|allow|permit|accept|add|include|enable|masquerade|mask|hide|log|delete|remove|flush|clear|reset)
+        [[ -z "$action" ]] || { error "Specify one action per rule."; return 1; }
+        case "$token" in
+          drop|deny|block|stop|close|exclude|disable) action=DROP; mode=-A ;;
+          reject|decline|bounce) action=REJECT ;;
+          open|allow|permit|accept|add|include|enable) action=ACCEPT ;;
+          masquerade|mask|hide) action=MASQUERADE; mode=-A ;;
+          log) action=LOG ;;
+          delete|remove) action=DELETE ;;
+          flush|clear|reset) action=FLUSH ;;
+        esac ;;
+      tcp|udp|icmp|echo|icmpv6)
+        [[ "$token" != echo ]] || token=icmp
+        [[ -z "$requested" || "$requested" == "$token" ]] || { error "Conflicting protocols."; return 1; }
+        requested="$token" ;;
+      ipv4|ipv6|iptables|ip6tables)
+        case "$token" in iptables) token=ipv4 ;; ip6tables) token=ipv6 ;; esac
+        [[ -z "$family" || "$family" == "$token" ]] || return 1
+        family="$token" ;;
+      chain|interface|iface|from|to|dst|destination|line|number)
+        [[ -n "$next" ]] || { error "Missing value for '$token'."; return 1; }
+        i=$((i+1))
+        case "$token" in
+          chain)
+            [[ -z "$chain" && "$next" =~ ^[a-z0-9_][a-z0-9_.+-]{0,27}$ ]] || return 1
+            chain="${next^^}" ;;
+          interface|iface)
+            [[ -z "$interface" && "$next" =~ ^[a-z0-9_][a-z0-9_.+-]{0,14}$ ]] || return 1
+            interface="$next" ;;
+          from)
+            [[ -z "$source" ]] || return 1
+            source="$next" ;;
+          to|dst|destination)
+            [[ -z "$destination" ]] || return 1
+            destination="$next" ;;
+          line|number)
+            [[ -z "$number" && "$next" =~ ^[1-9][0-9]{0,8}$ ]] || return 1
+            number="$next" ;;
+        esac ;;
+      input|output|forward|prerouting|postrouting)
+        [[ -z "$chain" ]] || return 1
+        chain="${token^^}" ;;
+      table)
+        [[ "$next" =~ ^(filter|nat|mangle|raw|security)$ ]] || return 1 ;;
+      filter|nat|mangle|raw|security)
+        [[ -z "$table" ]] || return 1
+        table="$token" ;;
+      lo) [[ -z "$interface" ]] || return 1; interface=lo ;;
+      established|related|new|invalid) state+="${state:+,}${token^^}" ;;
+      state) [[ "$next" =~ ^(established|related|new|invalid)$ ]] || return 1 ;;
+      not|except|!) [[ "$next" == from ]] || return 1; invert=1 ;;
+      but) [[ "$next" == not ]] || return 1 ;;
+      prohibited|host-prohibited|admin-prohibited) reject_with=icmp-host-prohibited ;;
+      policy|default) policy=1 ;;
+      any|all) all=1 ;;
+      port|ports|multiport)
+        [[ "$next" =~ ^[0-9] || ( "$next" =~ ^[a-z][a-z0-9-]*$ && -n "${service_ports[$next]:-}" ) ]] || {
+          error "Expected a port or service after '$token'."; return 1;
+        } ;;
+      range) valid_range "$next" || { error "Invalid port range '$next'."; return 1; } ;;
+      *)
+        if valid_port "$token"; then
+          targets+=("${token//:/-}")
+        elif [[ "$token" =~ ^[a-z][a-z0-9-]*$ && -n "${service_ports[$token]:-}" ]]; then
+          targets+=("$token")
+        else
+          error "Invalid port, unknown service or unsupported token '$token'."
+          return 1
+        fi ;;
+    esac
+  done
+  [[ -n "$action" ]] || { error "Missing firewall action."; return 1; }
+  local fw_bin=iptables
+  [[ "$family" != ipv6 ]] || fw_bin=ip6tables
+  if [[ "$action" == FLUSH ]]; then
+    [[ "$firewall_backend" == iptables && -z "$chain$source$destination$requested$interface$state$number$reject_with" ]] &&
+      (( policy == 0 && ${#targets[@]} == 0 )) || { error "Unsupported flush request."; return 1; }
+    local tbl
+    for tbl in filter nat mangle raw security; do
+      [[ -n "$table" && "$table" != "$tbl" ]] || generated_cmds+=("$fw_bin -t $tbl -F")
+    done
+    return 0
+  fi
+  if [[ "$action" == MASQUERADE ]]; then
+    [[ -z "$table" || "$table" == nat ]] || return 1
+    table=nat
+    chain="${chain:-POSTROUTING}"
+  fi
+  table="${table:-filter}"
+  if [[ -z "$chain" ]]; then
+    case "$table" in nat|mangle|raw) chain=PREROUTING ;; *) chain=INPUT ;; esac
+  fi
+  if [[ "$action" == DELETE || "$policy" == 1 ]]; then
+    [[ -z "$source$destination$requested$interface$state$reject_with" ]] &&
+      (( ${#targets[@]} == 0 && all == 0 )) || return 1
+    if [[ "$action" == DELETE ]]; then
+      [[ -n "$number" && "$policy" == 0 ]] || { error "Specify a rule line number to delete."; return 1; }
+      case "$firewall_backend" in
+        iptables) generated_cmds+=("$fw_bin -t $table -D $chain $number") ;;
+        nft) [[ "$table" == filter && -z "$family" ]] || return 1
+             generated_cmds+=("nft delete rule inet filter ${chain,,} handle $number") ;;
+        *) error "Numbered deletion is unavailable on $firewall_backend."; return 1 ;;
+      esac
+    else
+      [[ "$firewall_backend" == iptables && -z "$number" && "$action" =~ ^(ACCEPT|DROP)$ ]] || return 1
+      generated_cmds+=("$fw_bin -t $table -P $chain $action")
+    fi
+    return 0
+  fi
+  [[ -z "$number" && ( -z "$reject_with" || "$action" == REJECT ) ]] || return 1
+  [[ -z "$invert" || "$source" != any ]] || return 1
+  if (( ${#targets[@]} > 0 )); then
+    [[ "$requested" != icmp* && "$all" == 0 ]] || { error "Incompatible port and protocol."; return 1; }
+  elif [[ "$requested" != icmp* && "$action" != MASQUERADE && "$all" == 0 &&
+          -z "$source$destination$interface$state" ]]; then
+    error "Specify a valid port, service, address or an explicit 'all'."
+    return 1
+  fi
+  for token in "${targets[@]}"; do
+    mapped="${service_ports[$token]:-$token}"
+    match=0
+    for entry in $mapped; do
+      if [[ "$entry" == *:* ]]; then
+        proto="${entry%%:*}" p="${entry#*:}"
+        [[ -z "$requested" || "$requested" == "$proto" ]] || continue
+      else
+        proto="${requested:-tcp}" p="$entry"
+      fi
+      valid_port "$p" || return 1
+      match=1
+      [[ -z "${seen_ports[$proto/$p]:-}" ]] || continue
+      seen_ports[$proto/$p]=1
+      case "$proto" in
+        tcp) tcp_ports+=("$p") ;;
+        udp) udp_ports+=("$p") ;;
+        *) return 1 ;;
+      esac
+    done
+    (( match )) || { error "Service '$token' has no $requested mapping."; return 1; }
+  done
+  _one_click_fw_addresses "$source" sources || { error "Unknown source '$source'."; return 1; }
+  _one_click_fw_addresses "$destination" destinations || { error "Unknown destination '$destination'."; return 1; }
+  if [[ -n "$invert" && ${#sources[@]} -ne 1 ]]; then
+    error "Negation requires a single source address."
+    return 1
+  fi
+  if [[ "$firewall_backend" != iptables ]]; then
+    if [[ "$table" != filter || -n "$state$interface$invert$reject_with$family" ||
+          ( "$firewall_backend" != nft && "$chain" != INPUT ) || ${#targets[@]} == 0 ]]; then
+      error "Cannot preserve all requested constraints on $firewall_backend."
+      return 1
+    fi
+  fi
+  if (( ${#tcp_ports[@]} )); then check_sensitive_ports tcp tcp_ports "$action"; fi
+  if (( ${#udp_ports[@]} )); then check_sensitive_ports udp udp_ports "$action"; fi
+  local src_ip dst_ip ip_version endpoint native formatted
+  local -a cmd=() ports=() protocols=()
+  if (( ${#tcp_ports[@]} )); then protocols+=(tcp); fi
+  if (( ${#udp_ports[@]} )); then protocols+=(udp); fi
+  if (( ${#protocols[@]} == 0 )); then protocols+=("$requested"); fi
+  for src_ip in "${sources[@]}"; do
+    for dst_ip in "${destinations[@]}"; do
+      ip_version="$family"
+      if [[ "$requested" == icmpv6 ]]; then
+        [[ "$family" != ipv4 ]] || return 1
+        ip_version=ipv6
+      fi
+      for endpoint in "$src_ip" "$dst_ip"; do
+        [[ -n "$endpoint" ]] || continue
+        if [[ "$endpoint" == *:* ]]; then
+          [[ "$ip_version" != ipv4 ]] || { error "Address families do not match."; return 1; }
+          ip_version=ipv6
+        else
+          [[ "$ip_version" != ipv6 ]] || { error "Address families do not match."; return 1; }
+          ip_version=ipv4
+        fi
+      done
+      fw_bin=iptables
+      if [[ "$ip_version" == ipv6 && "$firewall_backend" == iptables ]]; then
+        [[ "${ipv6_available:-0}" == 1 ]] || { error "ip6tables unavailable."; return 1; }
+        fw_bin=ip6tables
+      fi
+      for proto in "${protocols[@]}"; do
+        case "$proto" in
+          tcp) ports=("${tcp_ports[@]}") ;;
+          udp) ports=("${udp_ports[@]}") ;;
+          icmp) [[ "$ip_version" != ipv6 ]] || proto=icmpv6 ;;
+        esac
+        if [[ "$firewall_backend" != iptables ]]; then
+          for p in "${ports[@]}"; do
+            if (( dry_run == 0 )) && [[ "${generated_cmds[*]}" != *"nft delete rule "* ]] &&
+               rule_exists_backend "$firewall_backend" "$proto" "$p" "$src_ip" "$action" "$chain" "$dst_ip"; then
+              duplicate_skipped=1
+              continue
+            fi
+            native=$(build_native_cmd "$firewall_backend" "$action" "$proto" "$p" "$src_ip" "$chain" "$dst_ip") || {
+              error "Unsupported $firewall_backend operation."; return 1;
+            }
+            generated_cmds+=("$native")
+          done
+        else
+          cmd=("$fw_bin" -t "$table" "$mode" "$chain")
+          [[ -z "$proto" ]] || cmd+=(-p "$proto")
+          [[ -z "$interface" ]] || cmd+=(-i "$interface")
+          [[ -z "$invert" ]] || cmd+=('!')
+          [[ -z "$src_ip" ]] || cmd+=(-s "$src_ip")
+          [[ -z "$dst_ip" ]] || cmd+=(-d "$dst_ip")
+          [[ -z "$state" ]] || cmd+=(-m state --state "$state")
+          if (( ${#ports[@]} )); then
+            formatted=$(IFS=,; printf '%s' "${ports[*]}")
+            if [[ "$formatted" == *,* || "$formatted" == *-* ]]; then
+              cmd+=(-m multiport --dports "${formatted//-/:}")
+            else
+              cmd+=(--dport "$formatted")
+            fi
+          fi
+          cmd+=(-j "$action")
+          [[ -z "$reject_with" ]] || cmd+=(--reject-with "$reject_with")
+          generated_cmds+=("${cmd[*]}")
+        fi
+        (( ${#generated_cmds[@]} <= 40 )) || { error "Too many expanded rules (maximum 40)."; return 1; }
+      done
+    done
+  done
+  return 0
+}
 parse_firewall_command() {
   export TERM=xterm-256color
-  local rule rule_lower action port port_range src_ip dst_ip proto chain mode table del_line fw_bin ip_version
-  fw_bin="iptables"
-  ip_version="ipv4"
-  rule="$1"
-  inherited_proto="$2"
-  action=""
-  port=""
-  ports=""
-  port_range=""
-  src_ip=""
-  dst_ip=""
-  proto="tcp"
-  chain=""
-  mode="-I"
-  table="filter"
+  local rule="$1" rule_lower="${1,,}" table=filter fw_bin=iptables
+  if [[ "${direct_kind:-}" != parser ]]; then
+    _one_click_fw_plan_clause "$rule_lower"
+    return $?
+  fi
+  [[ "${dry_run:-0}" == 0 ]] || return 1
+  case "$rule_lower" in
+    alias-*) _one_click_fw_alias_edit "$rule_lower"; return $? ;;
+    sensitive*|sensitive-remove*)
+      _one_click_fw_sensitive_edit "${rule_lower/:/ }"
+      return $? ;;
+  esac
   last_audit="/etc/one-click/rule-engine/guard/last_audit"
   del_line=""
   rule_lower="${rule,,}"
@@ -19115,11 +18285,13 @@ parse_firewall_command() {
   load_config() {
     [[ -f "$guard_file" ]] && source "$guard_file"
   }
-  start_monitors
+  case "$rule_lower" in audit|audit\ *|ssh\ *) start_monitors ;; esac
   # ==== Collect AbuseIPDB Key ====
-  if [[ "$rule_lower" =~ ^audit[[:space:]]+(set|key|set-abuse-key)[[:space:]]+([a-zA-Z0-9]+) ]]; then
-    echo "${BASH_REMATCH[2]}" > "$abuse_conf"
-    chmod 600 "$abuse_conf"
+  if [[ "$rule_lower" =~ ^audit[[:space:]]+(set|key|set-abuse-key)[[:space:]]+([a-z0-9._-]+)[[:space:]]*$ ]]; then
+    local key_value key_temp
+    read -r _ _ key_value <<< "$rule"
+    key_temp=$(mktemp "$abuse_conf.XXXXXXXX") || return 1
+    printf '%s\n' "$key_value" > "$key_temp" && mv -Tf -- "$key_temp" "$abuse_conf" || { rm -f -- "$key_temp"; return 1; }
     success "AbuseIPDB API Key stored securely."
     exit 0
   fi
@@ -19130,137 +18302,40 @@ parse_firewall_command() {
       "${red}╚════════════════════════════════════════════════════╝${reset}"
     exit 1
   fi
-  # ==== Add Sensitive Ports ====
-  if [[ "$rule_lower" =~ ^sensitive: ]]; then
-    load_sensitive_ports
-    local new_ports
-    new_ports=($(grep -oE '[0-9]{1,5}' <<< "$rule"))
-    for p in "${new_ports[@]}"; do
-      if valid_port "$p"; then
-        if ! [[ " ${sensitive_ports[*]} " =~ " $p " ]]; then
-          sensitive_ports+=("$p")
-        fi
-      else
-        warn "Ignored invalid port: $p"
-      fi
-    done
-    save_sensitive_ports
-    info "Sensitive ports updated: ${sensitive_ports[*]}"
-    exit 0
-  fi
-  # ==== Remove Sensitive Ports ====
-  if [[ "$rule_lower" =~ ^sensitive-remove: ]]; then
-    load_sensitive_ports
-    local remove_ports
-    remove_ports=($(grep -oE '[0-9]{1,5}' <<< "$rule"))
-    for p in "${remove_ports[@]}"; do
-      sensitive_ports=("${sensitive_ports[@]/$p}")
-    done
-    save_sensitive_ports
-    info "Sensitive ports updated (after removal): ${sensitive_ports[*]}"
-    exit 0
-  fi
-  # ==== List Server Ports ====
-  if [[ "$rule_lower" =~ ^sensitive-list ]]; then
-    load_sensitive_ports
-    if (( ${#sensitive_ports[@]} == 0 )); then
-      info "No sensitive ports configured."
-    else
-      info "Current sensitive ports:"
-	  printf "$(tput setaf 267)[$(tput setaf 299)SENSITIVE PORT$(tput setaf 267)]${reset} %s\n" "${sensitive_ports[@]}"
-    fi
-    exit 0
-  fi
-  # ==== Detect Append Alias ====
-  if [[ "$rule_lower" =~ ^(alias-append):?[[:space:]]+([a-z0-9_-]+)[[:space:]]+([0-9./:]+([[:space:]]+[0-9./:]+)*) ]]; then
-    local alias_name new_ips_raw existing_ips new_ips_comma combined_list
-	alias_name="${BASH_REMATCH[2]}"
-    new_ips_raw="${BASH_REMATCH[3]}"
-    if [[ ! -f "$alias_file" ]] || ! grep -q "^${alias_name}=" "$alias_file"; then
-      error "Alias '$alias_name' does not exist. Use 'alias-create' to create it first."
-      exit 1
-    fi
-    existing_ips=$(sed -n "s/^${alias_name}=//p" "$alias_file")
-    new_ips_comma=$(echo "$new_ips_raw" | tr ' ' ',')
-    combined_list=$(echo "${existing_ips},${new_ips_comma}" | tr ',' '\n' | sort -u | tr '\n' ',' | sed 's/,$//;s/^,//')
-    sed -Ei "s|^(${alias_name}=).*|\1${combined_list}|" "$alias_file"
-    success "Alias '$alias_name' updated. Total IPs: $(echo "$combined_list" | tr ',' ' ')"
-    exit 0
-  fi
   # ==== Detect System Scan ====
-  if [[ "$rule_lower" =~ ^audit[[:space:]]+scan(ner)?$ ]]; then
-    python3 /var/cache/one-click/scanner.py --scan-only || python3 /var/cache/one-click/scanner.py
-	exit 0
-  fi
-  if [[ "$rule_lower" =~ ^audit[[:space:]]+scan(ner)?[[:space:]]+--help$ ]]; then
-    python3 /var/cache/one-click/scanner.py --help
-	exit 0
-  fi
-  if [[ "$rule_lower" =~ ^audit[[:space:]]+scan(ner)?[[:space:]]+--stats$ ]]; then
-    python3 /var/cache/one-click/scanner.py --stats
-	exit 0
-  fi
-  if [[ "$rule_lower" =~ ^audit[[:space:]]+scan(ner)?[[:space:]]+--cron$ ]]; then
-    python3 /var/cache/one-click/scanner.py --schedule
-	exit 0
-  fi
-  if [[ "$rule_lower" =~ ^audit[[:space:]]+scan(ner)?[[:space:]]+--disable-cron$ ]]; then
-    python3 /var/cache/one-click/scanner.py --disable-schedule
-	exit 0
-  fi
-  if [[ "$rule_lower" =~ ^audit[[:space:]]+scan(ner)?[[:space:]]+--json$ ]]; then
-    python3 /var/cache/one-click/scanner.py --stats --json
-	exit 0
-  fi
-  if [[ "$rule_lower" =~ ^audit[[:space:]]+scan(ner)?[[:space:]]+--status$ ]]; then
-    python3 /var/cache/one-click/scanner.py --status
-	exit 0
-  fi
-  if [[ "$rule_lower" =~ ^audit[[:space:]]+scan(ner)?[[:space:]]+--cleanup$ ]]; then
-    python3 /var/cache/one-click/scanner.py --cleanup
-	exit 0
-  fi
-  if [[ "$rule_lower" =~ ^audit[[:space:]]+scan(ner)?[[:space:]]+--disable$ ]]; then
-    python3 /var/cache/one-click/scanner.py --uninstall
-	exit 0
-  fi
-  if [[ "$rule_lower" =~ ^audit[[:space:]]+scan(ner)?[[:space:]]+--events-limit[[:space:]]+([0-9]+)$ ]]; then
-    python3 /var/cache/one-click/scanner.py --events --limit "${BASH_REMATCH[2]}"
-	exit 0
-  fi
-  if [[ "$rule_lower" =~ ^audit[[:space:]]+scan(ner)?[[:space:]]+--(rebase|rebaseline)$ ]]; then
-    python3 /var/cache/one-click/scanner.py --rebaseline
-	exit 0
-  fi
-  if [[ "$rule_lower" =~ ^audit[[:space:]]+scan(ner)?[[:space:]]+--verify$ ]]; then
-    python3 /var/cache/one-click/scanner.py --verify-baseline
-	exit 0
-  fi
-  if [[ "$rule_lower" =~ ^audit[[:space:]]+scan(ner)?[[:space:]]+--init$ ]]; then
-    python3 /var/cache/one-click/scanner.py --init
-	exit 0
-  fi
-  if [[ "$rule_lower" =~ ^audit[[:space:]]+scan(ner)?[[:space:]]+--deep$ ]]; then
-    python3 /var/cache/one-click/scanner.py --deep --scan-only
-	exit 0
-  fi
-  if [[ "$rule_lower" =~ ^audit[[:space:]]+scan(ner)?([[:space:]]+(--deep))?[[:space:]]+-y$ ]]; then
-    deep="${BASH_REMATCH[3]}"
-	if [[ -z "${BASH_REMATCH[3]}" ]]; then
-      python3 /var/cache/one-click/scanner.py -y
-	else
-	  python3 /var/cache/one-click/scanner.py "$deep" -y
-	fi
-	exit 0
+  if [[ "$rule_lower" =~ ^audit[[:space:]]+scan(ner)?([[:space:]]|$) ]]; then
+    local operation limit extra confirm="${y_interactive:-0}"
+    local -a scan_args=()
+    if [[ "$rule_lower" =~ [[:space:]]-y[[:space:]]*$ ]]; then
+      confirm=1
+      rule_lower="${rule_lower%-y*}"
+    fi
+    read -r _ _ operation limit extra <<< "$rule_lower"
+    [[ -z "$extra" && ( -z "$limit" || "$operation" == --events-limit ) ]] || { error "Invalid scanner arguments."; return 1; }
+    case "$operation" in
+      '') scan_args=(--scan-only) ;;
+      --help|--stats|--status|--init|--cleanup) scan_args=("$operation") ;;
+      --json) scan_args=(--stats --json) ;;
+      --cron) scan_args=(--schedule) ;;
+      --disable-cron) scan_args=(--disable-schedule) ;;
+      --disable) scan_args=(--uninstall) ;;
+      --events-limit) [[ "$limit" =~ ^[0-9]+$ ]] || { error "Enter an event count."; return 1; }; scan_args=(--events --limit "$limit") ;;
+      --rebase|--rebaseline) scan_args=(--rebaseline) ;;
+      --verify) scan_args=(--verify-baseline) ;;
+      --deep) scan_args=(--deep --scan-only) ;;
+      *) error "Unknown scanner operation."; return 1 ;;
+    esac
+    if [[ "$confirm" == 1 ]]; then scan_args+=(-y); fi
+    python3 /var/cache/one-click/scanner.py "${scan_args[@]}"
+    return $?
   fi
   # ==== Detect Guard Jail ====
-  if [[ "$rule_lower" =~ ^audit[[:space:]]+jail[[:space:]]+([a-z0-9]+)[[:space:]]+port[[:space:]]+([0-9]+)[[:space:]]+retry[[:space:]]+([0-9]+) ]]; then
+  if [[ "$rule_lower" =~ ^audit[[:space:]]+jail[[:space:]]+([a-z0-9_-]+)[[:space:]]+port[[:space:]]+([0-9]+)[[:space:]]+retry[[:space:]]+([0-9]+)[[:space:]]*$ ]]; then
     local j_name="${BASH_REMATCH[1]}"
     local j_port="${BASH_REMATCH[2]}"
     local j_retry="${BASH_REMATCH[3]}"
     add_fail2ban_jail "$j_name" "$j_port" "$j_retry" "3600"
-	systemctl restart fail2ban
-    exit 0
+    return $?
   fi
   # ==== Detect Banlist ====
   if [[ "$rule_lower" =~ ^audit[[:space:]]+banlist ]]; then
@@ -19280,7 +18355,8 @@ parse_firewall_command() {
       error "Invalid ID: $target_id"
       exit 1
     fi
-    $fw_bin -D INPUT -p tcp --dport 22 -s "$target_ip" -j DROP &>/dev/null
+    [[ "$target_ip" != *:* ]] || fw_bin=ip6tables
+    "$fw_bin" -D INPUT -p tcp --dport 22 -s "$target_ip" -j DROP &>/dev/null || return 1
     echo "{\"ts\":$(date +%s),\"ip\":\"$target_ip\",\"action\":\"UNBLOCKED\",\"reason\":\"Manual Override\"}" >> "$monitor_history_file"
     success "IP $target_ip has been manually unblocked and history updated."
     exit 0
@@ -19365,98 +18441,8 @@ parse_firewall_command() {
     delete_alias
     exit 0
   fi
-  # ==== ICMP Alias ====
-  if grep -Eqi "\becho\b" <<< "$rule_lower"; then
-    rule_lower="icmp"
-  fi
-  if grep -Eq "\b(masquerade|mask|hide|snat|dnat)\b" <<< "$rule_lower"; then
-    skip_service_ports=1
-  fi
-  # ==== Raw Iptables ====
-  if [[ "$rule_lower" =~ ^raw: ]]; then
-      local raw_cmd
-      raw_cmd="${rule#raw: }"
-    # ==== Detect ip6tables ====
-    if grep -Eq "\bip6tables\b" <<< "$raw_cmd"; then
-      fw_bin="ip6tables"
-    else
-      fw_bin="iptables"
-    fi
-    # ==== Split Into Array ====
-    read -r -a fw_cmd <<< "$raw_cmd"
-    # ==== Prevent Dups ====
-    if rule_exists_iptables "${fw_cmd[@]}"; then
-      warn "Duplicate raw rule detected: ${fw_cmd[*]}"
-      duplicate_skipped=1
-      return 0
-    fi
-    generated_cmds+=("${fw_cmd[*]}")
-    return 0
-  fi
-  # ==== Detect Backup ====
-  if [[ "$rule_lower" =~ (backup|save|retain|copy|export|dump|snapshot)([[:space:]]+(firewall|config|configuration|file|rules|ruleset|policy))? ]]; then
-    backup_firewall
-    exit 0
-  fi
-  # ==== Detect Restore ====
-  if [[ "$rule_lower" =~ (restore|revive|recreate|regenerate|repair|import|reinstate)([[:space:]]+(firewall|config|configuration|file|rules|ruleset|policy))? ]]; then
-    restore_firewall
-    exit 0
-  fi
-  # ==== Detect Delete Backup ====
-  if [[ "$rule_lower" =~ (delete|remove|purge)[[:space:]]+(firewall|config|configuration|file|rules|ruleset|policy) ]]; then
-    delete_firewall_backups
-    exit 0
-  fi
-  # ==== Create custom chain ====
-  if [[ "$rule_lower" =~ chain[[:space:]]+create[[:space:]]+([a-zA-Z0-9.+-]+) ]]; then
-    new_chain="${BASH_REMATCH[1]}"
-	new_chain="${new_chain^^}"
-	if ! "$fw_bin" -N "$new_chain" 2>/dev/null; then
-	  error "Chain already exists."
-	  exit 1
-	else
-	  info "The following command has been applied"
-	  echo "${cyan}[COMMAND] iptables -N $new_chain"
-	  sleep 2
-	  success "$new_chain chain created"
-	  exit 0
-	fi
-  fi
-  # ==== Detect Interface ====
-  if [[ "$rule_lower" =~ (interface|iface)[[:space:]]+([a-zA-Z0-9.+]+) ]]; then
-    in_interface="${BASH_REMATCH[2]}"
-  elif grep -Eq "\blo\b" <<< "$rule_lower"; then
-    in_interface="lo"
-  fi
-  # ==== Detect Custom Chain ====
-  if [[ "$rule_lower" =~ chain[[:space:]]+([a-zA-Z0-9.+-]+) ]]; then
-    custom_chain="${BASH_REMATCH[1]}"
-	custom_chain="${custom_chain:-}"
-	custom_chain="${custom_chain^^}"
-  fi
-  # ==== Detect Table ====
-  if grep -Eqi "\bnat\b" <<< "$rule_lower"; then
-    table="nat"
-  elif grep -Eqi "\bmangle\b" <<< "$rule_lower"; then
-    table="mangle"
-  elif grep -Eqi "\braw\b" <<< "$rule_lower"; then
-    table="raw"
-  elif grep -Eqi "\bsecurity\b" <<< "$rule_lower"; then
-    table="security"
-  elif grep -Eq "\blog\b" <<< "$rule_lower"; then
-    action="LOG"
-  elif grep -Eq "\bmasquerade\b" <<< "$rule_lower"; then
-    action="MASQUERADE"
-  elif grep -Eq "\bsnat\b" <<< "$rule_lower"; then
-    action="SNAT"
-  elif grep -Eq "\bdnat\b" <<< "$rule_lower"; then
-    action="DNAT"
-  else
-    table="filter"
-  fi
   # ==== Detect Control ====
-  if grep -Eqi "(^|[ ]+)(list|show|open|display)[ \t]?" <<< "$rule_lower"; then
+  if grep -Eqi "(^|[ ]+)(list|show|view|display)[ \t]?" <<< "$rule_lower"; then
     local view_mode="-L -n -v"
     local view_header="Table Listing"
     if grep -Eqi "\bnat\b" <<< "$rule_lower"; then
@@ -19486,507 +18472,8 @@ parse_firewall_command() {
     display_iptables_ui "$table" "$view_mode" "$view_header" | less -RXE
     exit 0
   fi
-  # ==== Detect Negation ====
-  src_neg=""
-  if grep -Eq "\b(not|except|but not|!)\b" <<< "$rule_lower"; then
-     src_neg="!"
-  fi
-  # ==== Detect Reject Type ====
-  reject_with=""
-  if [[ "$rule_lower" =~ (prohibited|host[ -]prohibited|admin[ -]prohibited|not[ -]allowed) ]]; then
-    reject_with="icmp-host-prohibited"
-    action="REJECT"
-  fi
-  # ==== Detect Default Policy ====
-  if grep -Eq "\b(default|policy)\b" <<< "$rule_lower"; then
-    generated_cmds+=("$fw_bin -t $table -P $chain $action")
-    return 0
-  fi
-  # ==== Detect Chain ====
-  case "$table" in
-    filter)
-	  if [[ -n "${custom_chain:-}" ]]; then
-	    chain="${custom_chain^^}"
-	  else
-	    chain="INPUT"
-	  fi
-	  ;;
-    nat|mangle|raw) chain="PREROUTING" ;;
-    security)       chain="INPUT"      ;;
-  esac
-  if grep -Eqi "\boutput\b" <<< "$rule_lower"; then
-    chain="OUTPUT"
-  fi
-  if grep -Eqi "\bforward\b" <<< "$rule_lower"; then
-    chain="FORWARD"
-  fi
-  if grep -Eqi "\bprerouting\b" <<< "$rule_lower"; then
-    chain="PREROUTING"
-  fi
-  if grep -Eqi "\bpostrouting\b" <<< "$rule_lower"; then
-    chain="POSTROUTING"
-  fi
-  # ==== Detect Audit ====
-  if [[ "$rule_lower" =~ ^audit$ ]]; then
-    guard_dir="/etc/one-click/rule-engine/guard/"
-    monitor_ddos_file="/etc/one-click/rule-engine/guard/ddos"
-    monitor_ssh_file="/etc/one-click/rule-engine/guard/ssh"
-    auto_mitigate=0
-    mkdir -p "$guard_dir"
-	touch "$monitor_ssh_file" "$monitor_ddos_file"
-    info "Starting Deep Traffic Intelligence Audit."
-    local total_conns=$(ss -tun | grep -c "ESTAB")
-    echo -e "${cyan}Active Connections:${reset} $total_conns"
-    echo -e "${cyan}Top Listening Services:${reset}"
-    ss -ltpn | grep "LISTEN" | awk '{print $4}' | cut -d: -f2 | sort -n | uniq -c | awk '{print "  Port "$2" ("$1" instances)"}'
-    show_rules
-    exit 0
-  fi
-  # ==== Detect SSH Audit ====
-  if [[ "$rule_lower" =~ ^audit[[:space:]]+ssh$ ]]; then
-    view_ssh_stats
-	exit 0
-  fi
-  # ==== Detect Action ====
-  if grep -Eq "\b(drop|deny|block|stop|close|exclude)\b" <<< "$rule_lower"; then
-    action="DROP"; mode="-A"
-  elif grep -Eq "\b(reject|decline|bounce)\b" <<< "$rule_lower"; then
-    action="REJECT"
-  elif grep -Eq "\b(open|allow|permit|accept|add|include)\b" <<< "$rule_lower"; then
-    action="ACCEPT"; mode="-I"
-  elif grep -Eq "\b(masquerade|mask|hide)\b" <<< "$rule_lower"; then
-    action="MASQUERADE"
-  elif grep -Eq "\b(log)\b" <<< "$rule_lower"; then
-    action="LOG"
-  elif grep -Eq "\b(snat)\b" <<< "$rule_lower"; then
-    action="SNAT"
-  elif grep -Eq "\b(dnat)\b" <<< "$rule_lower"; then
-    action="DNAT"
-  elif grep -Eq "\b(mark)\b" <<< "$rule_lower"; then
-    action="MARK"
-  elif grep -Eq "\b(redirect)\b" <<< "$rule_lower"; then
-    action="REDIRECT"
-  elif grep -Eq "\b(tcpmss)\b" <<< "$rule_lower"; then
-    action="TCPMSS"
-  elif grep -Eq "\b(delete|remove)\b" <<< "$rule_lower"; then
-    action="DELETE"; mode="-D"
-  elif [[ -n "$last_action" ]]; then
-    action="$last_action"
-    [[ "$action" == "DROP" ]] && mode="-A"
-    [[ "$action" == "ACCEPT" ]] && mode="-I"
-    [[ "$action" == "DELETE" ]] && mode="-D"
-  fi
-  # ==== MASQUERADE / MASK / HIDE ====
-  if grep -Eq "\b(masquerade|mask|hide)\b" <<< "$rule_lower"; then
-    table="nat"
-    chain="POSTROUTING"
-    mode="-A"
-    fw_bin="iptables"
-    if [[ "$rule_lower" =~ from[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(/[0-9]+)?) ]]; then
-        src_ip="${BASH_REMATCH[1]}"
-    fi
-    fw_cmd=("$fw_bin" -t "$table" "$mode" "$chain")
-    [[ -n "$src_ip" ]] && fw_cmd+=("-s" "$src_ip")
-    fw_cmd+=("-j" "MASQUERADE")
-    generated_cmds+=("${fw_cmd[*]}")
-    return 0
-  fi
-  # ==== Detect flush / clear / reset ====
-  if grep -Eqi "\b(flush|clear|reset)\b" <<< "$rule_lower"; then
-    declare -a tables_to_flush=("filter" "nat" "mangle" "raw" "security")
-    for tbl in "${tables_to_flush[@]}"; do
-      if grep -Eqi "\b$tbl\b" <<< "$rule_lower"; then
-        tables_to_flush=("$tbl")
-        break
-      fi
-    done
-    if grep -Eqi "\b(ipv6|ip6tables)\b" <<< "$rule_lower"; then
-      fw_bin="ip6tables"
-	  nf_bin="ip6"
-    else
-      fw_bin="iptables"
-	  nf_bin="ip"
-    fi
-    if grep -Eqi "\ball\b" <<< "$rule_lower"; then
-      info "Flushing all tables: ${tables_to_flush[*]} ($fw_bin)"
-    else
-      info "Flushing table(s): ${tables_to_flush[*]} ($fw_bin)"
-    fi
-    for tbl in "${tables_to_flush[@]}"; do
-      generated_cmds+=("$fw_bin -t $tbl -F")
-    done
-    return 0
-  fi
-  # ==== Detect Protocol ====
-  if grep -Eqi "\budp\b" <<< "$rule_lower"; then
-    proto="udp"
-  elif grep -Eqi "\btcp\b" <<< "$rule_lower"; then
-    proto="tcp"
-  elif grep -Eqi "\bicmp\b" <<< "$rule_lower" || grep -Eqi "\becho\b" <<< "$rule_lower"; then
-    proto="icmp"
-  elif grep -Eq "\bmultiport\b" <<< "$rule_lower"; then
-    proto="tcp"
-  fi
-  # ==== Detect and trap invalid IP ====
-  if [[ "$rule_lower" =~ ^\b(alias-create)\b[[:space:]]+([a-z0-9_-]+)[[:space:]]+?$ ]]; then
-    local cmd_type="${BASH_REMATCH[1]}"
-    local alias_name="${BASH_REMATCH[2]}"
-    printf '%s\n' "${red}╔═════════════════════ [ ERROR ] ════════════════════╗${reset}" \
-      "${red}║${reset} Incomplete Command: ${yellow}$cmd_type $alias_name${reset}                ${red}║${reset}" \
-      "${red}║${reset} You must provide at least one or more IP addresses.${red}║${reset}" \
-      "${red}║${reset} Usage: ${cyan}$cmd_type $alias_name ${yellow}1.2.3.4${red}                     ${red}║${reset}" \
-      "${red}╚════════════════════════════════════════════════════╝${reset}"
-    exit 1
-  fi
-  # ==== Detect Invalid Range ====
-  if [[ "$rule_lower" =~ (^|[[:space:]]+)range[[:space:]]+?$ || "$rule_lower" =~ ^range ]]; then
-    printf '%s\n' "${red}╔═══════════════════════ [ ERROR ] ══════════════════════╗${reset}" \
-      "${red}║${reset} Incomplete Command! Allow, drop or reject not detected ${red}║${reset}" \
-      "${red}║${reset} You must provide a range of ports with -               ${red}║${reset}" \
-      "${red}║${reset} Usage: ${cyan}allow range 2000-3000                           ${red}║${reset}" \
-      "${red}╚════════════════════════════════════════════════════════╝${reset}"
-    exit 1
-  fi
-  # ==== Detect Passthroughs ====
-  if [[ "$rule_lower" =~ ^[[:space:]]+?(multiport|alias|disable|enable|drop|allow|filter|nat|mangle)[[:space:]]+?$ ]]; then
-    cmd="${BASH_REMATCH[1]}"
-    printf '%s\n' \
-	  "${red}╔═══════════════════════ [ ERROR ] ══════════════════════╗${reset}" \
-      "${red}║${reset} Incomplete Command!                                    ${red}║${reset}" \
-      "${red}║${reset} ${cyan}${cmd}${reset} requires a valid arguement                     ${red}║${reset}" \
-      "${red}╚════════════════════════════════════════════════════════╝${reset}"
-    exit 1
-  fi
-  # ==== Detect Alias ====
-  if [[ "$rule_lower" =~ ^(alias-create)[[:space:]]+([a-z0-9_-]+)[[:space:]]+([0-9./:]+([[:space:]]+[0-9./:]+)+?) ]]; then
-    local alias_name alias_ip alias_mapped
-	alias_name="${BASH_REMATCH[2]}"
-    alias_ip="${BASH_REMATCH[3]}"
-	alias_mapped=$(sed -n "/$alias_name/s/[^=]*=//p" "$alias_file")
-	alias_ip=$(echo "$alias_ip" | tr ' ' ',')
-    if [[ -f "$alias_file" ]] && grep -q "^${alias_name}=" "$alias_file"; then
-	  warn "$alias_name has already been defined and maps to $alias_mapped"
-	  read -rp "Replace $alias_mapped with ${alias_ip} [y|n]: " rep_alias
-	  rep_alias="${rep_alias,,}"
-	  if [[ "$rep_alias" == "y" || "$rep_alias" == "yes" ]]; then
-        local tmp_alias=$(mktemp)
-        sed -i "s|^${alias_name}=.*|${alias_name}=${alias_ip}|" "$alias_file"
-        info "Alias updated: $alias_name → $alias_ip"
-	  fi
-    else
-      echo "${alias_name}=${alias_ip}" >> "$alias_file"
-      info "Alias Added: $alias_name → $alias_ip"
-    fi
-    exit 0
-  fi
-  # ==== Detect IP Removal from Alias ====
-  if [[ "$rule_lower" =~ ^(alias-remove|alias-delete|alias-prune)([[:space:]]+[a-zA-Z0-9_-]+|$)[[:space:]]*$ ]]; then
-    die "Usage: alias-prune [alias] [IP]"
-    return 1
-  fi
-  if [[ "$rule_lower" =~ ^(alias-remove|alias-delete|alias-prune)[[:space:]]+([a-zA-Z0-9_-]+)[[:space:]]+([a-fA-F0-9./:]+)$ ]]; then
-    local alias_name="${BASH_REMATCH[2]}"
-    local ip_to_remove="${BASH_REMATCH[3]}"
-    if [[ -f "$alias_file" ]] && grep -q "^${alias_name}=" "$alias_file"; then
-      if sed -n "/^${alias_name}=.*${ip_to_remove}/p" "$alias_file" &> /dev/null; then
-        info "Detecting $ip_to_remove in $alias_name. initiating removal."
-        remove_ip_from_alias "$alias_name" "$ip_to_remove"
-      else
-        error "IP $ip_to_remove not found in alias $alias_name"
-      fi
-    else
-      error "Alias $alias_name does not exist."
-    fi
-    exit 0
-  fi
-  # ==== Detect connection state ====
-  conn_state=""
-  if grep -Eqi "\bestablished\b" <<< "$rule_lower"; then
-    conn_state="ESTABLISHED"
-  fi
-  if grep -Eqi "\brelated\b" <<< "$rule_lower"; then
-    if [[ -n "$conn_state" ]]; then conn_state+=",RELATED"; else conn_state="RELATED"; fi
-  fi
-  if grep -Eqi "\bnew\b" <<< "$rule_lower"; then
-    if [[ -n "$conn_state" ]]; then conn_state+=",NEW"; else conn_state="NEW"; fi
-  fi
-  if grep -Eqi "\binvalid\b" <<< "$rule_lower"; then
-    if [[ -n "$conn_state" ]]; then conn_state+=",INVALID"; else conn_state="INVALID"; fi
-  fi
-  # ==== Detect Source IP ====
-  if [[ "$rule_lower" =~ from[[:space:]]+([0-9a-fA-F:./]+(/[0-9]+)?) ]]; then
-    src_ip="${BASH_REMATCH[1]}"
-    valid_ip "$src_ip" && ip_version="ipv4"
-    valid_ipv6 "$src_ip" && { ip_version="ipv6"; fw_bin="ip6tables"; }
-  fi
-  if [[ "$rule_lower" =~ from[[:space:]]+([a-zA-Z0-9._:/-]+(/[0-9]+)?) ]]; then
-    src_ip="${BASH_REMATCH[1]}"
-    if [[ -n "${host_aliases[$src_ip]:-}" ]]; then
-      local alias_val="${host_aliases[$src_ip]}"
-	  if [[ "$alias_val" == *","* ]]; then
-        IFS=',' read -ra addr_list <<< "$alias_val"
-        for ip in "${addr_list[@]}"; do
-          parse_firewall_command "${rule/from $src_ip/from $ip}" "$inherited_proto"
-        done
-        return 0
-      else
-	    src_ip="$alias_val"
-        valid_ip "$src_ip" && ip_version="ipv4"
-        valid_ipv6 "$src_ip" && { ip_version="ipv6"; fw_bin="ip6tables"; }
-	  fi
-    else
-      if valid_ip "$src_ip"; then
-        ip_version="ipv4"
-      elif valid_ipv6 "$src_ip"; then
-        ip_version="ipv6"
-        fw_bin="ip6tables"
-      else
-        echo -e "${red}[ERROR]:${reset} Unknown host/alias '$src_ip'. Command aborted."
-        exit 1
-      fi
-	fi
-  fi
-  # ==== Detect Destination IP ====
-  if [[ "$rule_lower" =~ (to|dst|destination)[[:space:]]+([0-9a-fA-F:.\/]+) ]]; then
-    dst_ip="${BASH_REMATCH[2]}"
-    valid_ip "$dst_ip" && ip_version="ipv4"
-    valid_ipv6 "$dst_ip" && { ip_version="ipv6"; fw_bin="ip6tables"; }
-  fi
-  # ==== Detect Delete Line ====
-  if [[ "$mode" == "-D" ]]; then
-    if [[ "$rule_lower" =~ (line|number)[^0-9]*([0-9]+) ]]; then
-      del_line="${BASH_REMATCH[2]}"
-    else
-      die "Delete requires line, number, firewall or alias arguements."
-    fi
-  fi
-  # ==== Service Name Mapping ====
-  raw_services="tcpmux:1 echo:7 discard:9 systat:11 daytime:13 qotd:17 chargen:19 ftp-data:20 ftp:21 ssh:22 telnet:23 smtp:25 time:37 whois:43 tacacs:49 dhcp-server:67 dhcp-client:68 tftp:69 gopher:70 finger:79 http:80 kerberos:88 pop3:110 sunrpc:111 ident:113 nntp:119 ntp:123 imap:143 snmp:udp:161,tcp:161 snmptrap:udp:162,tcp:162 bgp:179 irc:194 ldap:389 https:443 microsoft-ds:445 smtps:465 syslog:udp:514,tcp:514 ldaps:636 ftps-data:989 ftps:990 imaps:993 pop3s:995 rsync:873 mysql:3306 postgresql:5432 rdp:3389 vnc:5900 redis:6379 mongodb:27017 sip:udp:5060,tcp:5060 sips:udp:5061,tcp:5061 pptp:1723 l2tp:1701 ipsec-isakmp:500 openvpn:udp:1194,tcp:1194 docker:2375 docker-tls:2376 kubernetes-api:6443 etcd:2379 grafana:3000 prometheus:9090 elasticsearch:9200 kibana:5601 zabbix-agent:10050 zabbix-server:10051 jenkins:8080 tomcat:8080 http-alt:8080 https-alt:8443 webmin:10000 cockpit:9090 cassandra:9042 memcached:11211 rabbitmq:5672 amqp:5672 mqtt:1883 mqtts:8883 git:9418 svn:3690 teamspeak:9987 minecraft:25565 wireguard:51820 one-click-wg:51821 plex:32400 nfs:2049 samba:137 samba-nbt:138 samba-ssn:139 cups:631 tor:9001 tor-socks:9050 rdp-alt:3390 oracle:1521 ms-sql:1433 ms-sql-browser:1434 radius:1812 radius-acct:1813 freeipa-ldap:7389 freeipa-ldaps:7636 xmpp-client:5222 xmpp-server:5269 asterisk:5038 iscsi:3260 glusterfs:24007 vault:8200 consul:8500 dns:tcp:53,udp:53 apache:tcp:80,tcp:443 nginx:tcp:80,tcp:443 bind9:tcp:53,udp:53 haproxy:tcp:80,tcp:443 postfix:tcp:25 dovecot:tcp:143,tcp:993 cyrus-imap:tcp:143,tcp:993"
-  declare -A service_ports
-  for entry in $raw_services; do
-    service="${entry%%:*}"
-    ports="${entry#*:}"
-    service_ports[$service]="${ports//,/ }"
-  done
-  tcp_ports=()
-  udp_ports=()
-  port_range=""
-  port=""
-  ports=""
-  # ==== ICMP / echo handling ====
-  if grep -Eqi "\b(icmp|echo)\b" <<< "$rule_lower"; then
-    proto="icmp"
-    [[ "$ip_version" == "ipv6" ]] && proto="icmpv6"
-    chain=${chain:-INPUT}
-    if grep -Eq "\benable\b" <<< "$rule_lower"; then
-        action="ACCEPT"
-        mode="-I"
-    elif grep -Eq "\bdisable\b" <<< "$rule_lower"; then
-        action="DROP"
-        mode="-A"
-    fi
-    fw_cmd=("$fw_bin" -t "$table" "$mode" "$chain" -p "$proto")
-    [[ -n "$src_ip" ]] && fw_cmd+=(-s "$src_ip")
-    [[ -n "$dst_ip" ]] && fw_cmd+=(-d "$dst_ip")
-    [[ -n "$conn_state" ]] && fw_cmd+=(-m state --state "$conn_state")
-    [[ -n "$action" ]] && fw_cmd+=(-j "$action")
-    generated_cmds+=("${fw_cmd[*]}")
-    skip_service_ports=1
-    return 0
-  fi
-  # ==== Service Name Mapping ====
-  if [[ -z "${skip_service_ports:-}" ]]; then
-    for service in "${!service_ports[@]}"; do
-      if grep -Eq "\b$service\b" <<< "$rule_lower"; then
-        ports="${service_ports[$service]}"
-        for entry in $ports; do
-          if [[ "$entry" == *:* ]]; then
-            proto="${entry%%:*}"
-            port_only="${entry##*:}"
-          else
-            proto="tcp"
-            port_only="$entry"
-          fi
-          if [[ "$proto" == "tcp" ]]; then
-            tcp_ports+=("$port_only")
-          elif [[ "$proto" == "udp" ]]; then
-            udp_ports+=("$port_only")
-          fi
-        done
-      fi
-    done
-  fi
-  # ==== Remove Duplicate Ports ====
-  tcp_ports=($(printf "%s\n" "${tcp_ports[@]}" | sort -n | uniq))
-  udp_ports=($(printf "%s\n" "${udp_ports[@]}" | sort -n | uniq))
-  # ==== Parse explicit numeric ports ====
-  # ==== Determine requested protocol first ====
-  if grep -Eqi "\budp\b" <<< "$rule_lower"; then
-    requested_proto="udp"
-  elif grep -Eqi "\btcp\b" <<< "$rule_lower"; then
-    requested_proto="tcp"
-  elif grep -Eqi "\bicmp\b" <<< "$rule_lower"; then
-    requested_proto="icmp"
-  else
-    requested_proto="tcp"
-  fi
-  # ==== Extract all numeric ports from human input ====
-  rule_ports_only="$rule_lower"
-  rule_ports_only=$(sed -E 's/\b(to|from)[[:space:]]+[0-9a-fA-F:./]+(\/[0-9]+)?\b//g' <<< "$rule_ports_only")
-  rule_ports_only=$(sed -E 's/\b(to|dst|destination)[[:space:]]+(address[[:space:]]+)?[0-9a-fA-F:./]+(\/[0-9]+)?\b//g' <<< "$rule_ports_only")
-  mapfile -t all_ports < <(grep -oE '[0-9]{1,5}-[0-9]{1,5}|[0-9]{1,5}' <<< "$rule_ports_only")
-  for p in "${all_ports[@]}"; do
-    if valid_port "$p"; then
-      case "$requested_proto" in
-        udp) udp_ports+=("$p") ;;
-        tcp) tcp_ports+=("$p") ;;
-        icmp)                  ;;
-        *) tcp_ports+=("$p")   ;;
-      esac
-    fi
-  done
-  # ==== ICMP / echo handling ====
-  if grep -Eqi "\b(icmp|echo)\b" <<< "$rule_lower"; then
-    proto="icmp"
-    [[ "$ip_version" == "ipv6" ]] && proto="icmpv6"
-    chain=${chain:-INPUT}
-    if grep -Eq "\benable\b" <<< "$rule_lower"; then
-      action="ACCEPT"
-      mode="-I"
-    elif grep -Eq "\bdisable\b" <<< "$rule_lower"; then
-      action="DROP"
-      mode="-A"
-    fi
-    skip_service_ports=1
-  fi
-  # ==== Build Port Args ====
-  build_port_args() {
-    local proto="$1"
-    local -n ports_ref="$2"
-    local args=()
-    if (( ${#ports_ref[@]} == 0 )); then
-      return
-    fi
-    local formatted_ports
-    formatted_ports=$(IFS=,; echo "${ports_ref[*]}")
-    formatted_ports="${formatted_ports//-/:}"
-    if [[ "$formatted_ports" == *","* ]] || [[ "$formatted_ports" == *":"* ]]; then
-      args+=("-m" "multiport" "--dports" "$formatted_ports")
-    else
-      args+=("--dport" "$formatted_ports")
-    fi
-    echo "${args[@]}"
-  }
-  tcp_port_args=()
-  udp_port_args=()
-  if [[ "$ip_version" == "ipv6" && "$ipv6_available" -ne 1 ]]; then
-    die "ip6tables not available on this system."
-  fi
-  # ==== Duplicate Prevention ====
-  if [[ "$firewall_backend" != iptables && "$firewall_backend" != ip6tables && ( "$mode" == "-A" || "$mode" == "-I" ) ]]; then
-    local is_duplicate=0
-    if (( ${#tcp_ports[@]} > 0 )); then
-      for p in "${tcp_ports[@]}"; do
-        if rule_exists_backend "$firewall_backend" "tcp" "$p" "$src_ip" "${action:-ACCEPT}" "$chain"; then
-          warn "Duplicate rule detected for TCP port $p on backend '$firewall_backend'."
-          is_duplicate=1
-        fi
-      done
-    fi
-    if (( ${#udp_ports[@]} > 0 )); then
-      for p in "${udp_ports[@]}"; do
-        if rule_exists_backend "$firewall_backend" "udp" "$p" "$src_ip" "${action:-ACCEPT}" "$chain"; then
-          warn "Duplicate rule detected for UDP port $p on backend '$firewall_backend'."
-          is_duplicate=1
-        fi
-      done
-    fi
-    if [[ "$is_duplicate" -eq 1 ]]; then
-      warn "Skipping adding duplicate entry."
-      duplicate_skipped=1
-      return 0
-    fi
-  fi
-  if (( ${#tcp_ports[@]} > 0 )); then
-    check_sensitive_ports "tcp" tcp_ports "${action:-ACCEPT}"
-  fi
-  if (( ${#udp_ports[@]} > 0 )); then
-    check_sensitive_ports "udp" udp_ports "${action:-ACCEPT}"
-  fi
-  # ==== FINAL COMMAND CONSTRUCTION ====
-  if [[ "$mode" == "-D" ]]; then
-    if [[ "$firewall_backend" == "iptables" ]]; then
-      generated_cmds+=("$fw_bin -t $table -D $chain $del_line")
-    elif [[ "$firewall_backend" == "ufw" ]]; then
-      generated_cmds+=("ufw delete $del_line")
-    elif [[ "$firewall_backend" == "nft" ]]; then
-      generated_cmds+=("nft delete rule inet filter ${chain,,:-input} handle $del_line")
-    fi
-    return 0
-  fi
-  if [[ -n "${is_policy_change:-}" ]]; then
-    if [[ "$firewall_backend" == "iptables" ]]; then
-      generated_cmds+=("$fw_bin -t $table -P $chain $action")
-    elif [[ "$firewall_backend" == "ufw" ]]; then
-      local ufw_pol="deny"
-      [[ "$action" == "ACCEPT" ]] && ufw_pol="allow"
-      generated_cmds+=("ufw default $ufw_pol ${chain,,:-incoming}")
-    fi
-    return 0
-  fi
-  if [[ "$firewall_backend" != "iptables" ]]; then
-    if (( ${#tcp_ports[@]} > 0 )); then
-      for p in "${tcp_ports[@]}"; do
-        generated_cmds+=("$(build_native_cmd "$firewall_backend" "${action:-ACCEPT}" "tcp" "$p" "$src_ip" "$chain")")
-      done
-    fi
-    if (( ${#udp_ports[@]} > 0 )); then
-      for p in "${udp_ports[@]}"; do
-        generated_cmds+=("$(build_native_cmd "$firewall_backend" "${action:-ACCEPT}" "udp" "$p" "$src_ip" "$chain")")
-      done
-    fi
-    if (( ${#tcp_ports[@]} == 0 )) && (( ${#udp_ports[@]} == 0 )); then
-      generated_cmds+=("$(build_native_cmd "$firewall_backend" "${action:-ACCEPT}" "${proto:-tcp}" "any" "$src_ip" "$chain")")
-    fi
-    return 0
-  fi
-  # ==== LEGACY IPTABLES FALLBACK ====
-  if (( ${#tcp_ports[@]} == 0 )) && (( ${#udp_ports[@]} == 0 )) && [[ "${skip_service_ports:-}" != "1" ]]; then
-    local cmd=("$fw_bin" -t "$table" "$mode" "$chain")
-    [[ -n "${in_interface:-}" ]] && cmd+=("-i" "${in_interface:-}")
-    [[ -n "$src_ip" ]] && { [[ -n "$src_neg" ]] && cmd+=("!"); cmd+=("-s" "$src_ip"); }
-    [[ -n "$dst_ip" ]] && cmd+=("-d" "$dst_ip")
-    [[ -n "$proto" && "$proto" != "tcp" ]] && cmd+=("-p" "$proto")
-    [[ -n "$conn_state" ]] && cmd+=("-m" "state" "--state" "$conn_state")
-    if [[ "$action" == "REJECT" && -n "$reject_with" ]]; then
-        cmd+=("-j" "REJECT" "--reject-with" "$reject_with")
-    else
-        [[ -n "$action" ]] && cmd+=("-j" "$action")
-    fi
-    generated_cmds+=("${cmd[*]}")
-    return 0
-  fi
-  if (( ${#tcp_ports[@]} > 0 )); then
-    local tcp_args=$(build_port_args "tcp" tcp_ports)
-    local cmd=("$fw_bin" -t "$table" "$mode" "$chain" -p tcp)
-    [[ -n "${in_interface:-}" ]] && cmd+=("-i" "${in_interface:-}")
-    [[ -n "$src_ip" ]] && { [[ -n "$src_neg" ]] && cmd+=("!"); cmd+=("-s" "$src_ip"); }
-    [[ -n "$dst_ip" ]] && cmd+=("-d" "$dst_ip")
-    [[ -n "$conn_state" ]] && cmd+=("-m" "state" "--state" "$conn_state")
-    cmd+=($tcp_args)
-    [[ -n "$action" ]] && cmd+=("-j" "$action")
-    generated_cmds+=("${cmd[*]}")
-  fi
-  if (( ${#udp_ports[@]} > 0 )); then
-    local udp_args=$(build_port_args "udp" udp_ports)
-    local cmd=("$fw_bin" -t "$table" "$mode" "$chain" -p udp $udp_args)
-    [[ -n "${in_interface:-}" ]] && cmd+=("-i" "${in_interface:-}")
-    [[ -n "$src_ip" ]] && { [[ -n "$src_neg" ]] && cmd+=("!"); cmd+=("-s" "$src_ip"); }
-    [[ -n "$dst_ip" ]] && cmd+=("-d" "$dst_ip")
-    [[ -n "$conn_state" ]] && cmd+=("-m" "state" "--state" "$conn_state")
-    [[ -n "$action" ]] && cmd+=("-j" "$action")
-    generated_cmds+=("${cmd[*]}")
-  fi
+  error "Unknown management operation."
+  return 1
 }
 # =========================================== End Of Rule Engine ================================================== #
 # ===================================== Display Table For Boot Recovery =============================================
@@ -20036,8 +18523,7 @@ log_browser_menu() {
     echo "╚════════════════════════════════════════════════╝"
     tput sgr0
     set +e
-    avail_logs=$(find /var/log/{nginx,apache2,httpd,one-click}/ -type f \( -name ".log" -o -name "access.log" \) \
-      ! -name "*.gz" ! -name "*.xz" ! -name "*[0-9]*" 2>/dev/null)
+    avail_logs=$(find /var/log/{nginx,apache2,httpd,one-click}/ -type f \( -iname "*access*.log" -o -name "access_log" \) 2>/dev/null)
     set -e
     read -rp "${cyan}[USER]: ${reset}Select option: " choice
     case "$choice" in
@@ -20313,35 +18799,54 @@ get_free_port() {
     fi
   done
 }
+_one_click_log_web_service() {
+  local service
+  for service in nginx apache2 httpd; do
+    if command -v "$service" >/dev/null && systemctl is-active --quiet "$service"; then
+      printf '%s\n' "$service"
+      return 0
+    fi
+  done
+  error "Start Nginx or Apache before opening the web log viewer." >&2
+  return 1
+}
 setup_log_viewer_vhost() {
-  local session_token="$1"
-  local web_port="$2"
-  local ws_port="$3"
-  local output_dir="/etc/one-click/log_viewer/analytics"
-  if [[ -z "$session_token" || -z "$web_port" || -z "$ws_port" ]]; then
-    error "Missing parameters in setup_log_viewer_vhost."
-    return 1
-  fi
-  if command -v nginx &>/dev/null; then
-    local conf_file="/etc/nginx/conf.d/sess_${session_token}.conf"
-
-    cat <<EOF | sudo tee "$conf_file" >/dev/null
-server {
-    listen ${web_port};
-    listen [::]:${web_port};
-    server_name _;
-
-    location / {
-        return 403;
+  local session_token="$1" web_port="$2" ws_port="$3" peer="${4:-}" target="${5:-}"
+  local nginx_access="" apache_access="Require all granted"
+  local output_dir="/etc/one-click/log_viewer/analytics" service conf_file listen
+  [[ "$session_token" =~ ^[[:xdigit:]]{32}$ && "$web_port" =~ ^[0-9]{1,5}$ && "$ws_port" =~ ^[0-9]{1,5}$ &&
+     "$peer" != */* ]] && ((10#$web_port>=1024 && 10#$ws_port>=1024 && 10#$web_port!=10#$ws_port)) &&
+     valid_port "$web_port" && valid_port "$ws_port" || return 1
+  if [[ -n "$peer" ]]; then
+    valid_ipv6 "$peer" || valid_ip "$peer" || {
+      error "Invalid log viewer address."
+      return 1
     }
-
+    nginx_access="allow ${peer}; deny all;"
+    apache_access="Require ip ${peer}"
+  fi
+  if [[ "${peer:-$target}" == *:* ]]; then
+    listen="[::]:${web_port} ipv6only=on"
+  else
+    listen="0.0.0.0:${web_port}"
+  fi
+  service=$(_one_click_log_web_service) || return 1
+  if [[ "$service" == nginx ]]; then
+    conf_file="/etc/nginx/conf.d/sess_${session_token}.conf"
+    cat <<EOF > "$conf_file" || return 1
+server {
+    listen ${listen};
+    server_name _;
+    ${nginx_access}
+    access_log off;
+    add_header Cache-Control "no-store" always;
+    location / { return 403; }
     location /${session_token}/ {
         alias ${output_dir}/${session_token}/;
         index index.html;
     }
-
-    location /${session_token}/ws {
-        proxy_pass http://127.0.0.1:${ws_port};
+    location = /${session_token}/ws {
+        proxy_pass http://127.0.0.1:${ws_port}/;
         proxy_http_version 1.1;
         proxy_set_header Upgrade \$http_upgrade;
         proxy_set_header Connection "Upgrade";
@@ -20351,58 +18856,80 @@ server {
     }
 }
 EOF
-    reload_webserver
-  elif command -v apache2 &>/dev/null || command -v httpd &>/dev/null; then
-    local apache_conf_dir="/etc/apache2/sites-available"
-    local is_debian=true
-    if [[ ! -d "$apache_conf_dir" ]]; then
-      apache_conf_dir="/etc/httpd/conf.d"
-      is_debian=false
+  else
+    conf_file="/etc/httpd/conf.d/sess_${session_token}.conf"
+    if [[ "$service" == apache2 ]]; then
+      conf_file="/etc/apache2/sites-available/sess_${session_token}.conf"
+      a2enmod proxy proxy_http proxy_wstunnel alias dir >/dev/null || return 1
     fi
-    local conf_file="${apache_conf_dir}/sess_${session_token}.conf"
-    if $is_debian; then
-      sudo a2enmod proxy proxy_http proxy_wstunnel rewrite &>/dev/null || true
-    fi
-    local ports_conf="/etc/apache2/ports.conf"
-    [[ ! -f "$ports_conf" ]] && ports_conf="/etc/httpd/conf/httpd.conf"
-    if ! grep -q "Listen ${web_port}" "$ports_conf" 2>/dev/null; then
-      echo "Listen ${web_port}" | sudo tee -a "$ports_conf" >/dev/null
-    fi
-
-    cat <<EOF | sudo tee "$conf_file" >/dev/null
+    cat <<EOF > "$conf_file" || return 1
+Listen ${web_port}
 <VirtualHost *:${web_port}>
-    Alias /${session_token} "${output_dir}/${session_token}"
-
-    <Directory "${output_dir}/${session_token}">
-        Options Indexes FollowSymLinks
+    ServerName localhost
+    Alias /${session_token}/ "${output_dir}/${session_token}/"
+    <Directory "${output_dir}/${session_token}/">
+        Options -Indexes -FollowSymLinks
         AllowOverride None
-        Require all granted
+        DirectoryIndex index.html
+        ${apache_access}
     </Directory>
-
+    <Location "/">
+        Require all denied
+    </Location>
+    <Location "/${session_token}/">
+        ${apache_access}
+    </Location>
     ProxyRequests Off
-    ProxyPreserveHost On
-
     ProxyPass /${session_token}/ws ws://127.0.0.1:${ws_port}/
     ProxyPassReverse /${session_token}/ws ws://127.0.0.1:${ws_port}/
 </VirtualHost>
 EOF
-
-    reload_webserver
-  else
-    error "Neither Nginx nor Apache was found. Please install a web server."
+    if [[ "$service" == apache2 ]]; then a2ensite "sess_${session_token}" >/dev/null || return 1; fi
+  fi
+  reload_webserver "$service"
+}
+_one_click_log_firewall() {
+  local operation="$1" port="$2" peer="$3" token="$4" fw=iptables
+  [[ "$port" =~ ^[0-9]{1,5}$ && "$token" =~ ^[[:xdigit:]]{32}$ && "$peer" != */* ]] &&
+    valid_port "$port" || return 1
+  if valid_ipv6 "$peer"; then
+    fw=ip6tables
+  elif ! valid_ip "$peer"; then
     return 1
   fi
+  local -a match=(INPUT -p tcp --dport "$port" -m comment --comment "one-click-log-$token")
+  case "$operation" in
+    add)
+      "$fw" -I "${match[@]}" -j DROP &&
+        "$fw" -I "${match[@]}" -s "$peer" -j ACCEPT ;;
+    delete)
+      "$fw" -D "${match[@]}" -s "$peer" -j ACCEPT 2>/dev/null || true
+      "$fw" -D "${match[@]}" -j DROP 2>/dev/null || true ;;
+    *) return 1 ;;
+  esac
 }
-live_journal_view() {
+cleanup_firewall_rules() {
+  local port="${1:-}" peer="${2:-}" token="${3:-}"
+  [[ -n "$peer" ]] || return 0
+  _one_click_log_firewall delete "$port" "$peer" "$token"
+}
+live_journal_view() (
   build_vars
-  install_goaccess
-  local session_minutes="${LOG_VIEWER_SESSION}"
+  local session_minutes="${LOG_VIEWER_SESSION:-20}"
   local excluded_hosts=()
   if [[ -n "${2:-}" ]]; then
     IFS=',' read -r -a excluded_hosts <<< "$2"
   fi
+  [[ "$session_minutes" =~ ^[0-9]{1,3}$ ]] && ((10#$session_minutes>=1 && 10#$session_minutes<=120)) || {
+    error "LOG_VIEWER_SESSION must be between 1 and 120 minutes."
+    return 1
+  }
+  session_minutes=$((10#$session_minutes))
   local session_seconds=$((session_minutes * 60))
-  local session_token=$(openssl rand -hex 16)
+  local session_token
+  session_token=$(openssl rand -hex 16) || return 1
+  [[ "$session_token" =~ ^[[:xdigit:]]{32}$ ]] || return 1
+  install_goaccess || return 1
   local output_dir="/etc/one-click/log_viewer/analytics"
   local output_html="${output_dir}/${session_token}/index.html"
   local available_ports_dir="/etc/one-click/log_viewer/ports"
@@ -20429,14 +18956,46 @@ live_journal_view() {
   if [[ -z "$client_ip" ]]; then
     client_ip=$(who am i 2>/dev/null | awk '{print $5}' | tr -d '()')
   fi
-  if [[ -n "$client_ip" && "$client_ip" != "127.0.0.1" ]]; then
-    info "Enforcing firewall lockdown exclusively to requesting client IP: ${client_ip}"
-    iptables -I INPUT -p tcp --dport "$web_port" -s "$client_ip" -j ACCEPT 2>/dev/null || true
-    iptables -A INPUT -p tcp --dport "$web_port" -j DROP 2>/dev/null || true
-    iptables -I INPUT -p tcp --dport "$ws_port" -s 127.0.0.1 -j ACCEPT 2>/dev/null || true
-    iptables -A INPUT -p tcp --dport "$ws_port" -j DROP 2>/dev/null || true
+  local viewer_peer="" socket_peer="" goaccess_pid=""
+  local tmp_dir
+  tmp_dir=$(mktemp -d /tmp/goaccess_sess_XXXXXX) || return 1
+  cleanup() {
+    warn "Session expired or terminated. Cleaning up streams, vhost, and security rules."
+    local -a viewer_jobs=()
+    mapfile -t viewer_jobs <<< "$(jobs -p)"
+    if ((${#viewer_jobs[@]})); then kill "${viewer_jobs[@]}" 2>/dev/null || true; fi
+    [[ -z "$goaccess_pid" ]] || kill "$goaccess_pid" 2>/dev/null || true
+    if [[ -n "$session_token" ]]; then
+      rm -f "/etc/nginx/conf.d/sess_${session_token}.conf"
+      if command -v apache2 &>/dev/null; then
+        a2dissite "sess_${session_token}" &>/dev/null || true
+        rm -f "/etc/apache2/sites-available/sess_${session_token}.conf"
+      fi
+      rm -f "/etc/httpd/conf.d/sess_${session_token}.conf"
+    fi
+    reload_webserver || true
+    cleanup_firewall_rules "$web_port" "$viewer_peer" "$session_token"
+    cleanup_firewall_rules "$ws_port" "$socket_peer" "$session_token"
+    rm -rf "$tmp_dir"
+    rm -rf "${output_dir}/${session_token}"
+    if [[ -f "$available_ports_dir/current_web_port" && $(<"$available_ports_dir/current_web_port") == "$web_port" ]]; then rm -f "$available_ports_dir/current_web_port"; fi
+    if [[ -f "$available_ports_dir/current_ws_port" && $(<"$available_ports_dir/current_ws_port") == "$ws_port" ]]; then rm -f "$available_ports_dir/current_ws_port"; fi
+    info "Cleanup complete. Security rules and vhost destroyed."
+  }
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' HUP TERM
+  if [[ -n "$client_ip" && "$client_ip" != 127.0.0.1 && "$client_ip" != ::1 ]]; then
+    viewer_peer="$client_ip"
+    socket_peer=127.0.0.1
+    info "Restricting log access to $client_ip."
+    _one_click_log_firewall add "$web_port" "$viewer_peer" "$session_token" &&
+      _one_click_log_firewall add "$ws_port" "$socket_peer" "$session_token" || {
+      error "Could not restrict log access."
+      return 1
+    }
   fi
-  setup_log_viewer_vhost "$session_token" "$web_port" "$ws_port" || return 1
+  setup_log_viewer_vhost "$session_token" "$web_port" "$ws_port" "$viewer_peer" "$ui_target" || return 1
   local ws_url="ws://${ui_target}:${web_port}/${session_token}/ws"
   local raw_targets=()
   if [[ -f "$inventory_file" ]] && command -v ansible &>/dev/null; then
@@ -20462,7 +19021,7 @@ live_journal_view() {
   local seen_labels=()
   for item in "${raw_targets[@]}"; do
     IFS=":" read -r label target_type <<< "$item"
-
+    [[ "$label" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || continue
     if [[ " ${seen_labels[*]} " =~ " ${label} " ]]; then
       continue
     fi
@@ -20487,10 +19046,6 @@ live_journal_view() {
   done
   if [ ${#remote_targets[@]} -eq 0 ]; then
     error "No hosts available to stream logs after applying exclusions. Aborting session."
-    cleanup_session_port "$web_port"
-    cleanup_session_port "$ws_port"
-    cleanup_firewall_rules "$web_port"
-    cleanup_firewall_rules "$ws_port"
     return 1
   fi
   local ssh_key=""
@@ -20512,90 +19067,40 @@ live_journal_view() {
     printf "$(tput setaf 148)%s\n${reset}" "- ${label}"
   done
   info "Session Token: ${session_token}"
-  local tmp_dir
-  tmp_dir=$(mktemp -d /tmp/goaccess_sess_XXXXXX)
-  cleanup() {
-    warn "Session expired or terminated. Cleaning up streams, vhost, and security rules."
-    kill $(jobs -p) 2>/dev/null || true
-    if [[ -n "$session_token" ]]; then
-      rm -f "/etc/nginx/conf.d/sess_${session_token}.conf"
-      if command -v apache2 &>/dev/null; then
-        sudo a2dissite "sess_${session_token}.conf" &>/dev/null || true
-        rm -f "/etc/apache2/sites-available/sess_${session_token}.conf"
-      fi
-      rm -f "/etc/httpd/conf.d/sess_${session_token}.conf"
-    fi
-    reload_webserver
-    if [[ -n "$client_ip" && "$client_ip" != "${sys_ip:-${sys_ipv6}}" ]]; then
-      iptables -D INPUT -p tcp --dport "$web_port" -s "$client_ip" -j ACCEPT 2>/dev/null || true
-      iptables -D INPUT -p tcp --dport "$web_port" -j DROP 2>/dev/null || true
-      iptables -D INPUT -p tcp --dport "$ws_port" -s 127.0.0.1 -j ACCEPT 2>/dev/null || true
-      iptables -D INPUT -p tcp --dport "$ws_port" -j DROP 2>/dev/null || true
-    fi
-    cleanup_session_port "$web_port"
-    cleanup_session_port "$ws_port"
-    cleanup_firewall_rules "$web_port"
-    cleanup_firewall_rules "$ws_port"
-    rm -rf "$tmp_dir"
-    rm -rf "${output_dir}/${session_token}"
-    rm -f "${available_ports_dir}/current_web_port" "${available_ports_dir}/current_ws_port"
-    info "Cleanup complete. Security rules and vhost destroyed."
-  }
-  trap cleanup EXIT
-  local fifo_list=()
-  for target in "${remote_targets[@]}"; do
-    IFS=":" read -r label ssh_target _ host_ip <<< "$target"
-    local fifo="${tmp_dir}/${label}.fifo"
-    mkfifo "$fifo"
-    set +e
-    local log_stream_cmd='
-      LOG_FILES=$(find /var/log/{httpd,apache2,nginx,one-click} -type f \( -name "*.log" -o -name "access.log" \) \
-        ! -name "*.gz" ! -name "*.xz" ! -name "*[0-9]*" 2>/dev/null)
-      if [ -n "$LOG_FILES" ]; then
-        tail -F -n +1 $LOG_FILES 2>/dev/null
-      fi
-    '
-    set -e
-    if [[ "$ssh_target" == "local" ]] || [[ "$host_ip" == "$local_ip" ]]; then
-      bash -c "$log_stream_cmd" | sed -u "s/^/${label} /" > "$fifo" &
-    else
-      ssh "${ssh_opts[@]}" "$ssh_target" "$log_stream_cmd" sed -u "s/^/${label} /" > "$fifo" 2>/dev/null &
-    fi
-    fifo_list+=("$fifo")
-  done
-  local timer_pid=$!
-  local goaccess_fifo_in="${tmp_dir}/goaccess_in.fifo"
-  local goaccess_fifo_out="${tmp_dir}/goaccess_out.fifo"
-  mkfifo "$goaccess_fifo_in" "$goaccess_fifo_out"
-  cat "${fifo_list[@]}" | goaccess - \
+  local goaccess_fifo_in="${tmp_dir}/goaccess_in.fifo" goaccess_fifo_out="${tmp_dir}/goaccess_out.fifo" log_fd
+  mkfifo "$goaccess_fifo_in" "$goaccess_fifo_out" || return 1
+  exec {log_fd}> >(goaccess - \
     --log-format="$log_format" \
     --date-format="$date_format" \
     --time-format="$time_format" \
     --invalid-requests=/dev/null \
     --output="$output_html" \
     --real-time-html \
+    --addr=127.0.0.1 \
     --port="$ws_port" \
     --ws-url="$ws_url" \
     --fifo-in="$goaccess_fifo_in" \
-    --fifo-out="$goaccess_fifo_out" &
-  info "Dashboard (Restricted to ${client_ip:-All}) will expire at: $(date -d "now + $session_minutes minutes")"
+    --fifo-out="$goaccess_fifo_out")
+  goaccess_pid=$!
+  local log_stream_cmd='
+    mapfile -d "" -t files < <(find /var/log/httpd /var/log/apache2 /var/log/nginx /var/log/one-click -type f \( -iname "*access*.log" -o -name "access_log" \) -print0 2>/dev/null)
+    if (( ${#files[@]} )); then exec tail -q -F -n +1 -- "${files[@]}" 2>/dev/null; fi
+  '
+  for target in "${remote_targets[@]}"; do
+    IFS=":" read -r label ssh_target _ host_ip <<< "$target"
+    [[ "$label" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || continue
+    if [[ "$ssh_target" == "local" || "$host_ip" == "$local_ip" ]]; then
+      bash -c "$log_stream_cmd" | sed -u "s/^/${label} /" >&"$log_fd" &
+    else
+      ssh "${ssh_opts[@]}" "$ssh_target" bash -s <<< "$log_stream_cmd" 2>/dev/null | sed -u "s/^/${label} /" >&"$log_fd" &
+    fi
+  done
+  exec {log_fd}>&-
+  info "Dashboard (Restricted to ${viewer_peer:-All}) will expire at: $(date -d "now + $session_minutes minutes")"
   success "Access Live Console Here: ${orange}http://${ui_target}:${web_port}/${session_token}/${reset}"
-  (
-    sleep "$session_seconds"
-    cleanup_session_port "$web_port"
-    cleanup_session_port "$ws_port"
-    cleanup_firewall_rules "$web_port"
-    cleanup_firewall_rules "$ws_port"
-    kill -SIGTERM $$ 2>/dev/null
-  ) &
-  info "Session active in background (PID: ${timer_pid})."
-  info "${yellow}To terminate early, run: kill ${timer_pid}${reset}"
-  disown "$timer_pid" 2>/dev/null || true
-  read -rp "Press Enter to continue..."
-  cleanup
-  trap - EXIT
-  return 0
-}
+  info "Keep this session open. Press Enter to close the dashboard early."
+  read -r -t "$session_seconds" _ || true
+)
 generate_dashboard_html() {
   local target_html="$1"
   local session_token="$2"
@@ -20709,9 +19214,12 @@ generate_dashboard_html() {
       if (!activeHost || isFetching) return;
       isFetching = true;
       try {
-        const res = await fetch(basePath + activeHost + '.log?t=' + Date.now());
+        const requestedHost = activeHost;
+        const res = await fetch(basePath + requestedHost + '.log?t=' + Date.now());
+        if (requestedHost !== activeHost) return;
         if (res.ok) {
           const text = await res.text();
+          if (requestedHost !== activeHost) return;
           rawLogLines = text.split('\n').filter(l => l.trim().length > 0);
           renderLogs();
         } else {
@@ -20789,71 +19297,6 @@ generate_dashboard_html() {
 </body>
 </html>
 EOF
-}
-setup_native_system_log_vhost() {
-  local session_token="$1"
-  local web_port="$2"
-  local logs_mount_dir="$3"
-  local conf_file
-  chmod -R 755 "$logs_mount_dir" 2>/dev/null || true
-  if command -v nginx &>/dev/null; then
-    conf_file="/etc/nginx/conf.d/sys_sess_${session_token}.conf"
-    cat <<EOF | sudo tee "$conf_file" >/dev/null
-server {
-    listen ${web_port};
-    listen [::]:${web_port};
-    server_name _;
-
-    root ${logs_mount_dir};
-    index index.html;
-
-    location / {
-        return 403;
-    }
-
-    location /${session_token}/ {
-        alias ${logs_mount_dir}/;
-        index index.html;
-        default_type text/plain;
-        add_header Access-Control-Allow-Origin "*";
-        add_header Cache-Control "no-cache, no-store, must-revalidate";
-    }
-}
-EOF
-    sudo nginx -t &>/dev/null && sudo systemctl reload nginx || { error "Nginx reload failed."; return 1; }
-  elif command -v apache2 &>/dev/null || command -v httpd &>/dev/null; then
-    local apache_conf_dir="/etc/apache2/sites-available"
-    local is_debian=true
-    [[ ! -d "$apache_conf_dir" ]] && { apache_conf_dir="/etc/httpd/conf.d"; is_debian=false; }
-    conf_file="${apache_conf_dir}/sys_sess_${session_token}.conf"
-    $is_debian && sudo a2enmod alias headers rewrite &>/dev/null || true
-    local ports_conf="/etc/apache2/ports.conf"
-    [[ ! -f "$ports_conf" ]] && ports_conf="/etc/httpd/conf/httpd.conf"
-    if ! grep -q "Listen ${web_port}" "$ports_conf" 2>/dev/null; then
-      echo "Listen ${web_port}" | sudo tee -a "$ports_conf" >/dev/null
-    fi
-    cat <<EOF | sudo tee "$conf_file" >/dev/null
-<VirtualHost *:${web_port}>
-    DocumentRoot "${logs_mount_dir}"
-
-    Alias /${session_token} "${logs_mount_dir}"
-
-    <Directory "${logs_mount_dir}">
-        Options Indexes FollowSymLinks
-        AllowOverride None
-        Require all granted
-        DirectoryIndex index.html
-        DirectorySlash On
-
-        <IfModule mod_headers.c>
-            Header set Access-Control-Allow-Origin "*"
-            Header set Cache-Control "no-cache, no-store, must-revalidate"
-        </IfModule>
-    </Directory>
-</VirtualHost>
-EOF
-    reload_webserver
-  fi
 }
 _one_click_native_logs_cleanup() {
   local session_token="${1:-}" web_port="${2:-}" logs_mount_dir="${3:-}"
@@ -20996,10 +19439,11 @@ live_system_logs_view() {
   local -a ssh_opts=()
   local -A seen_labels=()
 
-  [[ "$session_minutes" =~ ^[0-9]+$ ]] && (( session_minutes >= 1 && session_minutes <= 120 )) || {
+  [[ "$session_minutes" =~ ^[0-9]{1,3}$ ]] && ((10#$session_minutes>=1 && 10#$session_minutes<=120)) || {
     error "LOG_VIEWER_SESSION must be between 1 and 120 minutes."
     return 1
   }
+  session_minutes=$((10#$session_minutes))
   session_seconds=$((session_minutes * 60))
   session_token=$(openssl rand -hex 16) || { error "Failed to create session token."; return 1; }
   web_port=$(get_free_port) || { error "Failed to allocate web port."; return 1; }
@@ -21351,18 +19795,21 @@ browse_files() {
           --preview 'sudo tail -n 200 {4}' \
           --preview-window=right:60%:wrap \
           --expect=enter,ctrl-e,ctrl-f,ctrl-a \
-          --header="ENTER=open | CTRL-F=delete | CTRL-A=clean all | CTRL-E=back | Total: $total_human"
-    )
-    [[ -z "$selected" ]] && return
+          --header="ENTER=open | CTRL-F=clear file | CTRL-A=clear all | CTRL-E=back | Total: $total_human"
+    ) || { local rc=$?; if ((rc==1 || rc==130)); then return 0; fi; return "$rc"; }
+    [[ -z "$selected" ]] && return 0
     key=$(echo "$selected" | head -n1)
     line=$(echo "$selected" | tail -n1)
     file=$(echo "$line" | awk -F'\t' '{print $4}')
     case "$key" in
       ctrl-f)
-        read -rp "${cyan}[USER]: ${reset}Delete $(basename "$file")? [y|n]: " confirm
+        read -rp "${cyan}[USER]: ${reset}Clear $(basename "$file")? [y|n]: " confirm
         if [[ "$confirm" =~ ^[Yy]$ ]]; then
-          truncate -s 0 "$file"
-          success "Log cleared."
+          if [[ -f $file && ! -L $file ]] && truncate -c -s 0 -- "$file"; then
+            success "Log cleared."
+          else
+            error "Could not clear $file."
+          fi
           sleep 1
         fi
         continue
@@ -21370,10 +19817,17 @@ browse_files() {
       ctrl-a)
         read -rp "${yellow}[WARNING]: ${reset}Clear ALL ${#logs[@]} logs (~$total_human)? [y|n]: " confirm
         if [[ "$confirm" =~ ^[Yy]$ ]]; then
+          local failed=0
           for f in "${logs[@]}"; do
-            truncate -s 0 "$f" 2>/dev/null
+            if [[ ! -f $f || -L $f ]] || ! truncate -c -s 0 -- "$f"; then
+              failed=$((failed+1))
+            fi
           done
-          success "All logs cleared."
+          if (( failed )); then
+            warn "Could not clear $failed log files."
+          else
+            success "All logs cleared."
+          fi
           sleep 2
         fi
         continue
@@ -21401,9 +19855,9 @@ browse_journal() {
             --preview 'sudo journalctl -u {} -n 200 --no-pager' \
             --preview-window=right:60%:wrap \
             --expect=enter,ctrl-e,ctrl-f,ctrl-a \
-            --header="ENTER=view | CTRL-F=clear service | CTRL-A=vacuum all | CTRL-E=back | Journal: $journal_usage"
-    )
-    [[ -z "$selection" ]] && return
+            --header="ENTER=view | CTRL-F=follow service | CTRL-A=vacuum all | CTRL-E=back | Journal: $journal_usage"
+    ) || { local rc=$?; if ((rc==1 || rc==130)); then return 0; fi; return "$rc"; }
+    [[ -z "$selection" ]] && return 0
     key=$(echo "$selection" | head -n1)
     unit=$(echo "$selection" | tail -n1)
     case "$key" in
@@ -21413,19 +19867,13 @@ browse_journal() {
         clear
         ;;
       ctrl-f)
-        read -rp "${yellow}[WARNING]: ${reset}Clear journal for $unit? [y|n]: " confirm
-        if [[ "$confirm" =~ ^[Yy]$ ]]; then
-          journalctl --unit="$unit" --rotate
-          journalctl --unit="$unit" --vacuum-time=1s
-          success "Journal for $unit cleared."
-          sleep 2
-        fi
+        info "Following $unit. Press Ctrl-C to return."
+        journalctl -u "$unit" --follow --no-pager || [[ $? == 130 ]] || return 1
         ;;
       ctrl-a)
         read -rp "${yellow}[WARNING]: ${reset}Vacuum ALL journal logs ($journal_usage)? [y|n]: " confirm
         if [[ "$confirm" =~ ^[Yy]$ ]]; then
-          journalctl --rotate
-          journalctl --vacuum-time=1s
+          journalctl --rotate && journalctl --vacuum-time=1s || return 1
           success "All journal logs cleared."
           sleep 2
         fi
@@ -21437,42 +19885,33 @@ browse_journal() {
   done
 }
 reload_webserver() {
-  local service_name=""
-  if command -v nginx &>/dev/null; then
-    service_name="nginx"
-  elif command -v apache2 &>/dev/null; then
-    service_name="apache2"
-  elif command -v httpd &>/dev/null; then
-    service_name="httpd"
-  else
-    error "No supported web server installed."
-    return 1
-  fi
-  if systemctl is-active --quiet "$service_name"; then
-    info "Web server '$service_name' is active. Testing configuration."
-    if "$service_name" -t &>/dev/null || apachectl configtest &>/dev/null; then
-      systemctl reload "$service_name"
-      echo "Successfully reloaded $service_name."
-    else
-      error "Configuration test failed! Skipping reload."
-      return 1
-    fi
-  else
-    warn "Installing '$service_name'"
-    "$pkg_mgr" install -y "$service_name"
-    systemctl enable "$service_name" --now
-  fi
+  local service_name="${1:-}"
+  [[ -n "$service_name" ]] || service_name=$(_one_click_log_web_service) || return 1
+  case "$service_name" in
+    nginx) nginx -t || return 1 ;;
+    apache2) apache2ctl configtest || return 1 ;;
+    httpd) apachectl configtest || return 1 ;;
+    *) return 1 ;;
+  esac
+  systemctl reload "$service_name"
 }
 # ==== Faileld Log ins ====
-live_ssh_view() {
+live_ssh_view() (
   build_vars
   local session_minutes="${LOG_VIEWER_SESSION:-10}"
   local excluded_hosts=()
   if [[ -n "${2:-}" ]]; then
     IFS=',' read -r -a excluded_hosts <<< "$2"
   fi
+  [[ "$session_minutes" =~ ^[0-9]{1,3}$ ]] && ((10#$session_minutes>=1 && 10#$session_minutes<=120)) || {
+    error "LOG_VIEWER_SESSION must be between 1 and 120 minutes."
+    return 1
+  }
+  session_minutes=$((10#$session_minutes))
   local session_seconds=$((session_minutes * 60))
-  local session_token=$(openssl rand -hex 16)
+  local session_token
+  session_token=$(openssl rand -hex 16) || return 1
+  [[ "$session_token" =~ ^[[:xdigit:]]{32}$ ]] || return 1
   local expire_ts=$(date -d "now + $session_minutes minutes" +%s)
   local inventory_file="/etc/one-click/fleet/inventory.yml"
   local available_ports_dir="/etc/one-click/log_viewer/ports"
@@ -21491,15 +19930,26 @@ live_ssh_view() {
   local client_ip
   client_ip=$(echo "${SSH_CLIENT:-}" | awk '{print $1}')
   [[ -z "$client_ip" ]] && client_ip=$(who am i 2>/dev/null | awk '{print $5}' | tr -d '()')
-  if [[ -n "$client_ip" && "$client_ip" != "127.0.0.1" && "$client_ip" != "::1" ]]; then
-    info "Locking session access exclusively to requesting IP: ${client_ip}"
-    if [[ "$client_ip" =~ : ]]; then
-      ip6tables -I INPUT -p tcp --dport "$web_port" -s "$client_ip" -j ACCEPT 2>/dev/null || true
-      ip6tables -A INPUT -p tcp --dport "$web_port" -j DROP 2>/dev/null || true
-    else
-      iptables -I INPUT -p tcp --dport "$web_port" -s "$client_ip" -j ACCEPT 2>/dev/null || true
-      iptables -A INPUT -p tcp --dport "$web_port" -j DROP 2>/dev/null || true
-    fi
+  local viewer_peer="" tmp_dir=""
+  cleanup() {
+    warn "Cleaning up SSH log session."
+    local -a viewer_jobs=()
+    mapfile -t viewer_jobs <<< "$(jobs -p)"
+    if ((${#viewer_jobs[@]})); then kill "${viewer_jobs[@]}" 2>/dev/null || true; fi
+    cleanup_firewall_rules "$web_port" "$viewer_peer" "$session_token"
+    [[ -z "$tmp_dir" ]] || rm -rf "$tmp_dir"
+    if [[ -f "$available_ports_dir/current_web_port" && $(<"$available_ports_dir/current_web_port") == "$web_port" ]]; then rm -f "$available_ports_dir/current_web_port"; fi
+  }
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' HUP TERM
+  if [[ -n "$client_ip" && "$client_ip" != 127.0.0.1 && "$client_ip" != ::1 ]]; then
+    viewer_peer="$client_ip"
+    info "Restricting session access to $client_ip."
+    _one_click_log_firewall add "$web_port" "$viewer_peer" "$session_token" || {
+      error "Could not restrict log access."
+      return 1
+    }
   fi
   local raw_targets=()
   if [[ -f "$inventory_file" ]] && command -v ansible &>/dev/null; then
@@ -21517,6 +19967,7 @@ live_ssh_view() {
   local seen_labels=()
   for item in "${raw_targets[@]}"; do
     IFS=":" read -r label target_type <<< "$item"
+    [[ "$label" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || continue
     if [[ " ${seen_labels[*]} " =~ " ${label} " ]]; then
       continue
     fi
@@ -21548,8 +19999,7 @@ live_ssh_view() {
   fi
   local ssh_opts=("-o" "ConnectTimeout=5" "-o" "StrictHostKeyChecking=no" "-o" "BatchMode=yes")
   [ -n "$ssh_key" ] && ssh_opts+=("-i" "$ssh_key")
-  local tmp_dir
-  tmp_dir=$(mktemp -d /tmp/custom_ssh_sess_XXXXXX)
+  tmp_dir=$(mktemp -d /tmp/custom_ssh_sess_XXXXXX) || return 1
   local logs_dir="${tmp_dir}/logs"
   mkdir -p "$logs_dir"
   local log_read_cmd='
@@ -21563,9 +20013,9 @@ live_ssh_view() {
   local log_tail_cmd='
     log_path="/etc/one-click/rule-engine/guard/ssh"
     if [ -d "$log_path" ]; then
-      stdbuf -oL tail -q -n 0 -F "$log_path"/*.log 2>/dev/null
+      exec stdbuf -oL tail -q -n 0 -F "$log_path"/*.log 2>/dev/null
     elif [ -f "$log_path" ]; then
-      stdbuf -oL tail -n 0 -F "$log_path" 2>/dev/null
+      exec stdbuf -oL tail -n 0 -F "$log_path" 2>/dev/null
     fi
   '
   info "Pre-seeding historical metrics across ${#remote_targets[@]} fleet nodes..."
@@ -21577,9 +20027,9 @@ live_ssh_view() {
     node_list+=("$label")
     touch "${logs_dir}/${label}.json"
     if [[ "$ssh_target" == "local" ]] || [[ "${ssh_target//*@}" == "$local_hostname" ]]; then
-      bash -c "$log_read_cmd" 2>/dev/null | jq -c --arg h "$label" 'select(.ip != null) | {node: $h, ip: .ip, user: (.user // "unknown")}' >> "$raw_history" &
+      bash -c "$log_read_cmd" 2>/dev/null | jq -Rc --arg h "$label" 'fromjson? | select(.ip != null) | {node: $h, ip: .ip, user: (.user // "unknown")}' >> "$raw_history" &
     else
-      ssh "${ssh_opts[@]}" "$ssh_target" "$log_read_cmd" 2>/dev/null | jq -c --arg h "$label" 'select(.ip != null) | {node: $h, ip: .ip, user: (.user // "unknown")}' >> "$raw_history" &
+      ssh "${ssh_opts[@]}" "$ssh_target" "$log_read_cmd" 2>/dev/null | jq -Rc --arg h "$label" 'fromjson? | select(.ip != null) | {node: $h, ip: .ip, user: (.user // "unknown")}' >> "$raw_history" &
     fi
   done
   wait
@@ -21624,14 +20074,17 @@ EOF
     IFS=":" read -r label ssh_target <<< "$target"
     local node_file="${logs_dir}/${label}.json"
     if [[ "$ssh_target" == "local" ]] || [[ "${ssh_target//*@}" == "$local_hostname" ]]; then
-      stdbuf -oL bash -c "$log_tail_cmd" 2>/dev/null | jq --unbuffered -c --arg h "$label" 'select(.ip != null) | . + {node: $h}' >> "$node_file" &
+      stdbuf -oL bash -c "$log_tail_cmd" 2>/dev/null | jq --unbuffered -Rc --arg h "$label" 'fromjson? | select(.ip != null) | . + {node: $h}' >> "$node_file" &
     else
-      stdbuf -oL ssh "${ssh_opts[@]}" "$ssh_target" "$log_tail_cmd" 2>/dev/null | jq --unbuffered -c --arg h "$label" 'select(.ip != null) | . + {node: $h}' >> "$node_file" &
+      stdbuf -oL ssh "${ssh_opts[@]}" "$ssh_target" "$log_tail_cmd" 2>/dev/null | jq --unbuffered -Rc --arg h "$label" 'fromjson? | select(.ip != null) | . + {node: $h}' >> "$node_file" &
     fi
   done
   printf '%s\n' "${node_list[@]}" > "${tmp_dir}/nodes.txt"
-  cat << 'EOF' > "${tmp_dir}/server.py"
-import os, sys, time, json
+  local bind_v6=False
+  if [[ "$ui_target" == *:* ]]; then bind_v6=True; fi
+  printf 'BIND_IPV6 = %s\n' "$bind_v6" > "${tmp_dir}/server.py" || return 1
+  cat << 'EOF' >> "${tmp_dir}/server.py"
+import os, sys, time, json, socket
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
 PORT = int(sys.argv[1])
@@ -21851,14 +20304,23 @@ HTML_CONTENT = f"""<!DOCTYPE html>
 </html>"""
 class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
+    address_family = socket.AF_INET6 if BIND_IPV6 else socket.AF_INET
+    def server_bind(self):
+        if BIND_IPV6:
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        super().server_bind()
 class SSEHandler(BaseHTTPRequestHandler):
     def do_GET(self):
+        if time.time() >= EXPIRE_TS:
+            self.send_error(410)
+            return
         clean_path = self.path.split('?')[0].rstrip('/')
         if clean_path == f"/{SESSION_TOKEN}":
             body = HTML_CONTENT.encode('utf-8')
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
             return
@@ -21868,7 +20330,6 @@ class SSEHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "keep-alive")
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             if os.path.exists(SUMMARY_FILE):
                 try:
@@ -21894,7 +20355,7 @@ class SSEHandler(BaseHTTPRequestHandler):
                     handles.append(h)
 
             try:
-                while True:
+                while time.time() < EXPIRE_TS:
                     read_any = False
                     for h in handles:
                         line = h.readline()
@@ -21921,43 +20382,16 @@ class SSEHandler(BaseHTTPRequestHandler):
         return
 
 if __name__ == "__main__":
-    server = ThreadedHTTPServer(('0.0.0.0', PORT), SSEHandler)
+    host = '::' if BIND_IPV6 else '0.0.0.0'
+    server = ThreadedHTTPServer((host, PORT), SSEHandler)
     server.serve_forever()
 EOF
-  cleanup() {
-    warn "Cleaning up SSH Log Visualizer session."
-    kill $(jobs -p) 2>/dev/null || true
-    if [[ -n "${client_ip}" && "${client_ip}" != '127.0.0.1' && "${client_ip}" != '::1' ]]; then
-      if [[ "${client_ip}" =~ : ]]; then
-        ip6tables -D INPUT -p tcp --dport "${web_port}" -s "${client_ip}" -j ACCEPT 2>/dev/null || true
-        ip6tables -D INPUT -p tcp --dport "${web_port}" -j DROP 2>/dev/null || true
-      else
-        iptables -D INPUT -p tcp --dport "${web_port}" -s "${client_ip}" -j ACCEPT 2>/dev/null || true
-        iptables -D INPUT -p tcp --dport "${web_port}" -j DROP 2>/dev/null || true
-      fi
-    fi
-    cleanup_session_port "$web_port"
-    cleanup_firewall_rules "$web_port"
-    rm -rf "$tmp_dir"
-    rm -f "${available_ports_dir}/current_web_port"
-    info "SSH Log Visualizer session destroyed."
-  }
-  trap cleanup EXIT
   python3 "${tmp_dir}/server.py" "$web_port" "$session_token" "$tmp_dir" "$expire_ts" &
-  local timer_pid=$!
-  info "Dashboard (Restricted to ${client_ip:-All}) will expire at: $(date -d "@$expire_ts")"
+  info "Dashboard (Restricted to ${viewer_peer:-All}) will expire at: $(date -d "@$expire_ts")"
   success "Access Live Console Here: http://${ui_target}:${web_port}/${session_token}/"
-  (
-    sleep "$session_seconds"
-    cleanup_session_port "$web_port"
-    cleanup_firewall_rules "$web_port"
-    kill -SIGTERM $$ 2>/dev/null
-  ) &
-  info "Session active in background for ${session_minutes} minutes."
-  info "To terminate early, run: kill ${timer_pid}"
-  disown "$timer_pid" 2>/dev/null || true
-  read -rp "Press Enter to continue..."
-}
+  info "Keep this session open. Press Enter to close the dashboard early."
+  read -r -t "$session_seconds" _ || true
+)
 # ============================================== End Of Log Browser ======================================================
 create_service() {
   local rsync_cmd="${1:?}" job="${2:-}" runner="${service_file}.sh"
