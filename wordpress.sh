@@ -10,97 +10,57 @@
 # grub + initramfs need *************************** reinstall OS' over network #
 # reinitalization after a migration.| *https://github.com/bin456789/reinstall* #
 # ======================= # ======================== # ======================= #
-# === Build: Jan 2026 === # === Updated: Dec 2026 == # == Version#: 1.0.0 ==== #
+# === Build: Jan 2026 === # === Updated: Dec 2026 == # == Version#: 1.3.1 ==== #
 # ====== One-Click ====== ## ==== NodeJS ==== ## ==== DNS ==== # ==== SSL ==== #
 # ==== WordPress ==== # ==== PHP ==== ## ==== NexCloud ==== # ==== Static ==== #
-. /etc/os-release
+[[ ! -r /etc/os-release ]] || . /etc/os-release
 web_dependency_bootstrap() {
-  local mode_arg="${1:-}"
-  local major_ver
-  . /etc/os-release
-  case "${pkg_mgr:-$(basename $(command -v apt || command -v dnf))}" in
+  local manager="${pkg_mgr:-}" major_ver
+  if [[ -z "$manager" ]]; then
+    for manager in apt-get dnf yum; do
+      command -v "$manager" >/dev/null && break
+    done
+  fi
+  local -a packages=(php-cli php-fpm php-curl php-gd php-mbstring php-xml php-zip git bzip2)
+  case "$manager" in
     apt|apt-get)
-      dig_pkg="dnsutils"
-      if ! "$pkg_mgr" -y install \
-        php php-cli php-fpm php-curl php-gd php-mbstring php-xml php-zip php-mysql \
-        git "$dig_pkg" bzip2 >/dev/null 2>&1; then
-        echo "$(tput setaf 1)Failed to install required web-hosting dependencies with ${pkg_mgr:-$(basename $(command -v apt || command -v dnf))}.$(tput sgr 0)"
-        return 1
-      fi
+      packages+=(php-mysql dnsutils)
       ;;
     dnf|yum)
-      dig_pkg="bind-utils"
       major_ver="${VERSION_ID%%.*}"
-      if [[ ! -f /etc/one-click/.deps_wordpress && "${pkg_mgr}" == "dnf" ]]; then
-        "${pkg_mgr:-$(basename $(command -v apt || command -v dnf))}" install -y epel-release >/dev/null 2>&1 || true
-        "${pkg_mgr:-$(basename $(command -v apt || command -v dnf))}" install -y \
-          "https://rpms.remirepo.net/enterprise/remi-release-${major_ver}.rpm" \
-          >/dev/null 2>&1 || true
+      if [[ ! -f /etc/one-click/.deps_wordpress && "$manager" == dnf ]]; then
+        "$manager" install -y epel-release >/dev/null 2>&1 || true
+        "$manager" install -y "https://rpms.remirepo.net/enterprise/remi-release-${major_ver}.rpm" >/dev/null 2>&1 || true
       fi
-      if ! "${pkg_mgr:-$(basename $(command -v apt || command -v dnf))}" -y install \
-        php php-cli php-fpm php-curl php-gd php-mbstring php-xml php-zip php-mysqlnd php-process \
-        git "$dig_pkg" bzip2 >/dev/null 2>&1; then
-        echo "$(tput setaf 1)Failed to install required web-hosting dependencies with ${pkg_mgr:-$(basename $(command -v apt || command -v dnf))}.$(tput sgr 0)"
-        return 1
-      fi
-      touch /etc/one-click/.deps_wordpress
+      packages+=(php php-mysqlnd php-process bind-utils)
       ;;
     *)
-      echo "Unsupported package manager '${pkg_mgr:-$(basename $(command -v apt || command -v dnf))}' for the web-hosting module."
+      error "Unsupported web package manager: $manager"
       return 1
       ;;
   esac
-  return 0
+  if ! "$manager" -y install "${packages[@]}" >/dev/null; then
+    error "Could not install the web-hosting dependencies with $manager."
+    return 1
+  fi
+  php_ver="$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;')" || return 1
+  touch /etc/one-click/.deps_wordpress
 }
-web_dependency_bootstrap "${1:-}"
-if [[ "$1" != "--monitor" ]]; then
-  install_dep "git" "command -v git" "git" "$pkg_mgr" true || true
-  install_dep "dig" "command -v dig" "$dig_pkg" "$pkg_mgr" true || true
-  install_dep "bzip2" "command -v bzip2" "bzip2" "$pkg_mgr" true || true
-fi
-. /etc/os-release
 base_dir="/etc/one-click"
 config_dir="$base_dir/configuration"
 db_manager_dir=/etc/one-click/db-manager
 sitectl_dir="${db_manager_dir}/sites"
-mkdir -p \
-  "${db_manager_dir}/sites" \
-  "${db_manager_dir}/runtime/db" \
-  "${db_manager_dir}/runtime/sessions" \
-  "${db_manager_dir}/runtime/locks" \
-  "${db_manager_dir}/runtime/temp" \
-  "${db_manager_dir}/runtime/tokens" \
-  "${db_manager_dir}/logs" \
-  "${db_manager_dir}/backups" \
-  "${db_manager_dir}/cache" \
-  "${db_manager_dir}/templates" \
-  "${db_manager_dir}/secrets/db" \
-  "${db_manager_dir}/secrets/db-users"
-chown -R root:root "$db_manager_dir"
-chmod 0755 "$db_manager_dir"
-chmod 0755 \
-  "${db_manager_dir}/sites" \
-  "${db_manager_dir}/runtime" \
-  "${db_manager_dir}/runtime/db" \
-  "${db_manager_dir}/runtime/sessions" \
-  "${db_manager_dir}/runtime/locks" \
-  "${db_manager_dir}/runtime/temp" \
-  "${db_manager_dir}/logs" \
-  "${db_manager_dir}/backups" \
-  "${db_manager_dir}/cache" \
-  "${db_manager_dir}/templates"
-chmod 0711 \
-  "${db_manager_dir}/runtime/tokens" \
-  "${db_manager_dir}/secrets" \
-  "${db_manager_dir}/secrets/db" \
-  "${db_manager_dir}/secrets/db-users"
-cat > /etc/cron.d/db-manager <<'EOF'
+db_manager_init() {
+  install -d -m 0755 "$db_manager_dir" "$db_manager_dir"/{sites,runtime,logs,backups,cache,templates} \
+    "$db_manager_dir"/runtime/{db,sessions,locks,temp} || return 1
+  install -d -m 0711 "$db_manager_dir"/{runtime/tokens,secrets,secrets/db,secrets/db-users} || return 1
+  cat > /etc/cron.d/db-manager <<'EOF' || return 1
 */10 * * * * root find /etc/one-click/db-manager/runtime/tokens -type f -mmin +30 -delete
 EOF
-chmod 0644 /etc/cron.d/db-manager
-secret_key="/etc/one-click.backup_secret.key"
+  chmod 0644 /etc/cron.d/db-manager
+}
 current_profile_file="$config_dir/current_profile"
-webserver=$(awk -F'"' '/:80|:443/ {print $2}' <(ss -taulpn) | uniq)
+webserver=$(awk -F'"' '/:80|:443/ {print $2}' <(ss -taulpn 2>/dev/null) | uniq)
 centos_ver=$(grep -Eo [0-9]+ /etc/centos-release 2> /dev/null || true)
 app_dir="/etc/one-click/apps"
 app_port_start=15000
@@ -109,10 +69,6 @@ dns_api_root="/etc/one-click/dns"
 dns_provider_root="${dns_api_root}/providers"
 dns_domain_root="${dns_api_root}/domains"
 dns_master_key="/etc/one-click/.dns.key"
-mkdir -p "$dns_provider_root" "$dns_domain_root" "/etc/one-click"
-if [[ "$ID" == "debian" ]]; then
-  php_ver=$(awk '/^PHP/{split($2,arr,".");print arr[1]"."arr[2]}' <(php -v))
-fi
 dns_check() {
   local domain_name="${1:-${domain:-}}"
   local local_v4="${sys_ip:-}"
@@ -123,11 +79,11 @@ dns_check() {
   local root_ok=1 www_ok=1
   if [[ -z "$domain_name" ]]; then
     error "DNS validation requires a domain name."
-    return 0
+    return 1
   fi
   if [[ -z "$local_v4" && -z "$local_v6" ]]; then
     error "DNS validation could not determine a local IPv4 or IPv6 address."
-    return 0
+    return 1
   fi
   while IFS= read -r answer; do
     [[ -n "$answer" ]] && root_answers+=("$answer")
@@ -155,6 +111,7 @@ dns_check() {
     warn "Domain does not fully resolve to this server (${local_v4:-${local_v6}})."
     [[ $root_ok -ne 0 ]] && warn "$domain_name -> ${dns:-NO MATCHING RECORD}"
     [[ $www_ok -ne 0 ]] && warn "www.$domain_name -> ${dns_www:-NO MATCHING RECORD}"
+    return 1
   fi
   return 0
 }
@@ -203,7 +160,7 @@ read_site_metadata() {
     key=${line%%=*}
     value=${line#*=}
     case "$key" in
-      ADMINER_FILE|ADMINER_VERSION|APP_DIR|DB_ENABLED|DB_ENGINE|DB_HOST|DB_INCLUDED|DB_NAME|DB_PASS|DB_PORT|DB_USER|DB_USER_LIST|DOMAIN|HOSTS_ENTRY|PHP_CLI_BIN|PHP_DIR|PHP_ENABLED|PHP_EXEC|PHP_FPM_BIN|PHP_FPM_CONF|PHP_INI_FILE|PHP_LIB_DIR|PHP_POOL_CONF|PHP_RUNTIME|PHP_SYSTEMD_ENABLED|PHP_SYSTEMD_SERVICE_NAME|PHP_SYSTEMD_VHOST|PHP_VERSION|POOL|PORT|REDIS_CONF|REDIS_DATA_DIR|REDIS_ENABLED|REDIS_ENGINE|REDIS_PASS_FILE|REDIS_SERVICE|REDIS_SOCK|REDIS_USER|SITE_DIR|SITE_GROUP|SITE_PHP_CLI_BIN|SITE_PHP_FPM_BIN|SITE_PHP_VERSION|SITE_USER|SLICE|SYSTEMD_ENABLED|SYSTEMD_SERVICE_NAME|SYSTEMD_VHOST|TIMESTAMP|TYPE|USER|WEBSERVER|WEBSERVER_SERVICE|WEBSERVER_USER|VHOST|NODE_VERSION|NC_USER|NC_PASS)
+      ADMINER_FILE|ADMINER_VERSION|APP_DIR|DB_ENABLED|DB_ENGINE|DB_HOST|DB_INCLUDED|DB_NAME|DB_PASS|DB_PORT|DB_USER|DB_USER_LIST|DOMAIN|HOSTS_ENTRY|PHP_CLI_BIN|PHP_DIR|PHP_ENABLED|PHP_EXEC|PHP_FPM_BIN|PHP_FPM_CONF|PHP_INI_FILE|PHP_LIB_DIR|PHP_POOL_CONF|PHP_RUNTIME|PHP_SYSTEMD_ENABLED|PHP_SYSTEMD_SERVICE_NAME|PHP_SYSTEMD_VHOST|PHP_VERSION|POOL|PORT|REDIS_CONF|REDIS_DATA_DIR|REDIS_ENABLED|REDIS_ENGINE|REDIS_PASS_FILE|REDIS_SERVICE|REDIS_SOCK|REDIS_USER|SITE_DIR|SITE_GROUP|SITE_SCHEME|SITE_PHP_CLI_BIN|SITE_PHP_FPM_BIN|SITE_PHP_VERSION|SITE_USER|SLICE|SYSTEMD_ENABLED|SYSTEMD_SERVICE_NAME|SYSTEMD_VHOST|TIMESTAMP|TYPE|USER|WEBSERVER|WEBSERVER_SERVICE|WEBSERVER_USER|VHOST|NODE_VERSION|NC_USER|NC_PASS)
         case "$value" in
           \"*\") value=${value:1:-1} ;;
           \'*\') value=${value:1:-1} ;;
@@ -218,11 +175,14 @@ wp_backup() (
   set -o pipefail
   local domain base site backup timestamp config_path
   domain="${1:-}"
+  site_job_domain "$domain" || return 1
+  site_profile_init wordpress || return 1
   resolve_profile "$domain" || return 1
   base="/etc/one-click/wordpress"
   site="$base/$domain/www"
   read_site_metadata "${base}/${domain}/meta.conf" || return 1
   config_path="$base/$domain/wp-config.php"
+  [[ -f $config_path ]] || { error "wp-config.php missing"; return 1; }
   timestamp=$(date +%Y%m%d-%H%M%S)
   web_user="$SITE_USER"
   snap="${3:-}"
@@ -230,14 +190,6 @@ wp_backup() (
     error "Site directory not found"
     return 1
   }
-  if [[ -n "${2:-}" ]];then
-    if [[ ! "${2:-}" == "ran" ]]; then
-      [[ ! -f "$config_path" ]] && {
-        error "wp-config.php missing"
-        return 1
-      }
-    fi
-  fi
   if [[ -n "$snap" ]]; then
     backup="$base/rollback/$domain"
     info "Creating rollback snapshot"
@@ -269,12 +221,16 @@ wp_backup() (
   db_pass=$(grep DB_PASSWORD "$config_path" | cut -d"'" -f4)
   info "Dumping Database"
   mysqldump -u"$db_user" -p"$db_pass" "$db_name" | gzip > "$partial/db.sql.gz" || return 1
+  if ! gzip -dc -- "$partial/db.sql.gz" | awk 'length {seen=1} END {exit !seen}'; then
+    error "WordPress database dump is empty or unreadable."
+    return 1
+  fi
   info "Archiving files."
   tar -czf "$partial/files.tar.gz" -C "$site" . -C "$(dirname "$config_path")" "wp-config.php" || return 1
   info "Building manifest"
 
   info "Building metadata"
-  cat > "$partial/meta.conf" <<EOF
+  cat > "$partial/meta.conf" <<EOF || return 1
 DOMAIN=$domain
 DB_NAME=$db_name
 DB_USER=$db_user
@@ -283,7 +239,7 @@ POOL=enabled
 SLICE=enabled
 EOF
 
-  cat > "$partial/manifest.txt" <<EOF
+  cat > "$partial/manifest.txt" <<EOF || return 1
 TYPE=$( [[ -f "$partial/db.sql.gz" ]] && echo wordpress || echo static )
 DOMAIN=$domain
 TIMESTAMP=$timestamp
@@ -293,9 +249,9 @@ EOF
   mv -T -- "$partial" "$final" || return 1
   flock -u "$lock_fd" || return 1
   if [[ -n "$snap" ]]; then success "Rollback stored at $final"; return 0; fi
-  update_profile_field "$profile" "LAST_BACKUP" "$timestamp"
+  update_profile_field "$profile" "LAST_BACKUP" "$timestamp" || return 1
   if [[ "$remote_enabled" == "true" ]]; then
-    mirror_backup "$domain" "$backup/$timestamp" "$timestamp"
+    mirror_backup "$domain" "$backup/$timestamp" "$timestamp" || return 1
   fi
   success "$backup_role stored at $backup/$timestamp"
   sleep 2
@@ -382,22 +338,163 @@ SQL
   rm -rf -- "$work"
   success "Restore complete for $domain"
 )
-wp_backup_scheduler() {
-  local wp_domain="${1:-${domain:-}}"
-  [[ "$wp_domain" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || {
-    error "Cannot schedule WordPress backup without a valid domain."
+site_job_domain() {
+  [[ ${1:-} =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ && $1 != *..* && $1 != *. ]] || {
+    error "Invalid site name."
     return 1
   }
-  cat <<EOF >"/etc/cron.d/one-click-wp-backups-$wp_domain"
-0 2 * * * root bash /var/cache/one-click/wordpress.sh -wpback $wp_domain
-30 2 * * * root bash /var/cache/one-click/wordpress.sh -wprotate $wp_domain
+}
+migrate_site_cron_jobs() {
+  python3 - <<'PYTHON'
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import tempfile
+
+cron = Path("/etc/cron.d")
+if not cron.exists():
+    sys.exit(0)
+if cron.is_symlink() or cron.stat().st_uid != 0 or cron.stat().st_mode & 0o022:
+    sys.exit("Refusing to migrate jobs in an untrusted cron directory.")
+script = "/var/cache/one-click/wordpress.sh"
+old_script = "/var/cache/one-click/sites.sh"
+monitors = {
+    "one-click_wp-web-monitor_nc_": "nextcloud",
+    "one-click_wp-web-monitor_": "wordpress",
+    "one-click_static-web-monitor_": "sites",
+    "one-click-uptime-monitor_": None,
+}
+prefixes = [*monitors, "one-click-wp-backups-", "one-click-static-backups-",
+            "one-click-remote-backup-"]
+pending = {}
+errors = False
+
+def read_job(path):
+    data = path.lstat()
+    if (not stat.S_ISREG(data.st_mode) or data.st_uid != 0 or data.st_nlink != 1
+            or data.st_mode & 0o022 or data.st_size > 4096):
+        return None
+    return path.read_bytes().decode("ascii", errors="replace")
+
+def match_job(name, body):
+    if name == "one-click-static-backups":
+        domain = body.partition("\n")[0].rsplit(" ", 1)[-1]
+        prefix = "one-click-static-backups-"
+    else:
+        prefix = next((p for p in prefixes if name.startswith(p)), None)
+        if not prefix:
+            return
+        domain = name[len(prefix):]
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*\.[A-Za-z0-9-]+", domain) or ".." in domain:
+        return
+    safe = domain.replace(".", "_")
+    def exists(kind):
+        meta = Path("/etc/one-click") / kind / domain / "meta.conf"
+        return meta.is_file() and meta.resolve() == meta
+    def pair(hour, tool, key):
+        return "".join(f"{m} {hour} * * * root bash {tool} -{key}{action} {domain}\n"
+                       for m, action in [(0, "back"), (30, "rotate")])
+    if prefix == "one-click-wp-backups-" and body == pair(2, script, "wp"):
+        if exists("wordpress") and not exists("sites"):
+            return prefix + safe, body
+        if exists("sites") and not exists("wordpress"):
+            return "one-click-static-backups-" + safe, pair(2, script, "static")
+    elif prefix == "one-click-static-backups-" and exists("sites"):
+        if body in (pair(3, old_script, "static"), pair(3, script, "static")):
+            return prefix + safe, pair(3, script, "static")
+    elif prefix == "one-click-remote-backup-":
+        for kind in ("wordpress", "static", "sites"):
+            expected = f"0 4 * * * root bash {script} -remoteback '{domain}' '{kind}'\n"
+            if body == expected and exists("wordpress" if kind == "wordpress" else "sites"):
+                return prefix + safe, body
+    elif prefix in monitors:
+        kind = monitors[prefix]
+        if body != f"* * * * * {script} --monitor-site {domain} > /dev/null 2>&1\n":
+            return
+        if exists(kind) if kind else any(exists(k) for k in ("sites","wordpress","nextcloud","apps/nodejs")):
+            return "one-click-uptime-monitor_" + safe, f"* * * * * root bash {script} --monitor-site {domain} >/dev/null 2>&1\n"
+
+for source in cron.glob("one-click*"):
+    if "." not in source.name and source.name != "one-click-static-backups":
+        continue
+    try:
+        body = read_job(source)
+        match = match_job(source.name, body) if body else None
+        if match:
+            target, replacement = match
+            pending.setdefault(cron / target, []).append((source, body, replacement))
+    except OSError as exc:
+        print(f"Could not inspect {source}: {exc}", file=sys.stderr)
+        errors = True
+
+for target, jobs in pending.items():
+    if len({job[2] for job in jobs}) != 1 or os.path.lexists(target):
+        print(f"Leaving conflicting site schedules unchanged for {target}", file=sys.stderr)
+        errors = True
+        continue
+    try:
+        with tempfile.NamedTemporaryFile(dir=cron, prefix=".one-click-") as tmp:
+            tmp.write(jobs[0][2].encode("ascii"))
+            tmp.flush()
+            os.fchmod(tmp.fileno(), 0o644)
+            if any(read_job(src) != expected for src, expected, _ in jobs):
+                raise OSError("source changed during migration")
+            os.link(tmp.name, target)
+        for source, expected, _ in jobs:
+            if read_job(source) == expected:
+                source.unlink()
+        print(f"Migrated site schedule to {target}")
+    except OSError as exc:
+        print(f"Could not finish migration to {target}: {exc}", file=sys.stderr)
+        errors = True
+sys.exit(int(errors))
+PYTHON
+}
+write_site_cron() (
+  local target="/etc/cron.d/$1" temporary
+  [[ $1 =~ ^one-click-[A-Za-z0-9_-]+$ ]] || return 1
+  temporary=$(mktemp /etc/cron.d/.one-click.XXXXXXXX) || return 1
+  trap 'rm -f -- "$temporary"' EXIT
+  cat > "$temporary" && chmod 0644 "$temporary" && mv -Tf -- "$temporary" "$target"
+)
+site_backup_scheduler() {
+  local kind="$1" site_domain="$2" hour="$3"
+  site_job_domain "$site_domain" || return 1
+  write_site_cron "one-click-$kind-backups-${site_domain//./_}" <<EOF
+0 $hour * * * root bash /var/cache/one-click/wordpress.sh -${kind}back $site_domain
+30 $hour * * * root bash /var/cache/one-click/wordpress.sh -${kind}rotate $site_domain
 EOF
 }
+wp_backup_scheduler() {
+  site_backup_scheduler wp "${1:-${domain:-}}" 2
+}
+site_monitor_scheduler() {
+  local domain="$1"
+  site_job_domain "$domain" || return 1
+  write_site_cron "one-click-uptime-monitor_${domain//./_}" <<EOF
+* * * * * root bash /var/cache/one-click/wordpress.sh --monitor-site $domain >/dev/null 2>&1
+EOF
+}
+site_backup_rotate() (
+  local kind="$1" domain="$2" backup lock_fd
+  [[ $kind == wordpress || $kind == sites ]] || return 1
+  site_job_domain "$domain" || return 1
+  backup="/etc/one-click/$kind/backups/$domain"
+  [[ ! -L "$backup" && ! -L "${backup%/*}" && ! -L "/etc/one-click/$kind" ]] || return 1
+  [[ -e "$backup" ]] || return 0
+  [[ -d "$backup" ]] || return 1
+  exec {lock_fd}<"$backup" || return 1
+  flock -x "$lock_fd" || return 1
+  find "$backup" -regextype posix-extended -mindepth 1 -maxdepth 1 -type d \
+    -regex '.*/[0-9]{8}-[0-9]{6}' -mtime +14 -exec rm -rf --one-file-system -- {} +
+)
 wp_backup_rotate() {
-  local domain backup
-  domain="${domain:-${1}}"
-  backup="/etc/one-click/wordpress/backups/$domain"
-  find "$backup" -mindepth 1 -maxdepth 1 -type d -mtime +14 -exec rm -rf {} \;
+  site_backup_rotate wordpress "${1:-}"
+}
+static_backup_rotate() {
+  site_backup_rotate sites "${1:-}"
 }
 select_wp_domain() {
   local base sites i choice
@@ -415,8 +512,7 @@ select_wp_domain() {
   mapfile -t sites < <(sed -n '/\./p' <(find "$base" -mindepth 1 -maxdepth 1 -type d -exec basename {} \; 2> /dev/null))
   if [[ ${#sites[@]} -eq 0 ]]; then
     error "No WordPress sites found in $base." "Please install a wordpress instance first with ${yellow}one-click --wp-create${reset}"
-    sleep 5
-    ( sleep 0.5 && tmux kill-session -t "one-click" ) & exit 0
+    return 1
   fi
   printf '%s\n' "${blue}Available WordPress sites:${reset}" " "
   printf "${magenta}%-3s${blue} | ${yellow}%s${reset}\n" "No" "Domain"
@@ -441,6 +537,7 @@ wp_backup_interactive() {
 }
 
 web_logs() {
+  local filter_status choice
   while true; do
     paste <(printf "${blue}%s${reset}\n" \
       "╔════════════════════════════════════════════════════════╗" \
@@ -456,17 +553,17 @@ web_logs() {
     case "$choice" in
       1) web_log_view "$domain" access     ;;
       2) web_log_view "$domain" error      ;;
-      3) web_log_view "$domain" access 200 ;;
+      3) web_log_view "$domain" access view 200 ;;
       4)
         while true; do
-          read -rp "${cyan}[USER]${reset} Enter the port number to filter: " filter_port
-          if [[ ! "$filter_port" =~ ^[0-9]+$ ]]; then
-            error "Please enter an integer"
+          read -rp "${cyan}[USER]${reset} Enter an HTTP status code or prefix (e.g. 404 or 5): " filter_status || return 1
+          if [[ ! "$filter_status" =~ ^[1-5][0-9]{0,2}$ ]]; then
+            error "Enter a code from 100 to 599 or its prefix."
           else
             break
           fi
         done
-          web_log_view "$domain" access view "$filter_port"
+          web_log_view "$domain" access view "$filter_status"
         ;;
       0) clear; return 0                 ;;
       *) error "Invalid option"          ;;
@@ -621,8 +718,9 @@ main_board() {
         if [[ "$wpstatic" == "wordpress" ]]; then
           error "This tool cannot be used for Wordpress sites" \
             "Please use ${magenta}one-click --wp-admin${reset}"
+          continue
         fi
-        clone_static_site "$domain"
+        clone_static_site "$domain" || continue
         ;;
       7) view_security "$domain" ;;
       8)
@@ -686,19 +784,7 @@ main_board() {
 central_menu() {
   local choice
   wpstatic="${1:-}"
-  if [[ "${wpstatic:-}" == "wordpress" ]]; then
-    config_dir="$base/wordpress/config"
-    profiles_file="$config_dir/remotes.conf"
-    map_file="$config_dir/domain_map.conf"
-    current_profile_file="$config_dir/current_profile"
-    mkdir -p "$config_dir" && touch "$map_file" "$profiles_file"
-  else
-    config_dir="$base/sites/config"
-    profiles_file="$config_dir/remotes.conf"
-    map_file="$config_dir/domain_map.conf"
-    current_profile_file="$config_dir/current_profile"
-    mkdir -p "$config_dir" && touch "$map_file" "$profiles_file"
-  fi
+  site_profile_init "${wpstatic:-static}" || return 1
   main_board
 }
 wp_restore_interactive() {
@@ -766,34 +852,38 @@ install_db() {
   curl &> /dev/null
 }
 configure_nc_db() {
-  provision_success=0
   local nc_db="one_click:${domain//./-}:$(openssl rand -hex 4):$nc_db_user"
-  local user_exists
+  local user_exists meta="/etc/one-click/nextcloud/$domain/meta.conf"
   local sql_password="${nc_db_pass//\\/\\\\}"
   sql_password="${sql_password//\'/\'\'}"
-  [[ -n "$nc_db_user" && -n "$nc_db_pass" ]] || {
-    error "Nextcloud database credentials are incomplete."
+  if [[ ! "$nc_db_user" =~ ^[A-Za-z0-9_]+$ || -z "$nc_db_pass" || ${#nc_db} -gt 64 ]]; then
+    error "Invalid Nextcloud database credentials or database name exceeds 64 characters."
     return 1
-  }
-  if grep -q '^DB_NAME=' "/etc/one-click/nextcloud/$domain/meta.conf"; then
-    sed -i "s|^DB_NAME=.*|DB_NAME=$nc_db|" "/etc/one-click/nextcloud/$domain/meta.conf"
-  else
-    echo "DB_NAME=$nc_db" >> "/etc/one-click/nextcloud/$domain/meta.conf"
   fi
-  install_db
-  systemctl is-enabled --quiet mariadb || systemctl enable mariadb
-  systemctl is-active --quiet mariadb || systemctl start mariadb
-  mysql -e "CREATE DATABASE IF NOT EXISTS \`$nc_db\`;"
-  user_exists="$(mysql -sN -e "SELECT 1 FROM mysql.user WHERE user='${nc_db_user}' AND host='localhost' LIMIT 1;")"
-  if [[ "$user_exists" != "1" ]]; then
-    mysql -e "CREATE USER '${nc_db_user}'@'localhost' IDENTIFIED BY '${sql_password}';"
+  [[ -f "$meta" ]] || return 1
+  install_db || return 1
+  systemctl is-enabled --quiet mariadb || systemctl enable mariadb || return 1
+  systemctl is-active --quiet mariadb || systemctl start mariadb || return 1
+  user_exists=$(mysql -sN -e "SELECT 1 FROM mysql.user WHERE user='${nc_db_user}' AND host='localhost' LIMIT 1;") || return 1
+  mysql -e "CREATE DATABASE \`$nc_db\`;" || return 1
+  nc_created_db="$nc_db"
+  if [[ "$user_exists" != 1 ]]; then
+    mysql -e "CREATE USER '${nc_db_user}'@'localhost' IDENTIFIED BY '${sql_password}';" || return 1
+    nc_created_db_user="$nc_db_user"
   fi
-  if ! mysql -e "GRANT ALL PRIVILEGES ON \`$nc_db\`.* TO '${nc_db_user}'@'localhost'; FLUSH PRIVILEGES;"; then
-    warn "$nc_db_user already has required privileges on $nc_db"
+  if ! MYSQL_PWD="$nc_db_pass" mysql -h localhost -u "$nc_db_user" -Nse 'SELECT 1' >/dev/null; then
+    error "Nextcloud database account failed authentication."
+    return 1
   fi
+  if ! mysql -e "GRANT ALL PRIVILEGES ON \`$nc_db\`.* TO '${nc_db_user}'@'localhost';"; then
+    error "Could not grant Nextcloud database privileges."
+    return 1
+  fi
+  nc_granted_user=$nc_db_user
   db_write_user_password "$domain" "$nc_db_user" "$nc_db_pass" || return 1
   db_write_password "$domain" "$nc_db_pass" || return 1
-  sed -i '/^DB_PASS=/d;/^NC_PASS=/d' "/etc/one-click/nextcloud/$domain/meta.conf"
+  sed -i '/^DB_PASS=/d;/^NC_PASS=/d;/^DB_NAME=/d' "$meta" || return 1
+  printf 'DB_NAME=%s\n' "$nc_db" >> "$meta" || return 1
 }
 configure_db() {
   provision_success=0
@@ -1218,7 +1308,7 @@ redis_menu() {
       "  ${yellow}2)${reset} Stop Instance         ${yellow}6)${reset} Set Max Memory" \
       "  ${yellow}3)${reset} Restart Instance      ${yellow}7)${reset} Flush All Cache" \
       "  ${yellow}4)${reset} View Live Logs        ${yellow}0)${reset} Back"
-    read -rp "Select an option: " rchoice
+    read -rp "Select an option: " rchoice || return 1
     case "$rchoice" in
       1) systemctl start "$instance_service" ;;
       2) systemctl stop "$instance_service" ;;
@@ -1252,7 +1342,7 @@ redis_menu() {
         sleep 1
         ;;
       0) return 0 ;;
-      *) invalid_opt ;;
+      *) error "Invalid selection" ;;
     esac
   done
 }
@@ -1376,7 +1466,22 @@ wp_staging() (
       return 1
     fi
   fi
-  rm -f -- "$dump"
+  rm -f -- "$dump" || return 1
+  chown root:root "$work_dir" || return 1
+  rm -f -- "$work_dir/meta.conf" || return 1
+  (umask 077; cat > "$work_dir/meta.conf" <<EOF
+TYPE=wordpress
+DOMAIN=staging.$domain
+SITE_USER=$user
+SITE_GROUP=$group
+SITE_DIR=$stage/www
+WEBSERVER=${WEBSERVER:-}
+DB_ENABLED=true
+DB_NAME=$stage_db
+DB_HOST=$db_host
+DB_USER=$db_user
+EOF
+  ) || return 1
   chmod 0755 "$work_dir" || return 1
   if ! mv -- "$work_dir" "$stage"; then
     error "Could not publish the verified staging directory."
@@ -1387,12 +1492,8 @@ wp_staging() (
   return 0
 )
 wp_staging_push() {
-
-
-
-  error "Staging push is unavailable."
-  warn "No production files or databases were changed. Use verified backup/restore procedures instead."
-  return 0
+  error "Staging push is unavailable. Production files and databases are unchanged."
+  return 1
 }
 
 staging_vhost_nginx() {
@@ -1811,7 +1912,7 @@ staging_status() {
 }
 
 wp_menu() {
-  select_wp_domain manage "WordPress site"
+  select_wp_domain manage "WordPress site" || return 1
   config_dir="$base/wordpress/config"
   web_user="$(get_site_user "$domain")"
   profiles_file="$config_dir/remotes.conf"
@@ -1820,10 +1921,10 @@ wp_menu() {
   site="/etc/one-click/wordpress/$domain/www"
   [[ -n "$web_user" && -s "$site/wp-load.php" && -s "/etc/one-click/wordpress/$domain/wp-config.php" ]] || {
     error "WordPress core, configuration or site account is missing for $domain."
-    return 0
+    return 1
   }
-  wp_cmd="$(site_wp_cli_command "$domain" "$web_user" "$site")" || { error "Unable to resolve the site PHP/WP-CLI runtime."; return 0; }
-  mkdir -p "$config_dir" && touch "$map_file" "$profiles_file"
+  wp_cmd="$(site_wp_cli_command "$domain" "$web_user" "$site")" || { error "Unable to resolve the site PHP/WP-CLI runtime."; return 1; }
+  site_profile_init wordpress || return 1
   wp_submenu "$domain"
 }
 wp_submenu() {
@@ -1835,7 +1936,7 @@ wp_submenu() {
     "${magenta}4${green}  Restore Backup${blue}"
     "${magenta}5${green}  Staging Menu${blue}"
     "${magenta}6${green}  Rollback Snapshots${blue}"
-    "${magenta}7${green}  Push Staging${blue}"
+    "${magenta}7${green}  Push Staging (unavailable)${blue}"
     "${magenta}8${green}  Delete Site${blue}"
     "${magenta}9${green}  Reset Password${blue}"
     "${magenta}10${green} Web Logs${blue}"
@@ -1854,9 +1955,9 @@ wp_submenu() {
         wp_restore_int "$domain"     ;;
       5) wp_staging_menu "$domain"   ;;
       6) wp_rollback_menu "$domain"  ;;
-      7) wp_staging_push "$domain"   ;;
+      7) wp_staging_push "$domain" || continue ;;
       8) delete_site "$domain"       ;;
-      9) wp_magic_login "$domain"    ;;
+      9) wp_reset_admin_password "$domain" || continue ;;
       10) web_logs                   ;;
       0) echo "Exiting..."
         ( sleep 0.5 && tmux kill-session -t "one-click" ) & exit 0
@@ -1973,8 +2074,8 @@ install_webserver() {
         if [[ ! -f /etc/nginx/one-click/logging.conf ]]; then
           cat > /etc/nginx/one-click/logging.conf <<'EOF'
 log_format oneclick '$remote_addr - $remote_user [$time_local] '
-                    '"$request" $status $body_bytes_sent '
-                    '"$http_referer" "$http_user_agent" "$host"';
+                    '"$request_method $uri $server_protocol" $status $body_bytes_sent '
+                    '"-" "$http_user_agent" "$host"';
 EOF
         fi
         if ! grep -Fq 'include /etc/nginx/one-click/*.conf;' /etc/nginx/nginx.conf; then
@@ -2137,10 +2238,7 @@ EOF
     find "$i" -type l -name '*default*' '!' -name 00-default.conf -delete
   done
   if [[ "$enable_hsts" == "yes" ]]; then
-    sed -Ei '
-     N;/add_header.*\n$/ {
-    p;s/add_header.*\n/add_header Strict-Transport-Security "max-age=15552000; includeSubDomains; preload" always;/;
-    }' "$nginx_conf_file"
+    sed -i '/^[[:space:]]*server_name /a\    add_header Strict-Transport-Security "max-age=15552000; includeSubDomains; preload" always;' "$nginx_conf_file" || return 1
   fi
   nginx -t
   systemctl enable nginx --now
@@ -2177,7 +2275,6 @@ server {
     gzip_types application/atom+xml application/javascript application/json application/ld+json application/manifest+json application/rss+xml application/vnd.geo+json application/vnd.ms-fontobject application/x-font-ttf application/x-web-app-manifest+json application/xhtml+xml application/xml font/opentype image/bmp image/svg+xml image/x-icon text/cache-manifest text/css text/plain text/vcard text/vnd.rim.location.xloc text/vtt text/x-component text/x-cross-domain-policy;
 
     add_header Referrer-Policy "no-referrer" always;
-    add_header Strict-Transport-Security "max-age=15552000; includeSubDomains; preload" always;
     add_header X-Content-Type-Options "nosniff" always;
     add_header X-Frame-Options "SAMEORIGIN" always;
     add_header X-Permitted-Cross-Domain-Policies "none" always;
@@ -2257,10 +2354,7 @@ server {
 }
 EOF
   if [[ "$enable_hsts" == "yes" ]]; then
-    sed -Ei '
-     N;/add_header.*\n$/ {
-    p;s/add_header.*\n/add_header Strict-Transport-Security "max-age=15552000; includeSubDomains; preload" always;/;
-    }' "$nginx_conf_file"
+    sed -i '/^[[:space:]]*server_name /a\    add_header Strict-Transport-Security "max-age=15552000; includeSubDomains; preload" always;' "$nginx_conf_file" || return 1
   fi
   if [[ "$pkg_mgr" == "apt" && -d /etc/nginx/sites-available ]]; then
     ln -sf /etc/nginx/sites-available/$domain.conf /etc/nginx/sites-enabled/$domain.conf
@@ -2334,11 +2428,11 @@ nc_apache_conf() {
     RewriteRule ^/\.well-known/nodeinfo /index.php/.well-known/nodeinfo [R=301,L]
 
     ErrorLog ${apache_log_dir}/error.log
-    CustomLog ${apache_log_dir}/access.log combined
+    CustomLog ${apache_log_dir}/access.log "%h %l %u %t \"%m %U %H\" %>s %b \"-\" \"%{User-Agent}i\""
 </VirtualHost>
 EOF
   if [[ "$enable_hsts" == "yes" ]]; then
-    sed -i '/Header always set X-Download-Options/a \    Header always set Strict-Transport-Security "max-age=15552000; includeSubDomains; preload"' "$apache_confi"
+    sed -i '/^[[:space:]]*ServerAlias /a\    Header always set Strict-Transport-Security "max-age=15552000; includeSubDomains; preload"' "$apache_confi" || return 1
   fi
   if [[ "$pkg_mgr" == "apt" && -d /etc/apache2/sites-available ]]; then
     ln -sf "/etc/apache2/sites-available/$domain.conf" "/etc/apache2/sites-enabled/$domain.conf"
@@ -2396,12 +2490,12 @@ apache_conf() {
     </FilesMatch>
 
     ErrorLog ${apache_log_dir}/error.log
-    CustomLog ${apache_log_dir}/access.log combined
+    CustomLog ${apache_log_dir}/access.log "%h %l %u %t \"%m %U %H\" %>s %b \"-\" \"%{User-Agent}i\""
 </VirtualHost>
 EOF
   install_php_mods
   if [[ "$enable_hsts" == "yes" ]]; then
-    sed -i '/Header always set X-Download-Options/a \    Header always set Strict-Transport-Security "max-age=15552000; includeSubDomains; preload"' "$apache_confi"
+    sed -i '/^[[:space:]]*ServerAlias /a\    Header always set Strict-Transport-Security "max-age=15552000; includeSubDomains; preload"' "$apache_confi" || return 1
   fi
 }
 install_self_signed_certificate() {
@@ -2438,6 +2532,7 @@ install_self_signed_certificate() {
     apache|apache2|httpd) apache_ssl_conf "$cert_file" "$key_file" || return 1 ;;
     *) error "Unsupported webserver '$webserver' for self-signed TLS."; return 1 ;;
   esac
+  site_set_scheme "$meta" https || return 1
   success "Self-signed certificate installed for $domain."
   return 0
 }
@@ -2483,37 +2578,71 @@ apache_ssl_conf() {
   systemctl reload "$service" >/dev/null 2>&1 || return 1
   return 0
 }
-webroot_nginx_template() {
-  if [[ "$pkg_mgr" == "apt" ]]; then
-    nginx_conf_file="/etc/nginx/sites-available/$domain.conf"
-    nginx_log_dir="/var/log/one-click/${domain}/nginx"
+webroot_nginx_template() (
+  local cert_file="${1:-/etc/letsencrypt/live/$domain/fullchain.pem}"
+  local key_file="${2:-/etc/letsencrypt/live/$domain/privkey.pem}"
+  local conf work lock_fd
+  site_job_domain "$domain" || return 1
+  if [[ "$pkg_mgr" == apt || "$pkg_mgr" == apt-get ]]; then
+    conf="/etc/nginx/sites-available/$domain.conf"
   else
-    nginx_conf_file="/etc/nginx/conf.d/$domain.conf"
-    nginx_log_dir="/var/log/one-click/${domain}/nginx"
+    conf="/etc/nginx/conf.d/$domain.conf"
   fi
-  sed -Ei '/listen (\[::\]:)?80;|^\}/d;' "$nginx_conf_file"
-  cat << EOF >> "$nginx_conf_file"
-    listen 443 ssl;
-    listen [::]:443 ssl;
-    ssl_certificate /etc/letsencrypt/live/$domain/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/$domain/privkey.pem;
-}
-server {
-    if (\$host = www.$domain) {
-        return 301 https://\$host\$request_uri;
-    }
-    if (\$host = $domain) {
-        return 301 https://\$host\$request_uri;
-    }
+  [[ -s "$conf" && ! -L "$conf" && -s "$cert_file" && -s "$key_file" ]] || {
+    error "Nginx vhost, certificate or key missing for $domain."
+    return 1
+  }
+  exec {lock_fd}<"${conf%/*}" || return 1
+  flock -x "$lock_fd" || return 1
+  work="$(mktemp -d "${conf%/*}/.tls.XXXXXXXX")" || return 1
+  trap 'rm -rf -- "$work"' EXIT
+  cp -a -- "$conf" "$work/original" && cp -a -- "$conf" "$work/candidate" || return 1
+  python3 - "$work/candidate" "$cert_file" "$key_file" "$domain" <<'PYTHON' || return 1
+from pathlib import Path
+import re
+import sys
+conf, cert, key, domain = sys.argv[1:]
+path = Path(conf)
+text = path.read_text()
+for filename in (cert, key):
+    if not re.fullmatch(r"/[a-zA-Z0-9_.:/-]+", filename):
+        sys.exit("Invalid certificate path.")
+if re.search(r"(?m)^[ \t]*ssl_certificate[ \t]+", text):
+    for option, filename in (("ssl_certificate", cert), ("ssl_certificate_key", key)):
+        text, count = re.subn(r"(?m)^([ \t]*)" + option + r"[ \t]+[^;\n]+;", r"\g<1>" + option + " " + filename + ";", text)
+        if count != 1:
+            sys.exit("Ambiguous TLS configuration. Review the site configuration.")
+    if not re.search(r"(?m)^[ \t]*listen[ \t]+443[ \t]+ssl\b", text):
+        sys.exit("Existing TLS listener could not be verified.")
+else:
+    if len(re.findall(r"(?m)^[ \t]*server[ \t]*\{", text)) != 1:
+        sys.exit("Expected a single One-Click HTTP server block.")
+    text, count = re.subn(r"(?m)^[ \t]*listen[ \t]+80;", f"    listen 443 ssl;\n    ssl_certificate {cert};\n    ssl_certificate_key {key};", text)
+    if count != 1:
+        sys.exit("Expected a single HTTP listener.")
+    text = re.sub(r"(?m)^[ \t]*listen[ \t]+\[::\]:80;", "    listen [::]:443 ssl;", text)
+    text += f"""
+server {{
     listen 80;
     listen [::]:80;
-    server_name $domain www.$domain;
-    return 404;
-}
-EOF
-
-}
-
+    server_name {domain} www.{domain};
+    return 301 https://$host$request_uri;
+}}
+"""
+path.write_text(text)
+PYTHON
+  mv -T -- "$work/candidate" "$conf" || return 1
+  if ! nginx -t || ! systemctl reload nginx; then
+    if ! mv -T -- "$work/original" "$conf"; then
+      trap - EXIT
+      error "Restore $conf from $work/original before reloading Nginx."
+      return 1
+    fi
+    systemctl reload nginx >/dev/null 2>&1 || warn "Check Nginx service status."
+    error "TLS activation failed. Restored the previous Nginx vhost."
+    return 1
+  fi
+)
 start_screen() {
   local mode default_site site
   clear
@@ -2578,17 +2707,33 @@ EOF
   return 0
 }
 
+site_set_scheme() {
+  local meta=$1 scheme=$2
+  [[ $scheme == http || $scheme == https ]] || return 1
+  [[ -f $meta && ! -L $meta ]] || return 1
+  if grep -q '^SITE_SCHEME=' "$meta"; then
+    sed -i "s/^SITE_SCHEME=.*/SITE_SCHEME=$scheme/" "$meta" || return 1
+  else
+    printf 'SITE_SCHEME=%s\n' "$scheme" >> "$meta" || return 1
+  fi
+  site_scheme=$scheme
+}
 install_letsencrypt() {
   local mode="${1:-}"
   local site="" meta="" webroot="" plugin="" service=""
   local bot_installed=0 choice action
   if [[ -z "${domain:-}" ]]; then
-    select_domain
+    select_domain || return 1
   fi
   [[ -n "${domain:-}" ]] || {
     error "No domain selected for SSL provisioning."
-    return 0
+    return 1
   }
+  local type SITE_SCHEME=""
+  if [[ -z $mode ]]; then
+    resolve_type "$domain" || return 1
+    mode=${type#apps/}
+  fi
   case "$mode" in
     wordpress)
       meta="/etc/one-click/wordpress/$domain/meta.conf"
@@ -2611,7 +2756,12 @@ install_letsencrypt() {
       webroot="/etc/one-click/sites/$domain/www"
       ;;
   esac
-  if [[ -f "$meta" ]]; then read_site_metadata "$meta" || return 1; fi
+  read_site_metadata "$meta" || return 1
+  if [[ $SITE_SCHEME == https || -s /etc/letsencrypt/live/$domain/fullchain.pem || -s ${meta%/*}/cert/$domain-oneclick_selfsigned-fullchain.pem ]]; then
+    site_set_scheme "$meta" https || return 1
+  else
+    site_set_scheme "$meta" http || return 1
+  fi
   webserver="${WEBSERVER:-${webserver:-}}"
   web_user="${SITE_USER:-${web_user:-}}"
   if [[ -z "${email:-}" && "$mode" == "wordpress" && -n "$web_user" ]]; then
@@ -2619,13 +2769,13 @@ install_letsencrypt() {
     [[ -z "$wp_cmd" ]] || email=$($wp_cmd option get admin_email 2>/dev/null || true)
   fi
   while [[ -z "${email:-}" || ! "$email" =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]]; do
-    read -rp "${cyan}[USER]${blue} Please provide an email address for Let's Encrypt:${reset} " email
+    read -rp "${cyan}[USER]${blue} Please provide an email address for Let's Encrypt:${reset} " email || return 1
   done
   while true; do
     info "Starting Let's Encrypt SSL setup."
     if ! dns_check "$domain"; then
       warn "DNS does not point both $domain and www.$domain to this server."
-      read -rp "${cyan}[USER]${reset} Fix DNS and press ENTER to retry (or type 'skip'): " action
+      read -rp "${cyan}[USER]${reset} Fix DNS and press ENTER to retry (or type 'skip'): " action || return 1
       [[ "$action" == "skip" ]] && return 0
       continue
     fi
@@ -2664,6 +2814,7 @@ install_letsencrypt() {
         ;;
     esac
     if (( bot_installed == 1 )); then
+      site_set_scheme "$meta" https || return 1
       if [[ "$mode" == "wordpress" ]]; then
         local wp_cmd="$(site_wp_cli_command "$domain" "$web_user" "$webroot" 2>/dev/null || true)"
         [[ -z "$wp_cmd" ]] || $wp_cmd option update home "https://$domain" >/dev/null || warn "Could not update WordPress home URL after SSL installation."
@@ -2681,7 +2832,7 @@ install_letsencrypt() {
       "  [3] Skip SSL setup" \
       "  [4] Install Self-Signed Certificate" \
       "  [5] View logs"
-    read -rp "${cyan}[USER]${reset} Choose an option: " choice
+    read -rp "${cyan}[USER]${reset} Choose an option: " choice || return 1
     case "$choice" in
       1)
         [[ -d "$webroot" ]] || {
@@ -2692,11 +2843,12 @@ install_letsencrypt() {
           -d "$domain" -d "www.$domain" \
           --non-interactive --agree-tos -m "$email"; then
           if [[ "$webserver" == "nginx" ]]; then
-            webroot_nginx_template || warn "SSL certificate was issued but Nginx SSL wiring could not be completed automatically."
+            webroot_nginx_template || { error "Could not apply the certificate to Nginx."; return 1; }
           else
-            apache_ssl_conf || warn "SSL certificate was issued but Apache SSL wiring could not be completed automatically."
+            apache_ssl_conf || { error "Could not apply the certificate to Apache."; return 1; }
           fi
 
+          site_set_scheme "$meta" https || return 1
           if [[ "$mode" == "wordpress" ]]; then
             local wp_cmd="$(site_wp_cli_command "$domain" "$web_user" "$webroot" 2>/dev/null || true)"
             [[ -z "$wp_cmd" ]] || $wp_cmd option update home "https://$domain" >/dev/null || warn "Could not update WordPress home URL after SSL installation."
@@ -2711,7 +2863,7 @@ install_letsencrypt() {
       2)
         email=""
         while [[ -z "$email" || ! "$email" =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]]; do
-          read -rp "${cyan}[USER]${blue} Enter new email: ${reset}" email
+          read -rp "${cyan}[USER]${blue} Enter new email: ${reset}" email || return 1
         done
         ;;
       3)
@@ -2742,6 +2894,7 @@ EOF
 }
 
 run_script() {
+  web_dependency_bootstrap || return 1
   start_screen wordpress
   echo
   php_ver="$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;')"
@@ -2990,7 +3143,7 @@ EOF
     error "WordPress installation stopped: database provisioning failed."
     return 1
   fi
-  dns_check
+  dns_check || :
   info "Downloading Wordpress"
   if ! download_wp; then
     error "WordPress download or configuration failed. Provisioning cannot continue."
@@ -3055,14 +3208,10 @@ EOF
   fi
   info "Configuring SSL"
   install_letsencrypt wordpress
-  set +o pipefail
-  if [[ "${manual_install:-}" -eq 1 ]]; then
-    webroot_nginx_template
-  fi
-  set -o pipefail
   wp_backup_scheduler "$domain" || warn "Could not schedule automatic WordPress backups."
   systemctl restart "$webserver"
-  echo "* * * * * /var/cache/one-click/wordpress.sh --monitor-site "$domain" > /dev/null 2>&1" > /etc/cron.d/one-click_wp-web-monitor_$domain
+  web_guard_init || warn "Could not activate the site guard."
+  site_monitor_scheduler "$domain" || warn "Could not schedule monitoring."
   info "Fixing permissions"
   sleep 1
   check_permissions "$domain"
@@ -3072,8 +3221,8 @@ EOF
   if [[ "$enable_staging" =~ ^[y|Y|yes|Yes]$ ]]; then
     wp_staging_enable "$domain"
   fi
-  info "Access the site from ${magenta}https://${domain}${reset}"
-  info "You can access the admin from: ${magenta}https://${domain}/wp-admin${reset}"
+  info "Access the site from ${magenta}${site_scheme:-http}://${domain}${reset}"
+  info "You can access the admin from: ${magenta}${site_scheme:-http}://${domain}/wp-admin${reset}"
 }
 wp_plugin_manager() {
   local domain base_dir site_dir config_file
@@ -3082,7 +3231,7 @@ wp_plugin_manager() {
   site_dir="$base_dir/www"
   config_file="$base_dir/wp-config.php"
   web_user=$(get_site_user $domain)
-  wp_cmd="$(site_wp_cli_command "$domain" "$web_user" "$site_dir")" || { error "Unable to resolve the site PHP/WP-CLI runtime."; return 0; }
+  wp_cmd="$(site_wp_cli_command "$domain" "$web_user" "$site_dir")" || { error "Unable to resolve the site PHP/WP-CLI runtime."; return 1; }
   [[ ! -f "$config_file" ]] && { error "wp-config.php not found at $config_file"; return 1; }
   cd "$site_dir" || return 1
   while true; do
@@ -3188,6 +3337,26 @@ wp_plugin_manager() {
       *) error "Invalid choice" ;;
     esac
   done
+}
+wp_reset_admin_password() {
+  local domain=$1 SITE_USER="" account url
+  site_job_domain "$domain" || return 1
+  read_site_metadata "/etc/one-click/wordpress/$domain/meta.conf" || return 1
+  [[ -n "$SITE_USER" ]] || return 1
+  local -a cli=(wp_staging_cli "$domain" "$SITE_USER" "/etc/one-click/wordpress/$domain/www")
+  "${cli[@]}" user list --role=administrator --fields=ID,user_login || return 1
+  read -rp "Administrator ID to reset (blank cancels): " account || return 1
+  [[ -n "$account" ]] || return 0
+  [[ "$account" =~ ^[1-9][0-9]*$ ]] || { error "Invalid administrator ID."; return 1; }
+  url=$("${cli[@]}" eval '
+    $user = get_user_by("id", '"$account"');
+    if (!$user || !in_array("administrator", $user->roles, true)) { WP_CLI::error("Select an administrator."); }
+    $key = get_password_reset_key($user);
+    if (is_wp_error($key)) { WP_CLI::error($key->get_error_message()); }
+    echo network_site_url("wp-login.php?action=rp&key=" . rawurlencode($key) . "&login=" . rawurlencode($user->user_login), "login");
+  ') || { error "Could not generate a password reset link."; return 1; }
+  [[ "$url" == http*://* ]] || return 1
+  printf 'Open this private password reset link to set the new password\n%s\n' "$url"
 }
 wp_generate_magic_link() {
   local domain site meta_file user key url
@@ -3409,24 +3578,17 @@ app_create_directories() {
     "$root/releases"
 }
 app_write_runtime() {
-  local runtime="$1"
-  local domain="$2"
-  local port="$3"
-  local start_command="$4"
-  local user="$5"
-  local root
-  root="$(app_runtime_path "$runtime" "$domain")"
-  local node_path="${root}/node_bin/bin/node"
-  cat > "${root}/runtime.json" <<EOF
-{
-  "runtime": "${runtime}",
-  "domain": "${domain}",
-  "port": ${port},
-  "start": "${start_command}",
-  "user": "${user}",
-  "node_path": "${node_path}"
-}
-EOF
+  local runtime="$1" domain="$2" port="$3" start_command="$4" user="$5" root temp
+  root="$(app_runtime_path "$runtime" "$domain")" || return 1
+  [[ -d "$root" && ! -L "$root" && "$port" =~ ^[1-9][0-9]{0,4}$ && "$port" -le 65535 && -n "$start_command" ]] || return 1
+  temp=$(mktemp "$root/.runtime.XXXXXXXX") || return 1
+  if ! jq -n --arg runtime "$runtime" --arg domain "$domain" --argjson port "$port" \
+    --arg start "$start_command" --arg user "$user" --arg node_path "$root/node_bin/bin/node" \
+    '{runtime:$runtime,domain:$domain,port:$port,start:$start,user:$user,node_path:$node_path}' >"$temp" ||
+     ! chmod 0644 "$temp" || ! mv -T -- "$temp" "$root/runtime.json"; then
+    rm -f -- "$temp"
+    return 1
+  fi
 }
 nodejs_validate_app() {
   local path="$1"
@@ -3859,6 +4021,7 @@ app_create_nodejs_steps() {
   ensure_isolated_nodejs "$root" "$domain" || return 1
   if [[ -n "$git_repo" ]]; then
 
+    command -v git >/dev/null || install_dep "git" "command -v git" git "$pkg_mgr" true || return 1
     git clone -- "$git_repo" "$root/app" || { error "Git clone failed"; return 1; }
   fi
   if [[ ! -f "${root}/app/package.json" && -n "$git_repo" ]]; then
@@ -4491,7 +4654,7 @@ app_nodejs_health_menu() {
 }
 nodejs_board() {
   local runtime=nodejs root service choice status app_domain
-  if [[ -z "${domain:-}" ]]; then select_domain || return 0; fi
+  if [[ -z "${domain:-}" ]]; then select_domain || return 1; fi
   app_domain="$domain"
   if ! app_nodejs_context "$app_domain"; then return 0; fi
   root="$(app_runtime_path nodejs "$app_domain")"
@@ -4580,6 +4743,7 @@ apps_menu() {
 }
 
 create_static_site() {
+  web_dependency_bootstrap || return 1
   local domain site_dir webserver_choice
   start_screen static
   local provision_success=0
@@ -4592,6 +4756,12 @@ create_static_site() {
       br=1
     fi
     if [[ -n "$domain" && "$br" -ne 1 ]]; then
+      domain=${domain,,}
+      local type
+      if resolve_type "$domain" || [[ $type != unknown || -L /etc/one-click/sites/$domain ]]; then
+        error "An installation already exists for $domain."
+        return 1
+      fi
       export domain
       break
     fi
@@ -4632,7 +4802,7 @@ create_static_site() {
   esac
   web_user="ocb_$(echo -n "$domain" | sha1sum | cut -c1-8)"
   warn "Creating web owner $web_user"
-  id "$web_user" &>/dev/null || useradd -r -s /usr/sbin/nologin "$web_user"
+  useradd -r -s /usr/sbin/nologin "$web_user" || return 1
   site_dir="/etc/one-click/sites/$domain/www"
   trap "cleanup_failed_provision  $provision_success sites" EXIT INT TERM ERR
   mkdir -p "$site_dir"
@@ -4673,22 +4843,32 @@ EOF
   install_webserver static "$domain" "$site_dir"
   create_isolated_php_runtime "$domain" "$php_ver" "$web_user" "$webserver" "sites"
   chown "$web_user":"$webserver_user" "$site_dir"
-  dns_check
+  dns_check || :
   one-click engine "allow $webserver" -y
   install_letsencrypt static
-  wp_backup_scheduler
+  static_backup_scheduler "$domain" || warn "Could not schedule automatic static backups."
   check_permissions "$domain" "sites"
-  echo "* * * * * /var/cache/one-click/wordpress.sh --monitor-site "$domain" > /dev/null 2>&1" > /etc/cron.d/one-click_static-web-monitor_$domain
+  web_guard_init || warn "Could not activate the site guard."
+  site_monitor_scheduler "$domain" || warn "Could not schedule monitoring."
   provision_success=1
   trap - EXIT INT TERM ERR
   success "One-Click static site has now been installed for $domain"
-  info "Access the site from ${magenta}https://${domain}${reset}"
+  info "Access the site from ${magenta}${site_scheme:-http}://${domain}${reset}"
 }
 clone_static_site() {
-  old_domain="$1"
-  read -rp "${cyan}[USER]${reset} New cloned domain name: " new_domain
+  local old_domain="$1" new_domain domain old_site_dir new_site_dir clone_root web_user webserver webserver_user
+  local WEBSERVER="" SITE_GROUP="" escaped_domain type
+  site_job_domain "$old_domain" || return 1
+  read -rp "${cyan}[USER]${reset} New cloned domain name: " new_domain || return 1
+  site_job_domain "$new_domain" || return 1
+  web_dependency_bootstrap || return 1
   echo
   read_site_metadata "/etc/one-click/sites/$old_domain/meta.conf" || return 1
+  webserver="$WEBSERVER"
+  webserver_user="$SITE_GROUP"
+  case "$webserver" in nginx|apache|apache2|httpd) ;; *) error "Missing or invalid source webserver."; return 1 ;; esac
+  [[ -n "$webserver_user" ]] || return 1
+  domain="$new_domain"
   old_site_dir="/etc/one-click/sites/${old_domain}/www"
   new_site_dir="/etc/one-click/sites/${new_domain}/www"
   [[ ! -d "$old_site_dir" ]] && {
@@ -4696,20 +4876,20 @@ clone_static_site() {
     error "$old_site_dir"
     return 1
   }
-  if [[ -d "$new_site_dir" ]]; then
-    error "Destination already exists:"
-    error "$new_site_dir"
+  clone_root="${new_site_dir%/www}"
+  if resolve_type "$new_domain" || [[ "$type" != unknown || -L "$clone_root" ]]; then
+    error "The destination $new_domain is already in use."
     return 1
   fi
-
-  info "Creating cloned website directory."
-  mkdir -p "$new_site_dir"
-  info "Copying website files."
-  rsync -aHAX --info=progress2 \
-    "$old_site_dir/" \
-    "$new_site_dir/"
+  mkdir -- "$clone_root" || return 1
+  if ! mkdir -- "$new_site_dir" || ! rsync -aHAX --info=progress2 -- "$old_site_dir/" "$new_site_dir/"; then
+    rm -rf -- "$clone_root"
+    error "Website copy failed. The partial clone was removed."
+    return 1
+  fi
   success "Website files copied successfully."
   info "Replacing domain references."
+  escaped_domain="${old_domain//./\\.}"
   find "$new_site_dir" \
     -type f \
     \( \
@@ -4722,31 +4902,40 @@ clone_static_site() {
       -o -name "*.xml" \
       -o -name "*.txt" \
     \) \
-    -exec sed -i \
-      "s/${old_domain//\//\\/}/${new_domain//\//\\/}/g" {} \;
+    -exec sed -i "s|$escaped_domain|$new_domain|g" {} + || {
+      rm -rf -- "$clone_root"
+      error "Domain replacement failed."
+      return 1
+    }
   success "Domain references updated."
   info "Creating vhost."
 
   web_user="ocb_$(echo -n "$new_domain" | sha1sum | cut -c1-8)"
   warn "Creating web owner $web_user"
-  id "$web_user" &>/dev/null || useradd -r -s /usr/sbin/nologin "$web_user"
-  touch "/etc/one-click/sites/$new_domain/meta.conf"
-  echo "SITE_USER=$web_user" >> /etc/one-click/sites/$new_domain/meta.conf
-  echo "SITE_DIR=$new_site_dir" >> /etc/one-click/sites/$new_domain/meta.conf
-  echo "SITE_GROUP=$SITE_GROUP" >> /etc/one-click/sites/$new_domain/meta.conf
-  echo "WEBSERVER=$WEBSERVER" >> /etc/one-click/sites/$new_domain/meta.conf
-  install_webserver static "$new_domain" "$new_site_dir"
-  create_isolated_php_runtime "$new_domain" "$php_ver" "$web_user" "$WEBSERVER" "sites"
-  chown "$web_user":"$SITE_GROUP" "$new_site_dir"
-  dns_check
+  if ! id "$web_user" &>/dev/null && ! useradd -r -s /usr/sbin/nologin "$web_user"; then
+    rm -rf -- "$clone_root"
+    return 1
+  fi
+  cat >"$clone_root/meta.conf" <<EOF || return 1
+SITE_USER=$web_user
+SITE_DIR=$new_site_dir
+SITE_GROUP=$SITE_GROUP
+WEBSERVER=$WEBSERVER
+TYPE=static
+EOF
+  install_webserver static "$new_domain" "$new_site_dir" || return 1
+  create_isolated_php_runtime "$new_domain" "$php_ver" "$web_user" "$WEBSERVER" "sites" || return 1
+  chown -Rh "$web_user":"$SITE_GROUP" "$new_site_dir" || return 1
+  dns_check || :
   one-click engine "allow $WEBSERVER" -y
   domain="$new_domain"
   install_letsencrypt static
-  wp_backup_scheduler
+  static_backup_scheduler "$domain" || warn "Could not schedule automatic static backups."
   check_permissions "$new_domain" "sites"
-  echo "* * * * * /var/cache/one-click/wordpress.sh --monitor-site "$domain" > /dev/null 2>&1" > /etc/cron.d/one-click_static-web-monitor_$domain
+  web_guard_init || warn "Could not activate the site guard."
+  site_monitor_scheduler "$domain" || warn "Could not schedule monitoring."
   success "One-Click static site has now been installed for $domain"
-  info "Access the site from ${magenta}https://${domain}${reset}"
+  info "Access the site from ${magenta}${site_scheme:-http}://${domain}${reset}"
   success "Clone completed successfully."
   info \
     "Source      : $old_domain" \
@@ -4775,6 +4964,8 @@ server {
 
     root $site_dir;
     index index.html index.php;
+    access_log $nginx_log_dir/access.log oneclick;
+    error_log $nginx_log_dir/error.log warn;
 
     location / {
         try_files \$uri \$uri/ =404;
@@ -4803,10 +4994,7 @@ EOF
     find "$i" -type l -name '*default*' '!' -name 00-default.conf -delete
   done
   if [[ "$enable_hsts" == "yes" ]]; then
-    sed -Ei '
-     N;/add_header.*\n$/ {
-    p;s/add_header.*\n/add_header Strict-Transport-Security "max-age=15552000; includeSubDomains; preload" always;/;
-    }' "$nginx_conf_file"
+    sed -i '/^[[:space:]]*server_name /a\    add_header Strict-Transport-Security "max-age=15552000; includeSubDomains; preload" always;' "$nginx_conf_file" || return 1
   fi
   nginx -t && systemctl enable --now nginx
 }
@@ -4841,7 +5029,7 @@ apache_static_conf() {
     </FilesMatch>
 
     ErrorLog ${apache_log_dir}/error.log
-    CustomLog ${apache_log_dir}/access.log combined
+    CustomLog ${apache_log_dir}/access.log "%h %l %u %t \"%m %U %H\" %>s %b \"-\" \"%{User-Agent}i\""
 </VirtualHost>
 EOF
   install_php_mods
@@ -4860,14 +5048,18 @@ EOF
     fi
   fi
   if [[ "$enable_hsts" == "yes" ]]; then
-    sed -i '/Header always set X-Download-Options/a \    Header always set Strict-Transport-Security "max-age=15552000; includeSubDomains; preload"' "$apache_confi"
+    sed -i '/^[[:space:]]*ServerAlias /a\    Header always set Strict-Transport-Security "max-age=15552000; includeSubDomains; preload"' "$apache_conf_file" || return 1
   fi
 }
-static_backup() {
-  local domain base site backup timestamp webserver
+static_backup() (
+  umask 077
+  set -o pipefail
+  local domain base site backup timestamp webserver type snap backup_role partial lock_fd
+  local DB_ENABLED=false db_engine db_host db_port db_name db_user db_password_file db_pass
   domain="${1:-}"
   snap="${2:-}"
-  resolve_type "$domain"
+  site_job_domain "$domain" || return 1
+  resolve_type "$domain" || return 1
   read_site_metadata "/etc/one-click/${type}/${domain}/meta.conf" || return 1
   base="/etc/one-click/${type}"
   if [[ -d "$base/$domain/www" ]]; then
@@ -4890,46 +5082,59 @@ static_backup() {
   if [[ -n "$snap" ]]; then
     backup="$base/rollback/$domain"
     info "Creating rollback snapshot"
-    mkdir -p "$backup/$timestamp"
     backup_role=Rollback
   else
     backup="$base/backups/$domain"
     info "Creating site backup for $domain"
-    mkdir -p "$backup/$timestamp"
     backup_role=Backup
   fi
+  [[ ! -L "${backup%/*}" && ! -L "$backup" ]] || return 1
+  install -d -m 0700 -o root -g root -- "${backup%/*}" "$backup" || return 1
+  exec {lock_fd}<"$backup" || return 1
+  flock -x "$lock_fd" || return 1
+  while [[ -e "$backup/$timestamp" ]]; do
+    sleep 1
+    timestamp=$(date +%Y%m%d-%H%M%S)
+  done
+  partial=$(mktemp -d "$backup/.partial.XXXXXXXX") || return 1
+  trap 'rm -rf -- "$partial"' EXIT
   webserver="$WEBSERVER"
   info "Archiving files."
-  tar -czf "$backup/$timestamp/files.tar.gz" -C "$site" .
+  tar -czf "$partial/files.tar.gz" -C "$site" . || return 1
 
   info "Saving webserver configuration."
   case "$webserver" in
     nginx)
-      cp /etc/nginx/sites-available/$domain.conf "$backup/$timestamp/nginx.conf" 2>/dev/null || \
-      cp /etc/nginx/conf.d/$domain.conf "$backup/$timestamp/nginx.conf"
+      cp /etc/nginx/sites-available/$domain.conf "$partial/nginx.conf" 2>/dev/null || \
+      cp /etc/nginx/conf.d/$domain.conf "$partial/nginx.conf"
       ;;
-    apache)
-      cp /etc/apache2/sites-available/$domain.conf "$backup/$timestamp/apache.conf" 2>/dev/null || \
-      cp /etc/httpd/conf.d/$domain.conf "$backup/$timestamp/apache.conf"
+    apache|apache2|httpd)
+      cp /etc/apache2/sites-available/$domain.conf "$partial/apache.conf" 2>/dev/null || \
+      cp /etc/httpd/conf.d/$domain.conf "$partial/apache.conf"
       ;;
-  esac
+  esac || return 1
 
   if resolve_site_database "$domain"; then
     info "Backing up database $db_name"
-    db_pass=$(<"${db_password_file:-${db_pass}}")
+    [[ -r ${db_password_file:-} ]] || { error "Missing database password file."; return 1; }
+    db_pass=$(<"$db_password_file") || return 1
     mysqldump \
       -h "$db_host" \
       -P "$db_port" \
       -u "$db_user" \
       -p"$db_pass" \
       "$db_name" \
-      | gzip > "$backup/$timestamp/db.sql.gz"
+      | gzip > "$partial/db.sql.gz" || return 1
+    (( $(gzip -dc "$partial/db.sql.gz" | wc -c) > 0 )) || { error "Database dump was empty."; return 1; }
     db_included=true
+  elif [[ "${db_enabled:-false}" == true || "${DB_ENABLED:-false}" == true ]]; then
+    error "Database configuration incomplete for $domain."
+    return 1
   else
     db_included=false
   fi
 
-  cat > "$backup/$timestamp/meta.conf" <<EOF
+  cat > "$partial/meta.conf" <<EOF || return 1
 DOMAIN=$domain
 WEBSERVER=$webserver
 SITE_DIR=$site
@@ -4939,7 +5144,7 @@ POOL=enabled
 SLICE=enabled
 EOF
 
-  cat > "$backup/$timestamp/manifest.txt" <<EOF
+  cat > "$partial/manifest.txt" <<EOF || return 1
 TYPE="$type"
 DOMAIN=$domain
 TIMESTAMP=$timestamp
@@ -4952,16 +5157,22 @@ DB_PORT=${db_port:-}
 DB_NAME=${db_name:-}
 DB_USER=${db_user:-}
 EOF
+  mv -T -- "$partial" "$backup/$timestamp" || return 1
+  flock -u "$lock_fd" || return 1
+  if [[ ${3:-} == remote ]]; then
+    update_profile_field "$profile" LAST_BACKUP "$timestamp" || return 1
+    mirror_backup "$domain" "$backup/$timestamp" "$timestamp" || return 1
+  fi
   success "$backup_role stored at $backup/$timestamp"
-  sleep 2
-}
+)
 static_restore() {
-  local domain base site_dir backup_dir webserver
-  domain="${domain:-${1}}"
-  resolve_type "$domain"
+  local domain base site_dir backup_dir webserver DOMAIN DB_INCLUDED
+  domain="${1:-}"
+  site_job_domain "$domain" || return 1
+  resolve_type "$domain" || return 1
   read -rp "${yellow}[USER]${yellow} This will overwrite $domain. Continue? (y|n): " confirm
   [[ "$confirm" != "y" && "$confirm" != "yes" ]] && return 1
-  create_rollback_snapshot "$domain" "static"
+  create_rollback_snapshot "$domain" "static" || return 1
   backup_dir="$2"
   base="/etc/one-click/${type}"
   if [[ -d "$base/$domain/www" ]]; then
@@ -4981,11 +5192,19 @@ static_restore() {
   info "Loading metadata."
   read_site_metadata "$base/$domain/meta.conf" || return 1
   read_site_metadata "$backup_dir/meta.conf" || return 1
-  . "$backup_dir/manifest.txt"
+  read_site_metadata "$backup_dir/manifest.txt" || return 1
+  [[ "${DOMAIN:-}" == "$domain" && "${DB_INCLUDED:-}" =~ ^(true|false)$ ]] || return 1
+  tar -tzf "$backup_dir/files.tar.gz" >/dev/null || return 1
+  if [[ $DB_INCLUDED == true ]]; then
+    gzip -t "$backup_dir/db.sql.gz" || return 1
+    resolve_site_database "$domain" || return 1
+    [[ $db_name == "$DB_NAME" && $db_user == "$DB_USER" && -r $db_password_file ]] || return 1
+    DB_PASS=$(<"$db_password_file") || return 1
+  fi
 
   info "Restoring files."
-  find "$site_dir" -mindepth 1 -delete
-  tar -xzf "$backup_dir/files.tar.gz" -C "$site_dir"
+  find "$site_dir" -mindepth 1 -delete || return 1
+  tar -xzf "$backup_dir/files.tar.gz" -C "$site_dir" || return 1
 
   info "Restoring webserver configuration."
   case "$WEBSERVER" in
@@ -5035,12 +5254,10 @@ static_restore() {
 
   if [[ "$DB_INCLUDED" == "true" ]]; then
     if [[ -f "$backup_dir/db.sql.gz" ]]; then
-      db_password_file=$(cat /etc/one-click/db-manager/secrets/db/${domain}.pass)
-      DB_PASS=$(<"${db_password_file:-${DB_PASS}}")
-      pv "$backup_dir/db.sql.gz" | gunzip | mysql \
-        -u "$DB_USER" \
+      (set -o pipefail; gzip -dc "$backup_dir/db.sql.gz" | mysql \
+        -h "$db_host" -P "$db_port" -u "$db_user" \
         -p"$DB_PASS" \
-        "$DB_NAME"
+        "$DB_NAME") || return 1
     fi
   fi
   chown -R "$SITE_USER":"$SITE_GROUP" "$site_dir"
@@ -5060,7 +5277,7 @@ select_static_domain() {
   mapfile -t sites < <(sed -n '/\./p' <(find "$base" -mindepth 1 -maxdepth 1 -type d -exec basename {} \;))
   if [[ ${#sites[@]} -eq 0 ]]; then
     error "No static sites found in $base"
-    return
+    return 1
   fi
   printf '%s\n' "${blue}Available Static sites:${reset}" " "
   printf "${magenta}%-3s${blue} | ${yellow}%s${reset}\n" "No" "Domain"
@@ -5081,13 +5298,7 @@ select_static_domain() {
   export domain
 }
 static_backup_scheduler() {
-  local domain="${1:-}"
-  [[ -z "$domain" ]] && { echo "[ERROR] No domain specified"; return 1; }
-  cat <<EOF >/etc/cron.d/one-click-static-backups
-0 3 * * * root bash /var/cache/one-click/sites.sh -staticback $domain
-30 3 * * * root bash /var/cache/one-click/sites.sh -staticrotate $domain
-EOF
-    success "Cron jobs created for static site $domain"
+  site_backup_scheduler static "${1:-${domain:-}}" 3
 }
 static_backup_interactive() {
   central_menu static
@@ -5096,8 +5307,11 @@ static_backup_int() {
   select_static_domain "backup" || return 1
   static_backup "$domain"
 }
+static_restore_interactive() {
+  central_menu static
+}
 static_restore_int() {
-  if [[ -z "${1}" ]]; then
+  if [[ -z "${1:-}" ]]; then
     select_static_domain "restore" || return 1
   else
     domain="$1"
@@ -5127,6 +5341,10 @@ static_restore_int() {
 }
 
 detect_env() {
+  if [[ "${1:-}" == --monitor ]]; then
+    export TERM="${TERM:-dumb}"
+    return 0
+  fi
   passed_arg="${1:-}"
   if [[ -f /etc/debian_version ]]; then
     os_family="debian"; pkg_manager="apt-get"
@@ -5151,7 +5369,7 @@ detect_env() {
       webserver="httpd"
     fi
   elif [[ "${passed_arg:-}" != "--monitor" ]]; then
-    printf "$red[ERROR]:$reset  %s\n" "No supported webserver detected!"
+    printf "${red}[ERROR]:$reset  %s\n" "No supported webserver detected!"
     ( sleep 0.5 && tmux kill-session -t "one-click" ) & exit 1
   fi
 }
@@ -5561,7 +5779,7 @@ switch_cli_php() {
 }
 switch_site_php() {
   local domain base_conf ini_file fpm_conf service_file current_ver new_ver
-  local binary_path="" cli_path=""
+  local binary_path="" cli_path="" previous=""
   domain="$1"
   set_domain_context || return 1
   base_conf="/etc/one-click/php/$domain"
@@ -5581,9 +5799,19 @@ switch_site_php() {
     error "Service file not found: $service_file"
     return 1
   }
-  sed -Ei "s,(ExecStart=)[^ \t]*,\1$binary_path," "$service_file"
-  systemctl daemon-reload
-  systemctl restart "php-fpm@$domain"
+  previous="$(mktemp "$service_file.XXXXXXXX")" || return 1
+  cp -a -- "$service_file" "$previous" || { rm -f -- "$previous"; return 1; }
+  if ! grep -q '^ExecStart=' "$service_file" ||
+     ! sed -Ei "s,^(ExecStart=)[^ \t]*,\1$binary_path," "$service_file" ||
+     ! systemctl daemon-reload || ! systemctl restart "php-fpm@$domain" ||
+     ! systemctl is-active --quiet "php-fpm@$domain"; then
+    mv -f -- "$previous" "$service_file" || return 1
+    systemctl daemon-reload || true
+    systemctl restart "php-fpm@$domain" || warn "Review PHP-FPM service status."
+    error "PHP restart failed. The previous unit was restored."
+    return 1
+  fi
+  rm -f -- "$previous"
   site_php_record_runtime "$domain" "$binary_path" "$cli_path" "$new_ver"
   if [[ -f "/etc/one-click/nextcloud/${domain}/meta.conf" ]]; then
     site_php_install_nextcloud_extensions "$domain" || return 1
@@ -5699,6 +5927,7 @@ tune_php_settings() {
 }
 php_menu() {
   select_domain || return 1
+  web_dependency_bootstrap || return 1
   detect_env
   set_domain_context
   while true; do
@@ -5816,8 +6045,7 @@ select_domain() {
   mapfile -t domains < <(list_domains)
   if [[ ${#domains[@]} -eq 0 ]]; then
     error "${red}No domains found${reset}"
-    sleep 3
-    ( sleep 0.5 && tmux kill-session -t "one-click" ) & exit 0
+    return 1
   fi
   if [[ ${#domains[@]} -eq 1 ]]; then
     domain="${domains[0]}"
@@ -6031,31 +6259,15 @@ EOF
   info "FPM: $php_bin" "CLI: $php_cli" "Socket: $run_dir/php.sock" "Logs: $log_dir/php/php-fpm.log"
 }
 create_rollback_snapshot() {
-  local domain type ts base backup_source rollback_dir latest
+  local domain type
   domain="$1"
   resolve_type "$domain" || return 1
-  ts=$(date +%Y%m%d-%H%M%S)
   info "Creating rollback snapshot for $domain"
   if [[ "$type" == "wordpress" ]]; then
-    base="/etc/one-click/wordpress"
     wp_backup "$domain" "ran" snap
-    return $?
   else
-    base="/etc/one-click/${type}"
     static_backup "$domain" snap
   fi
-  set +o pipefail
-  backup_source="$base/backups/$domain"
-  latest=$(ls -1 "$backup_source/" 2>/dev/null | tail -n1)
-  set -o pipefail
-  if [[ -z "$latest" ]]; then
-    error "No recent backup found to snapshot"
-    return 1
-  fi
-  rollback_dir="$base/rollback/$domain/$ts"
-  mkdir -p "$rollback_dir"
-  cp -a "$backup_source/$latest/." "$rollback_dir/"
-  success "Rollback snapshot created: $ts"
 }
 rollback_list() {
   local domain="$1"
@@ -6145,6 +6357,7 @@ web_log_view() {
       method=$6
       gsub(/"/,"",method)
       path=$7
+      sub(/\?.*/, "", path)
       status=$9
       if (status_filter != "" && status !~ "^"status_filter)
         next
@@ -6209,111 +6422,247 @@ web_log_view() {
   fi
 }
 
-declare -gA offense_count
-
-WHITELIST=("127.0.0.1")
+if ! declare -p WHITELIST >/dev/null 2>&1; then WHITELIST=("127.0.0.1" "::1"); fi
 guard_dir="/etc/one-click/rule-engine/guard"
 monitor_history_file="$guard_dir/history"
 stats_file="$guard_dir/monitor_stats.db"
-mkdir -p "$guard_dir"
-apply_block() {
-  local ip proto port action duration file
-  if [[ "$ip" =~ .*:.* ]]; then
-    fw_bin=ip6tables
-  else
-    fw_bin=iptables
-  fi
-  ip="$1"
-  proto="$2"
-  port="$3"
-  action="$4"
-  duration="$5"
-  file="$6"
-  $fw_bin -I INPUT -p "$proto" --dport "$port" -s "$ip" -j "$action"
-  local ts
-  ts=$(date +%s)
-  echo "{\"ts\":$ts,\"ip\":\"$ip\",\"proto\":\"$proto\",\"port\":\"$port\",\"action\":\"$action\",\"duration\":$duration,\"reason\":\"$reason\"}" >> "$monitor_history_file"
-  (
-    sleep "$duration"
-    if $fw_bin -C INPUT -p "$proto" --dport "$port" -s "$ip" -j "$action" &>/dev/null; then
-        $fw_bin -D INPUT -p "$proto" --dport "$port" -s "$ip" -j "$action"
-        echo "{\"ts\":$(date +%s),\"ip\":\"$ip\",\"action\":\"UNBLOCKED\",\"reason\":\"Timeout\"}" >> "$monitor_history_file"
-    fi
-  ) &
-}
 monitor_web_logs() {
-  local ip domain uri duration guard_id stats_file
-  domain="$1"
-  infos() {
-    s=$1
-    printf "$(tput setaf 4)[INFO]:$(tput sgr 0) %s${s}\n"
-  }
-  error() {
-    s=$1
-    printf "$(tput setaf 1)[ERROR]:$(tput sgr 0) %s${s}\n"
-  }
-  local log_files=()
-  stats_file="/etc/one-click/rule-engine/guard/monitor_stats.db"
-  mkdir -p /etc/one-click/rule-engine/guard
-  paths=(
-    "/var/log/one-click/${domain}/nginx/access.log" "/var/log/one-click/${domain}/nginx/error.log"
-    "/var/log/one-click/${domain}/apache2/access.log" "/var/log/one-click/${domain}/apache2/error.log"
-    "/var/log/one-click/${domain}/httpd/access.log" "/var/log/one-click/${domain}/httpd/error.log"
-  )
-  for f in "${paths[@]}"; do
-    [[ -f "$f" ]] && log_files+=("$f") || { [[ ! -f /var/log/one-click/default/nginx/ ]] && mkdir -p /var/log/one-click/default/nginx/; touch "/var/log/one-click/default/nginx/access.log" &> /dev/null; log_files+=("/var/log/one-click/default/nginx/access.log"); }
-  done
-  [[ ${#log_files[@]} -eq 0 ]] && { error "No log files found."; return 1; }
-  if [[ -f "$stats_file" ]]; then
-    while read -r line; do
-      hist_ip=$(echo "$line" | cut -d' ' -f2)
-      hist_count=$(echo "$line" | cut -d' ' -f1)
-      offense_count["$hist_ip"]=$hist_count
-    done < "$stats_file"
-  fi
-  infos "Live Guard active on: ${log_files[*]}"
-  tail -Fn0 "${log_files[@]}" | while read -r line; do
-    if [[ "$line" =~ ([0-9]{1,3}(\.[0-9]{1,3}){3}) || "$line" =~ ^([a-fA-F0-9:]+)$ ]]; then
-      ip="${BASH_REMATCH[1]}"
-      for safe_ip in "${WHITELIST[@]}"; do
-        [[ "$ip" == "$safe_ip" ]] && continue 2
-      done
-      if [[ "$line" =~ "$domain" ]]; then
-      uri=$(awk -F'"' '{print $(NF-1)}' <<< "$line")
-      if [[ "$line" =~ " 404 " ]]; then
-        ((offense_count["$ip"]++))
-        if (( offense_count["$ip"] >= 10 )); then
-          reason="Web Scanner (404 Spamming)"
-          duration=3600
-          echo "Guard: Banning $ip for $duration seconds ($reason)"
-          apply_block "$ip" "all" "0:65535" "DROP" "$duration"
-          ts=$(date +%s)
-          echo "{\"ts\":$ts,\"ip\":\"$ip\",\"domain\":\"$domain\",\"uri\":\"$uri\",\"reason\":\"$reason\"}" >> "$monitor_history_file"
-          offense_count["$ip"]=0
-        fi
-      fi
-      if [[ "$line" =~ "login failed" || "$line" =~ "wplogin" ]]; then
-        ((offense_count["$ip"]++))
-        if (( offense_count["$ip"] >= 5 )); then
-          reason="Brute Force Attempt"
-          duration=86400
-          apply_block "$ip" "all" "0:65535" "DROP" "$duration"
-          ts=$(date +%s)
-          echo "{\"ts\":$ts,\"ip\":\"$ip\",\"domain\":\"$domain\",\"uri\":\"$uri\",\"reason\":\"$reason\"}" >> "$monitor_history_file"
-          offense_count["$ip"]=0
-        fi
-      fi
-      ts=$(date +%s)
-      touch "$stats_file.tmp"
-      if printf "%s %s\n" "${offense_count["$ip"]}" "$ip" >> "$stats_file.tmp"; then
-        cat "$stats_file.tmp" "$stats_file" > "$stats_file.mv"
-        rm -f "$stats_file.tmp" "$stats_file"
-        mv "$stats_file.mv" "$stats_file"
-      fi
-    fi
-  fi
-  done
-  return
+  local domain="${1:-}"
+  if [[ -n "$domain" ]]; then site_job_domain "$domain" || return 1; fi
+  [[ ! -L "$guard_dir" ]] && mkdir -p "$guard_dir" || return 1
+  python3 - "$domain" "$guard_dir" "${WHITELIST[@]}" <<'PYTHON'
+import collections
+import datetime
+import fcntl
+import ipaddress
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+requested = sys.argv[1]
+guard = Path(sys.argv[2])
+log_root = Path("/var/log/one-click")
+stats = guard / "monitor_stats.db"
+history = guard / "history"
+os.umask(0o077)
+lock = (guard / "web-monitor.lock").open("a")
+try:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit("Web guard already running.")
+if history.is_symlink() or stats.is_symlink() or log_root.is_symlink():
+    sys.exit("Unsafe web guard paths.")
+allow = list(sys.argv[3:])
+allow_file = guard / "whitelist"
+if allow_file.is_file() and not allow_file.is_symlink():
+    allow.extend(x.partition("#")[0].strip() for x in allow_file.read_text().splitlines())
+try:
+    allowed = [ipaddress.ip_network(item, strict=False) for item in allow if item]
+except ValueError:
+    sys.exit("Review the invalid address in the web guard whitelist.")
+access = re.compile(r'^(\S+) \S+ \S+ \[[^]]+\] "[A-Z]+ (\S+) HTTP/[0-9.]+" ([0-9]{3})(?:\s|$)')
+apache = re.compile(r'^(\[[^\]]+\]\s*)+\[client (\[[^]]+\](?::[0-9]+)?|[^]]+)\]\s+(.*)$', re.I)
+nginx = re.compile(r'^(.*?)\bclient:\s*([^\s,]+)(?:,|$)', re.I)
+site = re.compile(r'[A-Za-z0-9][A-Za-z0-9.-]*')
+limits = {"404": (10, 3600, "Web Scanner (404 Spamming)"), "login": (5, 86400, "Brute Force Attempt")}
+counts = collections.OrderedDict()
+active = {}
+files = {}
+def client(value):
+    bracketed = re.fullmatch(r"\[([0-9A-Fa-f:.]+)\](?::[0-9]+)?", value)
+    if bracketed:
+        value = bracketed[1]
+    if "%" in value:
+        return
+    try:
+        addr = ipaddress.ip_address(value)
+    except ValueError:
+        return
+    addr = getattr(addr, "ipv4_mapped", None) or addr
+    if addr.is_loopback or addr.is_multicast or addr.is_unspecified or any(addr in net for net in allowed):
+        return
+    return str(addr)
+
+def parse(line, path):
+    if path.name == "access.log":
+        match = access.match(line)
+        if not match:
+            return
+        value, target, status = match.groups()
+        uri = target.split("?", 1)[0].split("#", 1)[0][:512]
+        if status == "404":
+            kind = "404"
+        elif status in ("401", "403") and "wplogin" in uri.lower():
+            kind = "login"
+        else:
+            return
+    else:
+        match = nginx.match(line) if path.parent.name == "nginx" else apache.match(line)
+        if not match:
+            return
+        if path.parent.name == "nginx":
+            message, value = match.groups()
+        else:
+            _, value, message = match.groups()
+            if not value.startswith("[") and re.fullmatch(r".+:[0-9]+", value):
+                host, port = value.rsplit(":", 1)
+                try:
+                    ipaddress.ip_address(host)
+                except ValueError:
+                    pass
+                else:
+                    if len(port) > 5 or int(port) > 65535:
+                        return
+                    value = host
+        if not re.search(r'\blogin failed\b', message.split('"', 1)[0], re.I):
+            return
+        uri, kind = "-", "login"
+    ip = client(value)
+    if ip:
+        return (ip, path.parent.parent.name, kind), uri
+
+def persist():
+    with tempfile.NamedTemporaryFile("w", dir=guard, delete=False) as out:
+        for (ip, domain, kind), (count, ts) in counts.items():
+            out.write(f"{count} {ip} {domain} {kind} {ts}\n")
+        for ip, (until, domain) in active.items():
+            out.write(f"0 {ip} {domain} active {until}\n")
+    os.replace(out.name, stats)
+
+def record(ip, domain, uri, action, reason, duration):
+    event = dict(ts=int(time.time()), ip=ip, domain=domain, uri=uri, proto="tcp",
+                 port="80,443", action=action, duration=duration, reason=reason)
+    with history.open("a") as out:
+        out.write(json.dumps(event, separators=(",", ":")) + "\n")
+
+def firewall(ip, operation, until):
+    binary = "ip6tables" if ":" in ip else "iptables"
+    expiry = datetime.datetime.fromtimestamp(until, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    rule = [binary, "-w", "3", operation, "INPUT", "-s", ip, "-p", "tcp",
+            "-m", "multiport", "--dports", "80,443", "-m", "time", "--datestop", expiry,
+            "-m", "comment", "--comment", "one-click-web-guard", "-j", "DROP"]
+    try:
+        return subprocess.run(rule, timeout=6).returncode == 0
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"Web guard could not update {binary}: {exc}", file=sys.stderr)
+        return False
+
+def observe(event):
+    (ip, domain, kind), uri = event
+    if ip in active:
+        return
+    key = ip, domain, kind
+    now = int(time.time())
+    prior, start = counts.pop(key, (0, now))
+    if now - start >= 3600:
+        prior, start = 0, now
+    threshold, duration, reason = limits[kind]
+    if prior + 1 < threshold:
+        counts[key] = prior + 1, start
+        if len(counts) > 4096:
+            counts.popitem(last=False)
+    elif firewall(ip, "-I", now + duration):
+        active[ip] = now + duration, domain
+        record(ip, domain, uri, "DROP", reason, duration)
+    else:
+        record(ip, domain, uri, "FAILED", reason, duration)
+
+if stats.is_file():
+    with stats.open(errors="replace") as stream:
+        for line in stream:
+            fields = line.split()
+            if len(fields) != 5:
+                continue
+            count, ip, domain, kind, ts = fields
+            if kind == "active" and count == "0" and site.fullmatch(domain) and re.fullmatch("[0-9]{1,11}", ts):
+                try:
+                    addr = ipaddress.ip_address(ip)
+                except ValueError:
+                    continue
+                if str(addr) == ip and 0 < int(ts) <= time.time() + 86400:
+                    active[ip] = int(ts), domain
+                continue
+            if not (kind in limits and site.fullmatch(domain) and client(ip) == ip and
+                    re.fullmatch("[1-9]", count) and re.fullmatch("[0-9]{1,11}", ts) and
+                    0 <= time.time() - int(ts) < 3600 and int(count) < limits[kind][0]):
+                continue
+            counts[ip, domain, kind] = int(count), int(ts)
+            if len(counts) > 4096:
+                counts.popitem(last=False)
+persist()
+def discover():
+    paths = set()
+    for folder in ([log_root / requested] if requested else log_root.glob("*")):
+        if not site.fullmatch(folder.name) or ".." in folder.name or folder.is_symlink():
+            continue
+        for server in ("nginx", "apache", "apache2", "httpd"):
+            base = folder / server
+            if base.is_symlink():
+                continue
+            for filename in ("access.log", "error.log"):
+                path = base / filename
+                try:
+                    meta = path.lstat()
+                    if not stat.S_ISREG(meta.st_mode):
+                        continue
+                    paths.add(path)
+                    if path in files:
+                        old = os.fstat(files[path].fileno())
+                        if (old.st_dev, old.st_ino) == (meta.st_dev, meta.st_ino):
+                            if meta.st_size < files[path].tell():
+                                files[path].seek(0)
+                            continue
+                        files.pop(path).close()
+                    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+                    stream = os.fdopen(fd, "rb")
+                    if not started:
+                        stream.seek(0, os.SEEK_END)
+                    files[path] = stream
+                    print(f"Web guard following {path}", flush=True)
+                except OSError:
+                    continue
+    for path in files.keys() - paths:
+        files.pop(path).close()
+
+started = False
+next_scan = 0
+while True:
+    now = time.monotonic()
+    dirty = False
+    if now >= next_scan:
+        discover()
+        started = True
+        next_scan = now + 1
+        for ip, (until, domain) in list(active.items()):
+            if time.time() >= until or not client(ip):
+                if firewall(ip, "-D", until):
+                    record(ip, domain, "-", "UNBLOCKED", "Timeout" if time.time() >= until else "Whitelisted", 0)
+                active.pop(ip)
+                dirty = True
+    for path, stream in files.items():
+        for _ in range(1000):
+            position = stream.tell()
+            line = stream.readline(65536)
+            if not line:
+                break
+            if not line.endswith(b"\n"):
+                if len(line) < 65536:
+                    stream.seek(position)
+                break
+            event = parse(line.decode("utf-8", "replace"), path)
+            if event:
+                observe(event)
+                dirty = True
+    if dirty:
+        persist()
+    time.sleep(0.25)
+PYTHON
 }
 submit_sitemap() {
   sitemap="$1"
@@ -6502,15 +6851,21 @@ EOF
 EOF
   fi
 }
-if [[ ! -f /etc/systemd/system/one-click-guard.service ]]; then
-  cat << EOF > /etc/systemd/system/one-click-guard.service
+web_guard_init() {
+  local unit=/etc/systemd/system/one-click-guard.service refresh=0
+  mkdir -p "$guard_dir" || return 1
+  [[ ! -L "$unit" ]] || return 1
+  if [[ ! -f "$unit" ]]; then
+    refresh=1
+    cat << EOF > "$unit" || return 1
 [Unit]
 Description=One-Click Abuse Monitor
-After=network.target nls.target
+After=network.target
 
 [Service]
 Type=simple
-ExecStart=/var/cache/one-click/wordpress.sh --monitor
+Environment=TERM=dumb
+ExecStart=/bin/bash /var/cache/one-click/wordpress.sh --monitor
 Restart=always
 RestartSec=5
 SyslogIdentifier=one-click--guard
@@ -6518,19 +6873,22 @@ SyslogIdentifier=one-click--guard
 [Install]
 WantedBy=multi-user.target
 EOF
-fi
-if [[ "$1" == "--monitor" ]]; then
-  detect_env "$1"
-  monitor_web_logs "$2"
-  exit 0
-fi
-if command -v httpd &> /dev/null || command -v apache2 &> /dev/null || command -v nginx &> /dev/null; then
-  if ! systemctl is-active one-click-guard.service &> /dev/null; then
-    systemctl daemon-reload
-    systemctl is-enabled --quiet "one-click-guard.service" || systemctl enable "one-click-guard.service"
-    systemctl is-active --quiet "one-click-guard.service" || systemctl start "one-click-guard.service"
+  elif grep -Fxq 'After=network.target nls.target' "$unit" &&
+       grep -Fxq 'ExecStart=/bin/bash /var/cache/one-click/wordpress.sh --monitor' "$unit" &&
+       ! grep -q '^Environment=TERM=' "$unit"; then
+    sed -i -e 's/^After=network.target nls.target$/After=network.target/' -e '/^\[Service\]$/a Environment=TERM=dumb' "$unit" || return 1
+    refresh=1
   fi
-fi
+  if command -v httpd >/dev/null || command -v apache2 >/dev/null || command -v nginx >/dev/null; then
+    if (( refresh )); then systemctl daemon-reload || return 1; fi
+    systemctl is-enabled --quiet one-click-guard.service || systemctl enable one-click-guard.service || return 1
+    if ! systemctl is-active --quiet one-click-guard.service; then
+      systemctl start one-click-guard.service || return 1
+    elif (( refresh )); then
+      systemctl restart one-click-guard.service || return 1
+    fi
+  fi
+}
 view_security() {
   local filter_domain="$1"
   local history="${monitor_history_file}"
@@ -6563,7 +6921,6 @@ view_security() {
 remote_backup() {
   local domain="$1"
   local type="$2"
-  local latest timestamp
   info "Creating a validated local backup before remote replication."
   resolve_profile "$domain" || return 1
   [[ "$remote_enabled" == "true" ]] || {
@@ -6575,36 +6932,19 @@ remote_backup() {
       wp_backup "$domain" || return 1
       ;;
     static|sites)
-      static_backup "$domain" || return 1
+      static_backup "$domain" "" remote || return 1
       ;;
     *)
       error "Remote profile backup currently supports WordPress and static sites only."
       return 1
       ;;
   esac
-  latest="${last_backup_path:-}"
-  [[ -n "$latest" && -d "$latest" ]] || {
-    error "The local backup did not expose a valid backup path."
-    return 1
-  }
-  timestamp="$(basename "$latest")"
-  if [[ "$(awk -v p="[$profile]" '
-      $0==p {f=1;next}
-      /^\[/ {f=0}
-      f && /^LAST_REMOTE_SYNC=/{sub(/^LAST_REMOTE_SYNC=/,"");print;exit}
-    ' "$profiles_file")" != "$timestamp" ]]; then
-    mirror_backup "$domain" "$latest" "$timestamp" || return 1
-  fi
   success "Remote backup completed"
 }
 remote_backup_scheduler() {
   local domain="${1:-}"
   local backup_type="${2:-}"
-  local cron_name safe_domain
-  [[ -n "$domain" ]] || {
-    error "No domain specified"
-    return 1
-  }
+  site_job_domain "$domain" || return 1
   if [[ -z "$backup_type" ]]; then
     resolve_type "$domain" || return 1
     case "$type" in
@@ -6616,12 +6956,14 @@ remote_backup_scheduler() {
         ;;
     esac
   fi
-  safe_domain="${domain//[^A-Za-z0-9_.-]/_}"
-  cron_name="/etc/cron.d/one-click-remote-backup-${safe_domain}"
-  cat > "$cron_name" <<EOF
+  case "$backup_type" in
+    wordpress|static) ;;
+    sites) backup_type=static ;;
+    *) error "Unsupported remote site type."; return 1 ;;
+  esac
+  write_site_cron "one-click-remote-backup-${domain//./_}" <<EOF || return 1
 0 4 * * * root bash /var/cache/one-click/wordpress.sh -remoteback '$domain' '$backup_type'
 EOF
-  chmod 0644 "$cron_name"
   success "Daily remote backup scheduled for $domain"
 }
 remote_restore() {
@@ -6773,6 +7115,19 @@ local_list() {
     esac
   done
 }
+map_site_profile() (
+  local domain="$1" selected="$2" tmp lock_fd
+  site_job_domain "$domain" || return 1
+  exec {lock_fd}<"${map_file%/*}" || return 1
+  flock -x "$lock_fd" || return 1
+  validate_profile_integrity "$selected" || return 1
+  tmp=$(mktemp "${map_file}.XXXXXXXX") || return 1
+  trap 'rm -f -- "$tmp"' EXIT
+  awk -F= -v d="$domain" '$1!=d' "$map_file" > "$tmp" || return 1
+  printf '%s=%s\n' "$domain" "$selected" >> "$tmp" || return 1
+  mv -Tf -- "$tmp" "$map_file" || return 1
+  printf '%s\n' "$selected" > "$current_profile_file"
+)
 profile_switch() {
   local profiles choice selected
   mapfile -t profiles < <(awk '/^\[.*\]/{gsub(/\[|\]/,""); print $0}' "$profiles_file")
@@ -6792,27 +7147,25 @@ profile_switch() {
   echo -e "\e[34m╚════╩══════════════════════╝\e[0m"
   while true; do
     read -rp "${cyan}[USER]${blue} Select profile ID for $domain: " choice
-    if [[ "$choice" -eq 0 ]]; then
-      return
+    if [[ "$choice" == 0 ]]; then
+      return 0
     fi
     if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#profiles[@]} )); then
       selected="${profiles[$((choice-1))]}"
-      echo "$selected" > "$current_profile_file"
       break
     else
       error "Invalid selection, try again."
     fi
   done
-  grep -v "^$domain=" "$map_file" > /tmp/map.tmp || true
-  echo "$domain=$selected" >> /tmp/map.tmp
-  mv /tmp/map.tmp "$map_file"
+  map_site_profile "$domain" "$selected" || return 1
   success "$domain now uses profile '$selected'"
 }
 get_current_profile() {
   type="${wpstatic:-}"
   domain="$1"
   resolve_type "$domain"
-  last_backup=$((ls -1 /etc/one-click/${type}/backups/${domain:-}/ 2> /dev/null | head -1) || true)
+  last_backup=$(find "/etc/one-click/$type/backups/$domain" -mindepth 1 -maxdepth 1 -type d \
+    -name '????????-??????' -printf '%f\n' 2>/dev/null | sort | tail -1 || true)
   lb_ts=$(echo "$last_backup" | sed -E 's/(.{4})(..)(..).(..)(..).*/\3-\2-\1 \4:\5/')
   disk_usage=$(awk '{print $1}' <(du -s -h /etc/one-click/${type}/${domain:-}/ 2> /dev/null))
   monitor_info=$(get_monitor_stats "$domain")
@@ -6834,6 +7187,51 @@ get_current_profile() {
 }
 
 
+site_profile_init() {
+  case "$1" in
+    wordpress) config_dir="/etc/one-click/wordpress/config" ;;
+    static|sites) config_dir="/etc/one-click/sites/config" ;;
+    *) return 1 ;;
+  esac
+  profiles_file="$config_dir/remotes.conf"
+  map_file="$config_dir/domain_map.conf"
+  current_profile_file="$config_dir/current_profile"
+  mkdir -p "$config_dir" || return 1
+  [[ ! -L $profiles_file && ! -L $map_file ]] || return 1
+  (
+    umask 077
+    local lock_fd
+    exec {lock_fd}<"$config_dir" || return 1
+    flock -x "$lock_fd" || return 1
+    touch "$profiles_file" "$map_file" || return 1
+    ensure_local_profile
+  )
+}
+validate_profile_integrity() {
+  local name="${1:-}"
+  [[ $name =~ ^[A-Za-z0-9_-][A-Za-z0-9_.-]*$ && -f ${profiles_file:-} && ! -L $profiles_file ]] || {
+    error "Invalid site profile name or file."
+    return 1
+  }
+  awk -v heading="[$name]" '
+    /^\[/ { active=($0==heading); if(active) sections++; next }
+    active && /^[A-Z_]+=/ {
+      i=index($0,"="); key=substr($0,1,i-1)
+      if(key in values) bad=1
+      values[key]=substr($0,i+1)
+    }
+    END {
+      if(sections!=1 || bad) exit 1
+      if(values["TYPE"]=="local" && values["REMOTE_ENABLED"]=="false") exit 0
+      if(heading=="[local-default]") exit 1
+      if(values["TYPE"]=="remote" && values["REMOTE_ENABLED"]=="true" &&
+         values["HOST"] ~ /^[A-Za-z0-9][A-Za-z0-9.:-]*$/ &&
+         values["USER"] ~ /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/ &&
+         values["BASE_PATH"] ~ /^\/[A-Za-z0-9_./ -]*$/) exit 0
+      exit 1
+    }
+  ' "$profiles_file" || { error "Invalid or missing site profile: $name"; return 1; }
+}
 profile_delete() {
   local profiles choice selected tmpfile current_profile
   mapfile -t profiles < <(
@@ -6866,14 +7264,14 @@ profile_delete() {
     fi
     error "Invalid selection"
   done
-  validate_profile_integrity "$selected"
+  validate_profile_integrity "$selected" || return 1
 
   if [[ "$selected" == "local-default" ]]; then
     error "Cannot delete protected profile"
     return 1
   fi
 
-  if grep -qE "^[^=]+=${selected}$" "$map_file" 2>/dev/null; then
+  if awk -F= -v profile="$selected" '$2==profile {used=1} END {exit !used}' "$map_file"; then
     error "Profile '$selected' is still assigned to one or more domains"
     return 1
   fi
@@ -6934,13 +7332,13 @@ remote_profile_test() {
   fi
 }
 profile_add() {
-  local profile type host user base_path sshpass e_pass remote_enabled
-  read -rp "${cyan}[USER]${blue} Profile name: ${reset}" profile
-  [[ -z "$profile" ]] && {
+  local profile="${1:-}" type host user base_path sshpass e_pass remote_enabled
+  [[ -n $profile ]] || read -rp "${cyan}[USER]${blue} Profile name: ${reset}" profile || return 1
+  [[ "$profile" =~ ^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$ ]] || {
     error "Invalid profile name"
     return 1
   }
-  if grep -q "^\[$profile\]" "$profiles_file" 2>/dev/null; then
+  if grep -Fqx "[$profile]" "$profiles_file" 2>/dev/null; then
     error "Profile already exists"
     return 1
   fi
@@ -6963,9 +7361,10 @@ profile_add() {
       base_path="${base_path:-/backups}"
       read -rsp "${cyan}[USER]${blue} Password (leave empty for SSH key): ${reset}" sshpass
       echo
-      [[ -n "$sshpass" ]] && \
-        e_pass=$(encrypt_password "$sshpass") || \
-        e_pass=""
+      if [[ -n $sshpass ]]; then
+        e_pass=$(encrypt_password "$sshpass") || return 1
+        e_pass=${e_pass//$'\n'/}
+      fi
       ;;
     local)
       remote_enabled=false
@@ -7016,17 +7415,14 @@ profile_assign() {
     read -rp "${cyan}[USER]${blue} Please enter domain: " domain
   fi
   read -rp "${cyan}[USER]${blue} Please create a profile name: " profile
-  echo "$domain=$profile" > /tmp/map.tmp
-  echo "$profile" > "$current_profile_file"
-  grep -v "^$domain=" "$map_file" 2>/dev/null >> /tmp/map.tmp || true
-  mv -f /tmp/map.tmp "$map_file"
-  profile_add
+  profile_add "$profile" || return 1
+  map_site_profile "$domain" "$profile" || return 1
   success "$profile has been created" "$domain → $profile"
   return 0
 }
 load_profile() {
   local profile="$1"
-  local profile_pass_enc=""
+  local profile_pass_enc="" base=/etc/one-click
   profile_type=""
   profile_host=""
   profile_user=""
@@ -7034,7 +7430,10 @@ load_profile() {
   profile_pass=""
   remote_enabled=false
   validate_profile_integrity "$profile" || return 1
-  while IFS='=' read -r key value; do
+  local line key value
+  while IFS= read -r line; do
+    key=${line%%=*}
+    value=${line#*=}
     case "$key" in
       TYPE) profile_type="$value" ;;
       REMOTE_ENABLED) remote_enabled="$value" ;;
@@ -7052,13 +7451,13 @@ load_profile() {
   )
   [[ -n "$profile_type" ]] || {
     error "Profile not found"
-    return 0
+    return 1
   }
   if [[ "$profile_type" == "local" && -z "$profile_base" ]]; then
     profile_base="/backups"
   fi
   if [[ -n "$profile_pass_enc" ]]; then
-    profile_pass="$(decrypt_password "$profile_pass_enc")" || {
+    profile_pass="$(decrypt_password "$(fold -w 64 <<< "$profile_pass_enc")")" || {
       error "Failed to decrypt password for profile '$profile'."
       return 1
     }
@@ -7071,39 +7470,38 @@ mirror_backup() {
   local timestamp="$3"
   [[ "$remote_enabled" != "true" ]] && return 0
   info "Replicating backup to remote profile."
-  run_ssh "mkdir -p '$profile_base/$domain/$timestamp'"
+  run_ssh "mkdir -p '$profile_base/$domain/$timestamp'" || return 1
   run_rsync \
     "$backup_path/" \
-    "${profile_user}@${profile_host}:${profile_base}/${domain}/${timestamp}/"
+    "${profile_user}@${profile_host}:${profile_base}/${domain}/${timestamp}/" || return 1
 
-  update_profile_field "$profile" "LAST_REMOTE_SYNC" "$timestamp"
+  update_profile_field "$profile" "LAST_REMOTE_SYNC" "$timestamp" || return 1
   update_profile_field "$profile" "LAST_SYNC_STATUS" "success"
 }
-update_profile_field() {
-  local profile="$1"
-  local field="$2"
-  local value="$3"
-  awk -v p="[$profile]" \
-      -v f="$field" \
-      -v v="$value" '
-    $0==p {in_section=1}
-    /^\[/ && $0!=p {in_section=0}
-    in_section && $0 ~ "^"f"=" {
-      print f"="v
-      updated=1
-      next
+update_profile_field() (
+  local profile="$1" field="$2" value="$3" tmp lock_fd
+  exec {lock_fd}<"${profiles_file%/*}" || return 1
+  flock -x "$lock_fd" || return 1
+  tmp=$(mktemp "${profiles_file}.XXXXXXXX") || return 1
+  trap 'rm -f -- "$tmp"' EXIT
+  awk -v p="[$profile]" -v f="$field" -v v="$value" '
+    /^\[/ {
+      if (active && !updated) print f"="v
+      active=($0==p)
+      if (active) found=1
     }
+    active && index($0,f"=")==1 {print f"="v; updated=1; next}
     {print}
     END {
-      if (in_section && !updated)
-        print f"="v
+      if (!found) exit 1
+      if (active && !updated) print f"="v
     }
-  ' "$profiles_file" > /tmp/profiles.tmp
-  mv /tmp/profiles.tmp "$profiles_file"
-}
+  ' "$profiles_file" > "$tmp" || return 1
+  mv -Tf -- "$tmp" "$profiles_file"
+)
 resolve_profile() {
   local domain="$1"
-  profile=$((grep "^$domain=" "$map_file" 2>/dev/null | cut -d'=' -f2) || true)
+  profile=$(awk -F= -v d="$domain" '$1==d {print $2; exit}' "$map_file") || return 1
   if [[ -z "$profile" ]]; then
     warn "No profile assigned to $domain. Using default"
     info "Please assign a profile to $domain"
@@ -7117,13 +7515,11 @@ assign_profile_to_domain() {
   echo "Available profiles:"
   profile_list
   read -rp "${cyan}[USER]${blue} Select profile: " profile
-  grep -v "^$domain=" "$map_file" 2>/dev/null > /tmp/map.tmp || true
-  echo "$domain=$profile" >> /tmp/map.tmp
-  mv -f /tmp/map.tmp "$map_file"
+  map_site_profile "$domain" "$profile" || return 1
   success "$domain → $profile"
 }
 ensure_local_profile() {
-  if ! grep -q "^\[local-default\]" "$profiles_file" 2>/dev/null; then
+  if ! grep -Fqx "[local-default]" "$profiles_file" 2>/dev/null; then
     cat >> "$profiles_file" <<EOF
 [local-default]
 TYPE=local
@@ -7399,9 +7795,9 @@ dns_api_request() {
   auth="$(dns_provider_auth_header "$provider")"
   [[ "$api" == "local" ]] && return 0
   if [[ -n "$data" ]]; then
-    curl -s -X "$method" "${api}${endpoint}" -H "$auth" -H "Content-Type: application/json" --data "$data"
+    curl -fsS -X "$method" "${api}${endpoint}" -H "$auth" -H "Content-Type: application/json" --data "$data"
   else
-    curl -s -X "$method" "${api}${endpoint}" -H "$auth"
+    curl -fsS -X "$method" "${api}${endpoint}" -H "$auth"
   fi
 }
 dns_init() {
@@ -7435,7 +7831,7 @@ dns_init() {
       error "Invalid IPv4 address. Please try again (e.g., 192.168.1.100)."
     done
     printf "${cyan}${ul}Providers${ul_reset}${lime}\n"
-    printf '%s\n' $((dns_provider_supported | tr '\n' ' ') || true)
+    dns_provider_supported || true
     while true; do
       read -rp "${cyan}[USER]${reset} Enter Provider: " provider
       if dns_provider_supported | grep -qFx "$provider"; then
@@ -7451,6 +7847,11 @@ dns_init() {
     local ip="$2"
     local provider="$3"
   fi
+  site_job_domain "$domain" || return 1
+  case "$provider" in
+    bind|cloudflare|digitalocean|vultr) ;;
+    *) error "Zone creation is unavailable for $provider."; return 1 ;;
+  esac
   dns_verify_dependencies || return 1
   if [[ "$provider" == "bind" ]]; then
     dns_ensure_bind_installed || return 1
@@ -7459,55 +7860,80 @@ dns_init() {
     warn "Provider '$provider' configuration file missing."
     dns_provider_add "$provider" || return 1
   fi
-  mkdir -p "$(dns_domain_path "$domain")"
-  cat > "$(dns_domain_meta "$domain")" <<EOF
+  mkdir -p "$(dns_domain_path "$domain")" || return 1
+  dns_create_zone "$provider" "$domain" "$ip" || return 1
+  cat > "$(dns_domain_meta "$domain")" <<EOF || return 1
 DOMAIN=${domain}
 PROVIDER=${provider}
 CREATED=$(date +%s)
 EOF
-  dns_create_zone "$provider" "$domain" || return 1
-  dns_add_record_backend "$domain" "A" "@" "$ip"
-  dns_add_record_backend "$domain" "CNAME" "www" "$domain"
+  dns_add_record_backend "$domain" "A" "@" "$ip" || return 1
+  local target="$domain"
+  [[ "$provider" != bind ]] || target="$domain."
+  dns_add_record_backend "$domain" "CNAME" "www" "$target" || return 1
   success "Initialization complete for $domain via $provider"
 }
-dns_bind_create_zone() {
-  local domain="$1"
-  local zone_file
+dns_bind_reload() {
+  if command -v systemctl >/dev/null; then
+    systemctl reload bind9 >/dev/null 2>&1 || systemctl reload named >/dev/null 2>&1 || return 1
+  fi
+}
+dns_bind_create_zone() (
+  local domain="$1" address="${2:-${sys_ip:-}}" zone_file lock_fd work conf_file=/etc/bind/named.conf.local
+  site_job_domain "$domain" || return 1
+  [[ -z "$address" || "$address" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
   zone_file="$(dns_bind_zone_file "$domain")"
-  mkdir -p "$(dirname "$zone_file")"
-  cat > "$zone_file" <<EOF
+  mkdir -p "${zone_file%/*}" || return 1
+  exec {lock_fd}<"${zone_file%/*}" || return 1
+  flock -x "$lock_fd" || return 1
+  if [[ -e "$zone_file" || -L "$zone_file" ]] || grep -Fqi "zone \"$domain\"" "$conf_file" 2>/dev/null; then
+    error "Zone $domain already exists. Existing records were left untouched."
+    return 1
+  fi
+  if [[ ! -f "$conf_file" || -L "$conf_file" ]]; then
+    error "Cannot identify a supported BIND configuration at $conf_file."
+    return 1
+  fi
+  work="$(mktemp -d "${zone_file%/*}/.zone.XXXXXXXX")" || return 1
+  trap 'rm -rf -- "$work"' EXIT
+  cat > "$work/candidate" <<EOF || return 1
 \$TTL 86400
 @   IN  SOA ns1.${domain}. admin.${domain}. (
         $(date +%Y%m%d01) ; Serial
-        3600       ; Refresh
-        1800       ; Retry
-        604800     ; Expire
-        86400 )    ; Minimum TTL
+        3600
+        1800
+        604800
+        86400 )
 
 @   IN  NS  ns1.${domain}.
 @   IN  NS  ns2.${domain}.
 EOF
-  local conf_file="/etc/bind/named.conf.local"
-  if [[ -f "$conf_file" ]] && ! grep -q "zone \"$domain\"" "$conf_file"; then
-    cat >> "$conf_file" <<EOF
-
-zone "$domain" {
-    type master;
-    file "$zone_file";
-};
-EOF
+  if [[ -n "$address" ]]; then
+    printf 'ns1 IN A %s\nns2 IN A %s\n' "$address" "$address" >> "$work/candidate" || return 1
   fi
-  command -v systemctl &>/dev/null && (sudo systemctl reload bind9 || sudo systemctl reload named) &>/dev/null
-}
+  if command -v named-checkzone >/dev/null; then
+    named-checkzone "$domain" "$work/candidate" >/dev/null || { error "BIND rejected the proposed zone for $domain. Check the records and nameserver addresses."; return 1; }
+  fi
+  cp -a -- "$conf_file" "$work/original" || return 1
+  chmod 0644 "$work/candidate" || return 1
+  ln -- "$work/candidate" "$zone_file" || return 1
+  if ! printf '\nzone "%s" {\n    type master;\n    file "%s";\n};\n' "$domain" "$zone_file" >> "$conf_file" || ! dns_bind_reload; then
+    cp -a -- "$work/original" "$conf_file" || return 1
+    rm -f -- "$zone_file"
+    dns_bind_reload || true
+    error "BIND zone activation failed."
+    return 1
+  fi
+)
 dns_create_zone() {
-  local provider="$1"
-  local domain="$2"
+  local provider="$1" domain="$2"
+  site_job_domain "$domain" || return 1
   case "$provider" in
-    bind)         dns_bind_create_zone "$domain"                                                           ;;
-    cloudflare)   dns_api_request "$provider" POST "/zones" "{\"name\":\"${domain}\",\"jump_start\":true}" ;;
-    digitalocean) dns_api_request "$provider" POST "/domains" "{\"name\":\"${domain}\"}"                   ;;
-    vultr)        dns_api_request "$provider" POST "/domains" "{\"domain\":\"${domain}\"}"                 ;;
-    *)            error "Zone generation not yet fully integrated for automated $provider setups."         ;;
+    bind) dns_bind_create_zone "$domain" "${3:-}" ;;
+    cloudflare) dns_api_request "$provider" POST "/zones" "{\"name\":\"${domain}\",\"jump_start\":true}" ;;
+    digitalocean) dns_api_request "$provider" POST "/domains" "{\"name\":\"${domain}\"}" ;;
+    vultr) dns_api_request "$provider" POST "/domains" "{\"domain\":\"${domain}\"}" ;;
+    *) error "Zone creation is unavailable for $provider."; return 1 ;;
   esac
 }
 dns_add_record() {
@@ -7541,7 +7967,7 @@ dns_add_record() {
     read -rp "${cyan}[USER]${blue} Record Host Name (e.g., @ or www or v=spf1): ${reset}" host
     read -rp "${cyan}[USER]${blue} Record Destination Target Value: ${reset}" value
   fi
-  dns_add_record_backend "$domain" "$type" "$host" "$value" "$prio" "$weight" "$port"
+  dns_add_record_backend "$domain" "$type" "$host" "$value" "$prio" "$weight" "$port" || return 1
   success "Successfully created entry target for ${type} record."
 }
 dns_ensure_bind_installed() {
@@ -7570,87 +7996,118 @@ dns_ensure_bind_installed() {
   fi
   success "BIND installed and initialized successfully."
 }
-dns_add_record_backend() {
-  local domain="$1" type="$2" host="$3" value="$4"
-  local prio="${5:-0}" weight="${6:-0}" port="${7:-0}"
-  local ttl=3600
-  source "$(dns_domain_meta "$domain")"
-  case "$PROVIDER" in
-    bind|powerdns|pdns|local)
-      local zone_file
-      zone_file="$(dns_bind_zone_file "$domain")"
-      [[ ! -f "$zone_file" ]] && { error "Zone file missing"; return 1; }
-      case "$type" in
-        A|AAAA|CNAME)
-          printf "%-20s IN %-6s %s\n" "$host" "$type" "$value" >> "$zone_file"
-          ;;
-        TXT)
-          printf "%-20s IN %-6s \"%s\"\n" "$host" "$type" "$value" >> "$zone_file"
-          ;;
-        MX)
-          printf "%-20s IN %-6s %d %s.\n" "$host" "$type" "$prio" "$value" >> "$zone_file"
-          ;;
-        SRV)
-          printf "%-20s IN %-6s %d %d %d %s.\n" "$host" "$type" "$prio" "$weight" "$port" "$value" >> "$zone_file"
-          ;;
-      esac
-      command -v systemctl &>/dev/null && sudo systemctl reload bind9 &>/dev/null
-      ;;
-    cloudflare)
-      local zone_id payload
-      zone_id="$(dns_cloudflare_get_zone_id "$domain")"
-      case "$type" in
-        A|AAAA|CNAME|TXT)
-          payload="{\"type\":\"${type}\",\"name\":\"${host}\",\"content\":\"${value}\",\"ttl\":${ttl}}"
-          ;;
-        MX)
-          payload="{\"type\":\"MX\",\"name\":\"${host}\",\"content\":\"${value}\",\"priority\":${prio},\"ttl\":${ttl}}"
-          ;;
-        SRV)
-          payload="{
-            \"type\": \"SRV\",
-            \"name\": \"${host}\",
-            \"ttl\": ${ttl},
-            \"data\": {
-              \"priority\": ${prio},
-              \"weight\": ${weight},
-              \"port\": ${port},
-              \"target\": \"${value}\"
-            }
-          }"
-          ;;
-      esac
-      dns_api_request "cloudflare" POST "/zones/${zone_id}/dns_records" "$payload"
-      ;;
-    digitalocean)
-      local payload
-      case "$type" in
-        A|AAAA|CNAME|TXT)
-          payload="{\"type\":\"${type}\",\"name\":\"${host}\",\"data\":\"${value}\",\"ttl\":${ttl}}"
-          ;;
-        MX)
-          payload="{\"type\":\"MX\",\"name\":\"${host}\",\"data\":\"${value}\",\"priority\":${prio},\"ttl\":${ttl}}"
-          ;;
-        SRV)
-          payload="{\"type\":\"SRV\",\"name\":\"${host}\",\"data\":\"${value}\",\"priority\":${prio},\"weight\":${weight},\"port\":${port},\"ttl\":${ttl}}"
-          ;;
-      esac
-      dns_api_request "digitalocean" POST "/domains/${domain}/records" "$payload"
-      ;;
-  esac
-}
-dns_bind_add_record() {
-  local domain="$1" host="$2" type="$3" value="$4"
-  local zone_file
+dns_bind_change_record() (
+  local domain="$1" action="$2" host="$3" type="${4^^}" value="${5:-}" prio="${6:-0}" weight="${7:-0}" port="${8:-0}"
+  local zone_file work lock_fd
+  site_job_domain "$domain" || return 1
   zone_file="$(dns_bind_zone_file "$domain")"
-  if [[ ! -f "$zone_file" ]]; then
-    error "Local BIND zone file doesn't exist for $domain"
+  [[ -f "$zone_file" && ! -L "$zone_file" ]] || { error "Zone file missing or unsafe."; return 1; }
+  exec {lock_fd}<"${zone_file%/*}" || return 1
+  flock -x "$lock_fd" || return 1
+  work="$(mktemp -d "${zone_file%/*}/.record.XXXXXXXX")" || return 1
+  trap 'rm -rf -- "$work"' EXIT
+  cp -a -- "$zone_file" "$work/original" && cp -a -- "$zone_file" "$work/candidate" || return 1
+  python3 - "$work/candidate" "$action" "$host" "$type" "$value" "$prio" "$weight" "$port" <<'PYTHON' || return 1
+from pathlib import Path
+import ipaddress
+import re
+import sys
+path, action, host, kind, value, priority, weight, port = sys.argv[1:]
+if not re.fullmatch(r"@|(?:\*\.)?[a-zA-Z0-9_.-]+|\*", host):
+    sys.exit("Invalid record name.")
+supported = {"A", "AAAA", "CNAME", "TXT", "MX", "SRV"}
+if kind not in supported and not (action == "delete" and not kind):
+    sys.exit("Unsupported record type.")
+text = Path(path).read_text()
+if action == "delete":
+    lines = []
+    for line in text.splitlines(keepends=True):
+        fields = line.split()
+        if len(fields) >= 4 and fields[0].lower() == host.lower() and fields[1].upper() == "IN":
+            if fields[2].upper() in supported and (not kind or fields[2].upper() == kind):
+                continue
+        lines.append(line)
+    result = "".join(lines)
+    if result == text:
+        sys.exit("No matching managed record.")
+elif action == "add":
+    if not value or any(ord(c) < 32 for c in value):
+        sys.exit("Missing or invalid record content.")
+    if kind in ("A", "AAAA"):
+        try:
+            ip = ipaddress.ip_address(value)
+        except ValueError:
+            sys.exit("Invalid IP address.")
+        if ip.version != (4 if kind == "A" else 6):
+            sys.exit("Incorrect address family.")
+    elif kind == "TXT":
+        value = '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    else:
+        if not re.fullmatch(r"@|[a-zA-Z0-9_.-]+", value):
+            sys.exit("Invalid record target.")
+        if kind == "CNAME" and "." in value:
+            value = value.rstrip(".") + "."
+        if kind in ("MX", "SRV"):
+            numbers = [priority] if kind == "MX" else [priority, weight, port]
+            if any(not n.isdecimal() or int(n) > 65535 for n in numbers):
+                sys.exit("Record parameters must be numbers up to 65535.")
+            value = " ".join(numbers) + " " + value.rstrip(".") + "."
+    result = text.rstrip("\n") + f"\n{host:<20} IN {kind:<6} {value}\n"
+else:
+    sys.exit("Invalid zone operation.")
+pattern = r"(?im)^([ \t]*)([0-9]+)([ \t]*;[ \t]*serial\b)"
+def bump(match):
+    return match[1] + str((int(match[2]) + 1) % 4294967296) + match[3]
+result, count = re.subn(pattern, bump, result)
+if count != 1:
+    sys.exit("Cannot identify a unique managed SOA serial. No changes made.")
+Path(path).write_text(result)
+PYTHON
+  if command -v named-checkzone >/dev/null; then
+    named-checkzone "$domain" "$work/candidate" >/dev/null || { error "BIND rejected the proposed zone for $domain. Check the records and nameserver addresses."; return 1; }
+  fi
+  mv -T -- "$work/candidate" "$zone_file" || return 1
+  if ! dns_bind_reload; then
+    mv -T -- "$work/original" "$zone_file" || return 1
+    dns_bind_reload || true
+    error "BIND reload failed. The previous zone was restored."
     return 1
   fi
-  printf "%-12s IN %-6s %s\n" "$host" "$type" "$value" >> "$zone_file"
+)
+dns_add_record_backend() {
+  local domain="$1" type="${2^^}" host="$3" value="$4"
+  local prio="${5:-0}" weight="${6:-0}" port="${7:-0}" PROVIDER="" zone_id payload endpoint
+  site_job_domain "$domain" || return 1
+  source "$(dns_domain_meta "$domain")" || return 1
+  case "$PROVIDER" in
+    bind|local) dns_bind_change_record "$domain" add "$host" "$type" "$value" "$prio" "$weight" "$port"; return $? ;;
+    cloudflare)
+      zone_id="$(dns_cloudflare_get_zone_id "$domain")" || return 1
+      [[ -n "$zone_id" && "$zone_id" != null ]] || return 1
+      endpoint="/zones/${zone_id}/dns_records"
+      ;;
+    digitalocean) endpoint="/domains/${domain}/records" ;;
+    *) error "Creating records is unavailable for $PROVIDER."; return 1 ;;
+  esac
+  case "$type" in A|AAAA|CNAME|TXT|MX|SRV) ;; *) return 1 ;; esac
+  payload=$(jq -cn --arg provider "$PROVIDER" --arg type "$type" --arg host "$host" --arg value "$value" \
+    --arg priority "$prio" --arg weight "$weight" --arg port "$port" '
+    def number: tonumber | if . >= 0 and . <= 65535 and floor == . then . else error("Invalid numeric field") end;
+    {type:$type,name:$host,ttl:3600} +
+    (if $type=="SRV" then
+      {priority:($priority|number),weight:($weight|number),port:($port|number)}
+      | if $provider=="cloudflare" then {data:(. + {target:$value})} else . + {data:$value} end
+    else
+      (if $provider=="cloudflare" then {content:$value} else {data:$value} end)
+      + (if $type=="MX" then {priority:($priority|number)} else {} end)
+    end)') || return 1
+  dns_api_request "$PROVIDER" POST "$endpoint" "$payload"
+}
+dns_bind_add_record() {
+  dns_bind_change_record "$1" add "$2" "$3" "$4"
 }
 dns_cloudflare_get_zone_id() {
-    dns_api_request cloudflare GET "/zones?name=$1" | jq -r '.result[0].id'
+  dns_api_request cloudflare GET "/zones?name=$1" | jq -er '.result[0].id // empty'
 }
 dns_list_records() {
   local domain="$1"
@@ -7792,32 +8249,22 @@ dns_delete_record() {
 }
 dns_delete_record_backend() {
   local domain="$1" record_id_or_host="$2" type="${3:-}"
-  local meta_file
+  local meta_file PROVIDER=""
+  site_job_domain "$domain" || return 1
   meta_file="$(dns_domain_meta "$domain")"
-  if [[ ! -f "$meta_file" ]]; then
-    error "Domain metadata missing for $domain."
-    return 1
-  fi
-  source "$meta_file"
+  [[ -f "$meta_file" ]] || { error "Domain metadata missing for $domain."; return 1; }
+  source "$meta_file" || return 1
   case "$PROVIDER" in
     cloudflare)
       local zone_id
-      zone_id="$(dns_cloudflare_get_zone_id "$domain")"
-      dns_api_request "cloudflare" DELETE "/zones/${zone_id}/dns_records/${record_id_or_host}"
+      zone_id="$(dns_cloudflare_get_zone_id "$domain")" || return 1
+      dns_api_request "cloudflare" DELETE "/zones/${zone_id}/dns_records/${record_id_or_host}" || return 1
       ;;
     digitalocean)
-      dns_api_request "digitalocean" DELETE "/domains/${domain}/records/${record_id_or_host}"
+      dns_api_request "digitalocean" DELETE "/domains/${domain}/records/${record_id_or_host}" || return 1
       ;;
-    bind|powerdns|pdns|local)
-      local zone_file
-      zone_file="$(dns_bind_zone_file "$domain")"
-      [[ ! -f "$zone_file" ]] && { error "Zone storage file missing."; return 1; }
-      if [[ -n "$type" ]]; then
-        sed -i "/^${record_id_or_host}[[:space:]]\+IN[[:space:]]\+${type}/d" "$zone_file"
-      else
-        sed -i "/^${record_id_or_host}[[:space:]]/d" "$zone_file"
-      fi
-      command -v systemctl &>/dev/null && (sudo systemctl reload bind9 || sudo systemctl reload named || sudo systemctl reload pdns) &>/dev/null
+    bind|local)
+      dns_bind_change_record "$domain" delete "$record_id_or_host" "$type" || return 1
       ;;
     *)
       error "Record deletion not supported for provider '$PROVIDER'."
@@ -7830,6 +8277,12 @@ dns_bind_zone_file() {
   echo "/etc/bind/zones/db.$1"
 }
 dns_menu() {
+  mkdir -p "$dns_provider_root" "$dns_domain_root" || return 1
+  if ! command -v dig >/dev/null; then
+    local package=bind-utils
+    [[ "$pkg_mgr" == apt* ]] && package=dnsutils
+    install_dep "dig" "command -v dig" "$package" "$pkg_mgr" true || return 1
+  fi
   if ! command -v select_fqdn &>/dev/null; then
     dns_init
   else
@@ -7864,26 +8317,193 @@ dns_menu() {
   done
 }
 
-install_nextcloud() {
+nextcloud_reinstall_finish() {
+  if (( ! nc_committed )); then
+    if [[ -d "$nc_work/previous" ]]; then
+      if [[ -e "$www" ]] && ! mv -T -- "$www" "$nc_work/rejected"; then
+        error "Could not move the failed installation aside. Preserve $nc_work and $safety."
+        return 1
+      fi
+      if ! mv -T -- "$nc_work/previous" "$www"; then
+        error "Could not restore the previous installation. Preserve $nc_work and $safety."
+        return 1
+      fi
+      if (( nc_repair_started )); then
+        if ! restore_nextcloud_backup "$safety" no-safety; then
+          error "Recovery incomplete. Keep the site in maintenance mode and review $safety and $nc_work."
+          "${occ[@]}" maintenance:mode --on >/dev/null 2>&1 || true
+          return 1
+        fi
+        nc_locked=0
+      fi
+      systemctl restart "php-fpm@$domain.service" || warn "Could not restart PHP-FPM after recovery."
+      warn "Restored the previous Nextcloud installation."
+    fi
+    if (( nc_locked )); then
+      "${occ[@]}" maintenance:mode --off >/dev/null || warn "Review maintenance mode for $domain."
+    fi
+  fi
+  rm -rf -- "$nc_work"
+}
+nextcloud_reinstall() (
+  local domain="$1" type="" status version release sha expected path name app answer
+  local root="/etc/one-click/nextcloud/$1" lock_fd nc_work="" candidate safety=""
+  local www="$root/www" ini="/etc/one-click/php/$domain/php.ini"
+  local SITE_USER="" SITE_GROUP="" SITE_DIR="" DB_NAME="" DB_USER="" WEBSERVER=""
+  local nc_locked=0 nc_repair_started=0 nc_committed=0
+  site_job_domain "$domain" || return 1
+  if ! resolve_type "$domain" || [[ $type != nextcloud || ! -d $root || -L $root || -L /etc/one-click/nextcloud ]]; then
+    error "A unique managed Nextcloud instance is required."
+    return 1
+  fi
+  exec {lock_fd}<"$root" || return 1
+  flock -n -x "$lock_fd" || { error "Another Nextcloud operation is in progress."; return 1; }
+  for path in "$www" "$www/config" "$www/apps" "$root/data"; do
+    [[ -d "$path" && ! -L "$path" ]] || { error "Missing or unsafe site directory $path. No changes made."; return 1; }
+  done
+  for path in "$root/meta.conf" "$www/occ" "$www/config/config.php" "$www/version.php" "$ini"; do
+    [[ -s "$path" && -f "$path" && ! -L "$path" ]] || { error "Missing or unsafe file $path. No changes made."; return 1; }
+  done
+  if [[ -L "$root/backups" || -e "$www/data" || -L "$www/data" || ( ! -f "$root/data/.ocdata" && ! -f "$root/data/.ncdata" ) ]]; then
+    error "Unrecognized data or backup layout. Existing files were left untouched."
+    return 1
+  fi
+  read_site_metadata "$root/meta.conf" || return 1
+  if [[ "$SITE_DIR" != "$www" || ! "$DB_NAME" =~ ^[A-Za-z0-9_.:-]+$ || ! "$DB_USER" =~ ^[A-Za-z0-9_]+$ ||
+        ! "$WEBSERVER" =~ ^(apache|apache2|httpd|nginx)$ || ! "$SITE_USER" =~ ^[a-zA-Z0-9_-]+$ ||
+        ! "$SITE_GROUP" =~ ^[a-zA-Z0-9_-]+$ ]] || ! id "$SITE_USER" >/dev/null || ! getent group "$SITE_GROUP" >/dev/null; then
+    error "Nextcloud metadata does not identify a valid managed site."
+    return 1
+  fi
+  local -a occ=(site_php_exec_as "$domain" "$SITE_USER" -c "$ini" "$www/occ")
+  status=$("${occ[@]}" status --output=json) || return 1
+  version=$(jq -er 'select(.installed == true and .maintenance == false and .needsDbUpgrade != true) | .versionstring' <<<"$status") || return 1
+  if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ||
+        "$("${occ[@]}" config:system:get dbname)" != "$DB_NAME" ||
+        "$("${occ[@]}" config:system:get dbuser)" != "$DB_USER" ||
+        "$("${occ[@]}" config:system:get datadirectory)" != "$root/data" ]]; then
+    error "Nextcloud version, database or data directory does not match this installation."
+    return 1
+  fi
+  warn "Reinstall Nextcloud $version on $domain from a verified release. This will temporarily enable maintenance mode and replace core files. Data, configuration, custom apps and themes will be retained."
+  read -rp "Type REINSTALL $domain to continue: " answer || return 1
+  [[ "$answer" == "REINSTALL $domain" ]] || { info "Reinstall cancelled."; return 0; }
+  nc_work="$(mktemp -d "$root/.reinstall.XXXXXXXX")" || return 1
+  trap 'nextcloud_reinstall_finish' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  backup_nextcloud_instance keep-maintenance || return 1
+  safety="$last_nextcloud_backup_path"
+  nc_locked=1
+  info "Pre-reinstall backup is at $safety"
+  release="nextcloud-$version.tar.bz2"
+  local url="https://download.nextcloud.com/server/releases/$release"
+  curl -fL --retry 3 "$url" -o "$nc_work/$release" || return 1
+  curl -fL --retry 3 "$url.sha256" -o "$nc_work/$release.sha256" || return 1
+  expected="$(awk -v archive="$release" '$2 == archive || $2 == "*"archive || NF == 1 {print $1; exit}' "$nc_work/$release.sha256")"
+  if [[ ! "$expected" =~ ^[0-9A-Fa-f]{64}$ ]] || ! printf '%s  %s\n' "$expected" "$nc_work/$release" | sha256sum -c - >/dev/null; then
+    error "Nextcloud reinstall checksum failed. The existing installation is unchanged."
+    return 1
+  fi
+  tar --no-same-owner -xjf "$nc_work/$release" -C "$nc_work" || return 1
+  candidate="$nc_work/nextcloud"
+  for path in "$candidate" "$candidate/config" "$candidate/apps" "$candidate/occ" "$candidate/version.php"; do
+    [[ -e "$path" && ! -L "$path" ]] || { error "Incomplete Nextcloud release."; return 1; }
+  done
+  if ! grep -Eq "^[[:space:]]*\\\$OC_VersionString[[:space:]]*=[[:space:]]*['\"]${version//./\\.}['\"]" "$candidate/version.php"; then
+    error "The downloaded Nextcloud version does not match $version."
+    return 1
+  fi
+  chown -Rh "$SITE_USER:$SITE_GROUP" "$candidate" || return 1
+  for name in config custom_apps themes .user.ini .htaccess .well-known; do
+    [[ -e "$www/$name" || -L "$www/$name" ]] || continue
+    rm -rf -- "$candidate/$name" || return 1
+    cp -a -- "$www/$name" "$candidate/$name" || return 1
+  done
+  for app in "$www/apps/"*; do
+    [[ -e "$app" || -L "$app" ]] || continue
+    [[ ! -e "$candidate/apps/${app##*/}" ]] || continue
+    cp -a -- "$app" "$candidate/apps/" || return 1
+  done
+  mv -T -- "$www" "$nc_work/previous" || return 1
+  mv -T -- "$candidate" "$www" || return 1
+  nc_repair_started=1
+  "${occ[@]}" maintenance:repair || return 1
+  systemctl restart "php-fpm@$domain.service" || return 1
+  status=$("${occ[@]}" status --output=json) || return 1
+  jq -e --arg v "$version" '.installed == true and .versionstring == $v and .needsDbUpgrade != true' <<<"$status" >/dev/null || return 1
+  "${occ[@]}" maintenance:mode --off || return 1
+  nc_locked=0
+  nc_committed=1
+  success "Reinstalled Nextcloud $version for $domain. Recovery backup retained at $safety."
+)
+nextcloud_rollback_install() {
+  local path
+  if [[ -n $nc_granted_user && -z $nc_created_db_user && -n $nc_created_db ]]; then
+    mysql -e "REVOKE ALL PRIVILEGES ON \`$nc_created_db\`.* FROM '$nc_granted_user'@'localhost';" || warn "Review the grant for $nc_created_db."
+  fi
+  if [[ -n $nc_created_db ]]; then
+    mysql -e "DROP DATABASE IF EXISTS \`$nc_created_db\`;" || warn "Could not remove $nc_created_db."
+  fi
+  if [[ -n $nc_created_db_user ]]; then
+    mysql -e "DROP USER IF EXISTS '$nc_created_db_user'@'localhost';" || warn "Could not remove the new database user."
+  fi
+  if (( nc_added_hosts )); then
+    python3 - "$domain" <<'PYTHON' || warn "Could not remove the new hosts entry."
+from pathlib import Path
+import sys
+hosts = Path("/etc/hosts")
+entry = f"127.0.0.1\t{sys.argv[1]}\t# One-Click Entry"
+with hosts.open("r+") as stream:
+    lines = [line for line in stream if line.rstrip("\n") != entry]
+    stream.seek(0)
+    stream.writelines(lines)
+    stream.truncate()
+PYTHON
+  fi
+  for path in "php-fpm@$domain.service" "redis-$domain.service"; do
+    if [[ -f /etc/systemd/system/$path ]]; then
+      systemctl disable --now "$path" >/dev/null 2>&1 || true
+    fi
+  done
+  for path in "${nc_new_paths[@]}"; do
+    rm -rf -- "$path" || warn "Could not remove $path."
+  done
+  if (( nc_vhost_started )); then
+    systemctl reload "$nc_web_service" >/dev/null 2>&1 || warn "Review the $nc_web_service configuration."
+  fi
+  if (( nc_added_user )); then userdel "$web_user" || warn "Could not remove the new site user."; fi
+  systemctl daemon-reload >/dev/null 2>&1 || true
+}
+install_nextcloud() (
+  local nc_created_db="" nc_created_db_user="" nc_granted_user="" nc_work="" nc_web_service=""
+  local nc_added_hosts=0 nc_added_user=0 nc_vhost_started=0
+  local domain nc_user nc_pass nc_db_user nc_db_pass pass_confirm nc_root nc_webroot nc_data
+  local nc_logs nc_logs_dir web_user webserver webserver_user path
+  local -a nc_new_paths=()
+
   start_screen nextcloud
-  local version="latest"
-  local provision_success=0
-  local php_ver="$(nextcloud_select_php_version)"
+  local provision_success=0 php_ver=""
   local site_php_cli=""
 
   while true; do
-    local br=0
-    read -rp "${cyan}[USER]${reset} Please provide the domain name you would like to use for this installation: " domain
-    if ! [[ "$domain" =~ ^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; then
-      echo "Invalid domain name"
-      br=1
-    fi
-    if [[ -n "$domain" && "$br" -ne 1 ]]; then
-      export domain
-      break
-    fi
-    echo "Domain cannot be empty!"
+    read -rp "${cyan}[USER]${reset} Please provide the domain name you would like to use for this installation: " domain || return 1
+    domain="${domain,,}"
+    [[ "$domain" =~ ^[a-z0-9.-]+\.[a-z]{2,}$ ]] && site_job_domain "$domain" && break
+    error "Invalid domain name."
   done
+  nc_root="/etc/one-click/nextcloud/$domain"
+  if [[ -e "$nc_root" || -L "$nc_root" ]]; then
+    nextcloud_reinstall "$domain"
+    return $?
+  fi
+  for path in "/etc/one-click/wordpress/$domain" "/etc/one-click/sites/$domain" "/etc/one-click/apps/nodejs/$domain"; do
+    if [[ -e "$path" || -L "$path" ]]; then
+      error "$domain already exists at $path. Use site administration to update or restore it. No changes were made."
+      return 1
+    fi
+  done
+  export domain
   while true; do
     read -rp "${cyan}[USER]${reset} Please provide a NextCloud User: " nc_user
     [[ -n "$nc_user" ]] && break
@@ -7955,24 +8575,12 @@ install_nextcloud() {
     read -rp "${cyan}[USER]${reset} Please provide the Admin Email: " email
     [[ -n "$email" ]] && break
   done
-  nc_root="/etc/one-click/nextcloud/$domain"
   nc_webroot="$nc_root/www"
   nc_data="$nc_root/data"
   nc_logs="/var/log/one-click/${domain}/nextcloud/nextcloud.log"
   nc_logs_dir=$(dirname "$nc_logs")
-  mkdir -p \
-    "$nc_webroot" \
-    "$nc_data" \
-    "$nc_root/backups" \
-    "$nc_root/config" \
-    "$nc_logs_dir"
-  chmod 750 "$nc_root"
-  touch "$nc_logs"
-  warn "Creating web owner"
-  web_user="${nc_user:4}_$(echo -n "$domain" | sha1sum | cut -c1-8)"
-  id "$web_user" &>/dev/null || useradd -r -m -s /usr/sbin/nologin "$web_user"
-  echo
-
+  web_user="ocnc_$(printf '%s' "$domain" | sha1sum | cut -c1-12)"
+  [[ "$nc_db_user" =~ ^[A-Za-z0-9_]+$ && "$nc_user" != *$'\r'* ]] || { error "Invalid username."; return 1; }
   while true; do
     read -rp "${cyan}[USER]${reset} Enable Redis/Valkey cache (y|n): " enable_redis
     if [[ "$enable_redis" =~ ^([Yy](es)?|[Nn](o)?)$ ]]; then
@@ -8008,14 +8616,6 @@ install_nextcloud() {
       echo "Invalid selection"
       ( sleep 0.5 && tmux kill-session -t "one-click" ) & exit 1 ;;
   esac
-  echo "SITE_USER=$web_user" >> "$nc_root/meta.conf"
-  echo "SITE_DIR=$nc_webroot" >> "$nc_root/meta.conf"
-  echo "SITE_GROUP=$webserver_user" >> "$nc_root/meta.conf"
-  echo "WEBSERVER=$webserver" >> "$nc_root/meta.conf"
-  echo "NC_USER=$nc_user" >> "$nc_root/meta.conf"
-  echo "DB_ENABLED=true" >> "$nc_root/meta.conf"
-  echo "DB_USER=$nc_db_user" >> "$nc_root/meta.conf"
-
   [[ "$enable_redis" =~ ^[Nn] ]] && redis=No || redis=Yes
   printf "${blue}%s${reset}\n" \
     "┌──────────────────────────────────────────────────────┐" \
@@ -8026,7 +8626,7 @@ install_nextcloud() {
     "Site User" "${yellow}${nc_user}${blue}" \
     "SSL Email" "${yellow}${email}${blue}" \
     "Database User" "${yellow}${nc_db_user}${blue}" \
-    "Database Password" "${yellow}$(sed -E ':a;s/([[:alnum:]]([[:alnum:]*]+)?)[][:alnum:]!"%£+=_&^@$.-[]/\1*/;ta' <<< "$nc_db_pass")${blue}" \
+    "Database Password" "********" \
     "Use Redis" "${yellow}${redis}${blue}" \
     "Webserver" "${yellow}${webserver}${blue}"
   printf '%s\n' "└──────────────────────────────────────────────────────┘${reset}"
@@ -8036,13 +8636,43 @@ install_nextcloud() {
   done
   proceed="${proceed,,}"
   echo
-  if [[ "$proceed" == "n" || "$proceed" == "no" ]]; then
+  if [[ "$proceed" != y && "$proceed" != yes ]]; then
     warn "Deployment cancelled"
-    exit 1
+    return 1
   fi
-  trap "cleanup_failed_provision  $provision_success nextcloud" EXIT INT TERM ERR
-  info "Installing $webserver"
-  install_webserver nextcloud "$domain" "$nc_webroot" "$enable_hsts" || return 1
+  nc_web_service="$webserver"
+  if [[ $webserver == apache ]]; then
+    if [[ $pkg_mgr == apt || $pkg_mgr == apt-get ]]; then nc_web_service=apache2; else nc_web_service=httpd; fi
+  fi
+  nc_new_paths=(
+    "/etc/one-click/php/$domain" "/run/one-click/$domain" "/var/lib/one-click/$domain"
+    "/etc/systemd/system/php-fpm@$domain.service" "/var/log/one-click/$domain"
+    "/etc/nginx/sites-available/$domain.conf" "/etc/nginx/sites-enabled/$domain.conf" "/etc/nginx/conf.d/$domain.conf"
+    /etc/apache2/sites-{available,enabled}/"$domain"{,-oneclick-ssl}.conf /etc/httpd/conf.d/"$domain"{,-oneclick-ssl}.conf
+    "$(db_password_file "$domain")" "$db_manager_dir/secrets/db-users/$domain"
+  )
+  if [[ "${enable_redis,,}" == y* ]]; then
+    nc_new_paths+=("/etc/systemd/system/redis-$domain.service" "/etc/one-click/redis/$domain.pass"
+      /etc/{redis,valkey}/one-click/"$domain.conf" /var/lib/{redis,valkey}/one-click/"$domain" "/run/one-click-redis-$domain")
+  fi
+  if id "$web_user" >/dev/null 2>&1; then error "The site account $web_user already exists."; return 1; fi
+  mkdir -p /etc/one-click/nextcloud || return 1
+  mkdir -m 0751 -- "$nc_root" || { error "The site directory is unavailable."; return 1; }
+  for path in "${nc_new_paths[@]}"; do
+    if [[ -e "$path" || -L "$path" ]]; then
+      rmdir -- "$nc_root" || true
+      error "Existing resource $path would conflict with installation. No existing resources were removed."
+      return 1
+    fi
+  done
+  nc_new_paths+=("$nc_root")
+  trap 'if (( ! provision_success )); then nextcloud_rollback_install; fi; if [[ -n $nc_work ]]; then rm -rf -- "$nc_work"; fi' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  web_dependency_bootstrap || return 1
+  php_ver="$(nextcloud_select_php_version)" || return 1
+  nc_work="$(mktemp -d /tmp/one-click-nextcloud-install.XXXXXXXX)" || return 1
+  cd "$nc_work" || return 1
   info "Installing Nextcloud"
   curl -fL --retry 3 -O https://download.nextcloud.com/server/releases/latest.tar.bz2 || return 1
   curl -fL --retry 3 -O https://download.nextcloud.com/server/releases/latest.tar.bz2.sha256 || return 1
@@ -8050,21 +8680,35 @@ install_nextcloud() {
     error "Nextcloud checksum failed"
     return 1
   }
-  if ! grep -q '^# One-Click Routing$' /etc/hosts 2>/dev/null; then
-    echo "# One-Click Routing" >> /etc/hosts
-  fi
-  if ! grep -Fq $'127.0.0.1\t'"$domain" /etc/hosts 2>/dev/null; then
-    sed -i.one-click_bak "/^# One-Click Routing$/a 127.0.0.1\t${domain}\t# One-Click Entry" /etc/hosts
-  fi
-  echo -e "HOSTS_ENTRY=\"127.0.0.1\t${domain}\"" >> "$nc_root/meta.conf"
   tar -xjf latest.tar.bz2 || return 1
+  [[ -f nextcloud/occ ]] || { error "Nextcloud archive is incomplete."; return 1; }
+  mkdir -p "$nc_webroot" "$nc_data" "$nc_root/config" "$nc_logs_dir" || return 1
+  install -d -m 0700 "$nc_root/backups" || return 1
+  touch "$nc_logs" || return 1
+  useradd -r -M -s /usr/sbin/nologin "$web_user" || return 1
+  nc_added_user=1
+  cat > "$nc_root/meta.conf" <<EOF || return 1
+SITE_USER=$web_user
+SITE_DIR=$nc_webroot
+SITE_GROUP=$webserver_user
+WEBSERVER=$webserver
+NC_USER=$nc_user
+DB_ENABLED=true
+DB_USER=$nc_db_user
+EOF
+  chmod 0600 "$nc_root/meta.conf" || return 1
+  info "Installing $webserver"
+  nc_vhost_started=1
+  install_webserver nextcloud "$domain" "$nc_webroot" "$enable_hsts" || return 1
+  if ! grep -Fq $'127.0.0.1\t'"$domain"$'\t' /etc/hosts 2>/dev/null; then
+    printf '127.0.0.1\t%s\t# One-Click Entry\n' "$domain" >>/etc/hosts || return 1
+    nc_added_hosts=1
+    printf 'HOSTS_ENTRY="127.0.0.1\t%s"\n' "$domain" >> "$nc_root/meta.conf" || return 1
+  fi
   rsync -a nextcloud/ "$nc_webroot/" || return 1
-  chmod o+x /etc/one-click
-  chmod o+x /etc/one-click/nextcloud
-  chmod o+x /etc/one-click/nextcloud/$domain
-  chown -R "$web_user:$webserver_user" "$nc_root"
-  rm -f latest*
-  rm -rf nextcloud/
+  chmod o+x /etc/one-click /etc/one-click/nextcloud "$nc_root" || return 1
+  chown -R "$web_user:$webserver_user" "$nc_webroot" "$nc_data" "$nc_root/config" || return 1
+  cd / || return 1
   info "Configuring PHP-FPM"
   create_isolated_php_runtime "$domain" "$php_ver" "$web_user" "$webserver" "nextcloud" || return 1
   site_php_cli="$(site_php_cli_bin "$domain")" || return 1
@@ -8139,7 +8783,8 @@ install_nextcloud() {
   one-click engine "allow $webserver" -y
   info "Configuring SSL"
   install_letsencrypt nextcloud
-  echo "* * * * * /var/cache/one-click/wordpress.sh --monitor-site $domain > /dev/null 2>&1" > "/etc/cron.d/one-click_wp-web-monitor_nc_$domain"
+  web_guard_init || warn "Could not activate the site guard."
+  site_monitor_scheduler "$domain" || warn "Could not schedule monitoring."
   info "Applying Nextcloud runtime settings."
   if grep -q '^apc.enable_cli[[:space:]]*=' "/etc/one-click/php/${domain}/php.ini"; then
     sed -i 's/^apc.enable_cli[[:space:]]*=.*/apc.enable_cli = 1/' "/etc/one-click/php/${domain}/php.ini"
@@ -8147,7 +8792,7 @@ install_nextcloud() {
     echo "apc.enable_cli = 1" >> "/etc/one-click/php/${domain}/php.ini"
   fi
   $PHP_EXEC "$nc_webroot/occ" config:system:set memcache.local --value="\\OC\\Memcache\\APCu" || warn "Could not set Nextcloud local cache."
-  $PHP_EXEC "$nc_webroot/occ" config:system:set overwrite.cli.url --value="https://$domain" || warn "Could not set overwrite.cli.url."
+  $PHP_EXEC "$nc_webroot/occ" config:system:set overwrite.cli.url --value="${site_scheme:-http}://$domain" || warn "Could not set overwrite.cli.url."
   $PHP_EXEC "$nc_webroot/occ" config:system:set overwriteprotocol --value="https" || warn "Could not set overwriteprotocol."
   $PHP_EXEC "$nc_webroot/occ" config:system:set maintenance_window_start --value="1" --type=integer || warn "Could not set the maintenance window."
   $PHP_EXEC "$nc_webroot/occ" config:system:set user_status.enabled --value="true" --type=boolean || warn "Could not enable user status."
@@ -8163,8 +8808,8 @@ install_nextcloud() {
   fi
   systemctl daemon-reload
   systemctl restart "php-fpm@${domain}.service"
-  harden_nextcloud
-  check_permissions "$domain"
+  harden_nextcloud || return 1
+  check_permissions "$domain" nextcloud || return 1
   case "$webserver" in
     nginx) systemctl reload nginx ;;
     apache|apache2)
@@ -8176,10 +8821,9 @@ install_nextcloud() {
       ;;
   esac
   provision_success=1
-  trap - EXIT INT TERM ERR
-  success " Suit has now been installed!"
-  info "Access the site from ${magenta}https://${domain}${reset}"
-}
+  success "Nextcloud has been installed."
+  info "Access the site from ${magenta}${site_scheme:-http}://${domain}${reset}"
+)
 toggle_maintenance() {
   local output state
   output=$(site_php_exec_as "$domain" "$web_user" "$nc_webroot/occ" maintenance:mode 2>&1)
@@ -8242,10 +8886,12 @@ backup_nextcloud_instance() {
     return 1
   }
   timestamp="$(date +%F-%H%M%S)"
-  backup_root="/etc/one-click/nextcloud/${domain}/backups/${timestamp}"
-  partial="${backup_root}.partial"
-  rm -rf "$partial"
-  mkdir -p "$partial/files" "$partial/data" "$partial/db"
+  local dest="/etc/one-click/nextcloud/${domain}/backups"
+  [[ ! -L "$dest" ]] || return 1
+  install -d -m 0700 -o root -g root "$dest" || return 1
+  partial="$(mktemp -d -- "$dest/$timestamp.XXXXXXXX.partial")" || return 1
+  backup_root="${partial%.partial}"
+  mkdir "$partial/files" "$partial/data" "$partial/db" || { rm -rf -- "$partial"; return 1; }
   info "Enabling maintenance mode."
   if ! site_php_exec_as "$domain" "$web_user" -c "/etc/one-click/php/${domain}/php.ini" \
     "$nc_webroot/occ" maintenance:mode --on >/dev/null; then
@@ -8282,15 +8928,23 @@ backup_nextcloud_instance() {
     rm -rf "$partial"
     return 1
   }
-  cp -a "$meta" "$partial/meta.conf"
-  if ! site_php_exec_as "$domain" "$web_user" -c "/etc/one-click/php/${domain}/php.ini" \
+  if ! cp -a "$meta" "$partial/meta.conf"; then
+    site_php_exec_as "$domain" "$web_user" -c "/etc/one-click/php/${domain}/php.ini" \
+      "$nc_webroot/occ" maintenance:mode --off >/dev/null 2>&1 || true
+    rm -rf -- "$partial"
+    return 1
+  fi
+  if [[ "${1:-}" != keep-maintenance ]] && ! site_php_exec_as "$domain" "$web_user" -c "/etc/one-click/php/${domain}/php.ini" \
     "$nc_webroot/occ" maintenance:mode --off >/dev/null; then
     error "Backup completed but maintenance mode could not be disabled."
     rm -rf "$partial"
     return 1
   fi
   maintenance_enabled=0
-  mv "$partial" "$backup_root"
+  if ! mv -T -- "$partial" "$backup_root"; then
+    site_php_exec_as "$domain" "$web_user" -c "/etc/one-click/php/${domain}/php.ini" "$nc_webroot/occ" maintenance:mode --off >/dev/null || true
+    return 1
+  fi
   last_nextcloud_backup_path="$backup_root"
   success "Nextcloud backup complete: $backup_root"
 }
@@ -8345,15 +8999,15 @@ restore_nextcloud_backup() {
   fi
   site_php_exec_as "$domain" "$web_user" -c "/etc/one-click/php/${domain}/php.ini" \
     "$nc_webroot/occ" maintenance:mode --on >/dev/null || return 1
-  rsync -a --delete "$backup/files/" "$nc_webroot/" || restore_failed=1
-  (( restore_failed == 0 )) && rsync -a --delete "$backup/data/" "$data/" || restore_failed=1
+  rsync -a --checksum --delete "$backup/files/" "$nc_webroot/" || restore_failed=1
+  (( restore_failed == 0 )) && rsync -a --checksum --delete "$backup/data/" "$data/" || restore_failed=1
   (( restore_failed == 0 )) && mysql "$nc_db" < "$backup/db/database.sql" || restore_failed=1
   if (( restore_failed != 0 )); then
     error "Nextcloud restore failed."
     if [[ -n "$safety_backup" && -d "$safety_backup" ]]; then
       warn "Recovering the pre-restore Nextcloud state."
-      rsync -a --delete "$safety_backup/files/" "$nc_webroot/" || true
-      rsync -a --delete "$safety_backup/data/" "$data/" || true
+      rsync -a --checksum --delete "$safety_backup/files/" "$nc_webroot/" || true
+      rsync -a --checksum --delete "$safety_backup/data/" "$data/" || true
       mysql "$nc_db" < "$safety_backup/db/database.sql" || true
     fi
     site_php_exec_as "$domain" "$web_user" -c "/etc/one-click/php/${domain}/php.ini" \
@@ -8616,14 +9270,14 @@ update_nextcloud_instance() {
     error "Nextcloud application update copy failed."
     "${occ[@]}" maintenance:mode --off >/dev/null 2>&1 || true
     rm -rf "$work"
-    restore_nextcloud_backup "$safety_backup" "no-safety" || true
+    restore_nextcloud_backup "$safety_backup" "no-safety" || error "Automatic recovery failed. Preserve $safety_backup for recovery."
     return 1
   fi
   if ! "${occ[@]}" upgrade; then
     error "Nextcloud database/application upgrade failed."
     "${occ[@]}" maintenance:mode --off >/dev/null 2>&1 || true
     rm -rf "$work"
-    restore_nextcloud_backup "$safety_backup" "no-safety" || true
+    restore_nextcloud_backup "$safety_backup" "no-safety" || error "Automatic recovery failed. Preserve $safety_backup for recovery."
     return 1
   fi
   "${occ[@]}" maintenance:mode --off >/dev/null || {
@@ -8633,7 +9287,11 @@ update_nextcloud_instance() {
   }
   maintenance_on=0
   rm -rf "$work"
-  repair_nextcloud_instance || return 1
+  if ! repair_nextcloud_instance; then
+    error "Post-upgrade repair failed. Recovering from $safety_backup."
+    restore_nextcloud_backup "$safety_backup" "no-safety" || error "Automatic recovery failed. Preserve $safety_backup for recovery."
+    return 1
+  fi
   success "Nextcloud update completed."
 }
 nextcloud_status() {
@@ -8668,7 +9326,7 @@ remove_nextcloud_instance() {
 }
 nextcloud_menu() {
   used_app="nextcloud"
-  select_domain
+  select_domain || return 1
   domain="$(normalize_domain "$domain")"
   type="nextcloud"
   read_site_metadata "/etc/one-click/nextcloud/${domain}/meta.conf" || return 1
@@ -8690,9 +9348,11 @@ nextcloud_menu() {
       "║ ${magenta}9${blue}  ║ ${green}Backup Instance${blue}                                       ║" \
       "║ ${magenta}10${blue} ║ ${green}Check/Fix Permissions${blue}                                 ║" \
       "║ ${magenta}11${blue} ║ ${green}Delete Site${blue}                                           ║" \
+      "║ ${magenta}12${blue} ║ ${green}Restore Backup${blue}                                        ║" \
+      "║ ${magenta}13${blue} ║ ${green}Reinstall Current Version${blue}                             ║" \
       "║ ${magenta}0${blue}  ║ ${green}Exit${blue}                                                  ║" \
       "╚════╩═══════════════════════════════════════════════════════╝${reset}"
-    read -rp "${cyan}[USER]${reset} Select option [0-10]: " choice
+    read -rp "${cyan}[USER]${reset} Select option [0-13]: " choice
     case "$choice" in
       1) toggle_maintenance                          ;;
       2) occ_console                                 ;;
@@ -8705,6 +9365,8 @@ nextcloud_menu() {
       9) backup_nextcloud_instance                   ;;
       10) check_permissions "$domain" "nextcloud"    ;;
       11) delete_site "$domain"                      ;;
+      12) restore_nextcloud_backup || error "Nextcloud restore failed." ;;
+      13) nextcloud_reinstall "$domain" || error "Nextcloud reinstall failed." ;;
       0) ( sleep 0.5 && tmux kill-session -t "one-click" ) & exit 0 ;;
     esac
   done
@@ -8850,8 +9512,8 @@ get_monitor_stats() {
   local status_file="/etc/one-click/monitor/${domain}/monitor_status"
   local log_file="/var/log/one-click/${domain}/${webserver}/monitor.log"
   mkdir -p "/etc/one-click/monitor/${domain}"
-  if [[ ! -f /etc/cron.d/one-click-uptime-monitor_$domain ]]; then
-    echo "* * * * * /var/cache/one-click/wordpress.sh --monitor-site $domain > /dev/null 2>&1" > /etc/cron.d/one-click-uptime-monitor_$domain
+  if [[ -n $domain && ! -f /etc/cron.d/one-click-uptime-monitor_${domain//./_} ]]; then
+    site_monitor_scheduler "$domain" || return 1
   fi
   if [[ -f "$profile_file" ]]; then
     read -r saved_domain < "$profile_file"
@@ -8876,29 +9538,44 @@ get_monitor_stats() {
   fi
 }
 monitor() {
-  domain="${1:-}"
-  check_url="https://$domain"
+  local domain="${1:-}" type meta site_scheme=https webserver="${webserver:-}" configured
+  local check_url status_file log_file now http_status last_state last_ts current_state downtime
+  site_job_domain "$domain" || return 1
+  if resolve_type "$domain"; then
+    meta=/etc/one-click/$type/$domain/meta.conf
+    if [[ -f $meta && ! -L $meta ]]; then
+      grep -qx 'SITE_SCHEME=http' "$meta" && site_scheme=http
+      configured=$(sed -nE 's/^WEBSERVER=(nginx|apache2|httpd|apache)$/\1/p' "$meta" | tail -1)
+      webserver=${configured:-$webserver}
+    fi
+  fi
+  case "$webserver" in nginx|apache2|httpd) ;; apache) if [[ -d /etc/apache2 ]]; then webserver=apache2; else webserver=httpd; fi ;; *) webserver=default ;; esac
+  check_url="$site_scheme://$domain"
   status_file="/etc/one-click/monitor/${domain}/monitor_status"
   log_file="/var/log/one-click/${domain}/${webserver}/monitor.log"
   mkdir -p "/etc/one-click/monitor/${domain}" "/var/log/one-click/${domain}/${webserver}"
   now=$(date +%s)
   http_status=$(curl -o /dev/null -s -w "%{http_code}" \
-    --max-time 5 --connect-timeout 3 "$check_url" || echo "000")
+    --max-time 5 --connect-timeout 3 "$check_url") || http_status=000
   if [[ -f "$status_file" ]]; then
     read -r last_state last_ts < "$status_file"
   else
     last_state="INIT"
     last_ts=$now
   fi
-  if [[ "$http_status" =~ ^2|3 ]]; then
+  if [[ "$http_status" =~ ^[23][0-9]{2}$ ]]; then
     current_state="UP"
   else
     current_state="DOWN"
   fi
   if [[ "$current_state" != "$last_state" ]]; then
     if [[ "$current_state" == "UP" ]]; then
-      downtime=$((now - last_ts))
-      echo "$(date): $domain is BACK UP (down for $downtime sec, status: $http_status)" >> "$log_file"
+      if [[ $last_state == INIT ]]; then
+        echo "$(date): $domain is UP (status: $http_status)" >> "$log_file"
+      else
+        downtime=$((now - last_ts))
+        echo "$(date): $domain is BACK UP (down for $downtime sec, status: $http_status)" >> "$log_file"
+      fi
     else
       echo "$(date): $domain is DOWN (status: $http_status)" >> "$log_file"
     fi
@@ -8918,25 +9595,28 @@ resolve_site_database() {
     db_enabled=$(jq -r '.database.enabled // false' "$registry")
     if [[ "$db_enabled" == "true" ]]; then
       db_engine=$(jq -r '.database.engine // empty' "$registry")
-      db_host=$(jq -r '.database.host // localhost' "$registry")
+      db_host=$(jq -r '(.database.host // "") | if . == "" then "localhost" else . end' "$registry")
       db_port=$(jq -r '.database.port // 3306' "$registry")
-      db_name=$(jq -r '.database.name // empty' "$registry")
-      db_user=$(jq -r '.database.user // empty' "$registry")
+      db_name=$(jq -r '.database.primary.name // .database.name // empty' "$registry")
+      db_user=$(jq -r '.database.primary.user // .database.user // empty' "$registry")
       db_password_file=$(jq -r '.database.password_file // empty' "$registry")
-      [[ -n "$db_name" && -n "$db_user" ]] && return 0
+      if [[ -z "$db_password_file" ]]; then db_password_file=$(db_password_file "$domain") || return 1; fi
+      [[ -n "$db_name" && -n "$db_user" && -s $db_password_file ]] && return 0
     fi
   fi
 
   if [[ -f "$meta" ]]; then
-    unset db_name db_user db_password_file
+    local DB_NAME="" DB_USER="" DB_HOST="" DB_PORT="" DB_ENGINE="" DB_ENABLED=false
     read_site_metadata "$meta" || return 1
-    [[ -n "${db_name:-}" ]] || return 1
-    [[ -n "${db_user:-}" ]] || return 1
-    [[ -n "${db_password_file:-}" ]] || return 1
+    [[ "$DB_ENABLED" == true || -n "$DB_NAME" || -n "$DB_USER" ]] || return 1
     db_enabled=true
-    db_engine="mysql"
-    db_host="localhost"
-    db_port="3306"
+    db_name=$DB_NAME
+    db_user=$DB_USER
+    db_password_file=$(db_password_file "$domain") || return 1
+    [[ -n $db_name && -n $db_user && -s $db_password_file ]] || return 1
+    db_engine="${DB_ENGINE:-mysql}"
+    db_host="${DB_HOST:-localhost}"
+    db_port="${DB_PORT:-3306}"
     return 0
   fi
   return 1
@@ -8954,9 +9634,10 @@ registry_create() {
   local nginx_enabled=false apache_enabled=false nginx_vhost="" apache_vhost=""
   local ssl_enabled=false http2_enabled=false pool_enabled=false basedir_enabled=false
   local db_name="" db_user="" legacy_pass="" site_dir="" created_at users_json="[]"
-  local databases_json="[]" existing_ui=false adminer_version="6.1.1"
+  local databases_json="[]" existing_ui=false existing_epoch="" adminer_version=""
   local existing_aliases="[]" existing_dbs="[]" existing_users="[]" existing_backup='{"enabled":false,"last_backup":null}'
-  local existing_db_name="" existing_db_user=""
+  local existing_db_name="" existing_db_user="" existing_status=active
+  local DB_NAME="" DB_USER="" DB_PASS="" SITE_USER="" SITE_GROUP="" SITE_DIR="" WEBSERVER="" VHOST="" ADMINER_FILE=""
   domain="$(normalize_domain "$domain")"
   [[ -n "$domain" ]] || {
     error "Missing domain"
@@ -8977,6 +9658,9 @@ registry_create() {
   read_site_metadata "$meta" || return 1
   site_dir="${SITE_DIR:-${root}/www}"
   if [[ -f "$registry" ]] && jq empty "$registry" >/dev/null 2>&1; then
+    existing_status="$(jq -r '.site.status // "active"' "$registry")"
+    existing_epoch="$(jq -r '.database.ui_epoch // empty' "$registry")"
+    adminer_version="$(jq -r '.database.adminer_version // empty' "$registry")"
     existing_ui="$(jq -r '.database.ui_enabled // false' "$registry")"
     existing_db_name="$(jq -r '.database.primary.name // empty' "$registry")"
     existing_db_user="$(jq -r '.database.primary.user // empty' "$registry")"
@@ -9075,6 +9759,7 @@ registry_create() {
     --arg type "$type" \
     --arg root "$site_dir" \
     --arg created "$created_at" \
+    --arg status "$existing_status" \
     --arg php_ver "$php_ver" \
     --arg socket "/run/one-click/$domain/php.sock" \
     --arg engine "mariadb" \
@@ -9085,7 +9770,7 @@ registry_create() {
     --arg passfile "$passfile" \
     --arg nginx_vhost "$nginx_vhost" \
     --arg apache_vhost "$apache_vhost" \
-    --arg adminer_version "$adminer_version" \
+    --arg ui_epoch "$existing_epoch" --arg adminer_version "$adminer_version" \
     --argjson aliases "$existing_aliases" \
     --argjson backup "$existing_backup" \
     --argjson db_enabled "$db_enabled" \
@@ -9106,7 +9791,7 @@ registry_create() {
         type: $type,
         root: $root,
         created_at: $created,
-        status: "active"
+        status: $status
       },
       php: {
         enabled: $pool_enabled,
@@ -9127,6 +9812,7 @@ registry_create() {
         users: $users,
         password_file: $passfile,
         ui_enabled: $ui_enabled,
+        ui_epoch: $ui_epoch,
         adminer_version: $adminer_version
       },
       nginx: {
@@ -9177,25 +9863,11 @@ registry_create() {
 
   case "$type" in
     wordpress|sites|nextcloud)
-      local db_web_dir="${root}/www/db"
-      mkdir -p "$db_web_dir" || {
-        error "Failed to create DB web directory: $db_web_dir"
-        return 0
-      }
-      chmod 0755 "${root}/www" "$db_web_dir" 2>/dev/null || true
-
-      install_adminer || return 0
-      db_write_adminer_wrapper "$domain" || return 0
-
-      [[ -f "$db_web_dir/index.php" ]] || {
-        error "DB UI wrapper was not generated for $domain."
-        return 0
-      }
-      [[ -f "${ADMINER_FILE:-${root}/private/adminer.php}" ]] || {
-        error "Private Adminer runtime was not installed for $domain."
-        return 0
-      }
-      chmod 0644 "$db_web_dir/index.php"
+      if [[ $existing_ui == true ]]; then
+        install_adminer || return 1
+        db_write_adminer_wrapper "$domain" || return 1
+        registry_update "$domain" '.database.adminer_version = "6.3.4"' || return 1
+      fi
       ;;
     apps/nodejs)
       info "DB registry created for Node.js. Embedded PHP DB UI is intentionally not exposed behind the Node.js proxy."
@@ -9324,50 +9996,26 @@ registry_get_field() {
   jq -r "$field // empty" "$registry"
 }
 registry_set_field() {
-  local domain="$1"
-  domain="$(normalize_domain "$domain")"
-  local field="$2"
-  local value="$3"
-  if [[ ! -f "$registry" ]]; then
-    error "Registry missing"
-    return
-  fi
-  local tmpfile
-  tmpfile=$(mktemp)
-  jq --arg value "$value" "$field = \$value" "$registry" > "$tmpfile" || {
-    rm -f "$tmpfile"
-    error "Update failed"
-    return
-  }
-  jq empty "$tmpfile" || {
-    rm -f "$tmpfile"
-    error "Invalid JSON after update"
-    return
-  }
-  mv "$tmpfile" "$registry"
+  local domain="$1" field="$2" value="$3"
+  registry_update "$domain" --arg value "$value" "$field = \$value"
 }
 registry_add_alias() {
-  local domain="$1"
-  domain="$(normalize_domain "$domain")"
-  local alias="$2"
-  if [[ ! -f "$registry" ]]; then
-    error "Registry missing"
-    return
-  fi
-  if [[ -z "$alias" ]]; then
-    error "No aliases provided"
-    warn "Including www subdomain"
-    alias="www.${domain}"
-  fi
-  local tmpfile
-  tmpfile=$(mktemp)
-  jq --arg alias "$alias" '.site.aliases += [$alias]' "$registry" > "$tmpfile" || {
-    rm -f "$tmpfile"
-    error "Failed to add alias"
-    return
-  }
-  mv "$tmpfile" "$registry"
-  success "Alias added: $alias"
+  local domain="$1" aliases="${2:-www.$1}" alias
+  local -a names
+  read -ra names <<< "$aliases" || return 1
+  (( ${#names[@]} )) || return 1
+  for alias in "${names[@]}"; do
+    [[ "$alias" =~ ^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] && site_job_domain "$alias" || return 1
+  done
+  registry_update "$domain" --arg aliases "$aliases" \
+    '.site.aliases = (((.site.aliases // []) + [$aliases]) | map(scan("[^[:space:]]+") | ascii_downcase) | unique)' || return 1
+  success "Aliases added for $domain."
+}
+registry_set_php_version() {
+  local domain="$1" version="$2"
+  [[ "$version" =~ ^[0-9]+\.[0-9]+$ ]] || { error "Enter a PHP version such as 8.3."; return 1; }
+  registry_update "$domain" --arg version "$version" '.php.version = $version' || return 1
+  success "Registry PHP version for $domain set to $version"
 }
 registry_set_status() {
   local domain="$1"
@@ -9575,7 +10223,7 @@ db_discover_site_db() {
   domain="$(normalize_domain "$domain")"
   local expected
   expected=$(db_from_domain "$domain")
-  db_discover_mysql_dbs | grep -Fx "$expected"
+  db_discover_all | grep -Fx -- "$expected"
 }
 registry_sync_databases() {
   local domain="$1"
@@ -9649,25 +10297,25 @@ registry_enable_db_ui() {
   registry="${sitectl_dir}/${domain}.json"
   if [[ ! -f "$registry" ]]; then
     registry_create "$domain"
-    [[ -f "$registry" ]] || return 0
+    [[ -f "$registry" ]] || return 1
   fi
   if [[ "$(jq -r '.database.enabled // false' "$registry")" != "true" ]]; then
     error "There is no enabled database for $domain."
-    return 0
+    return 1
   fi
-  resolve_type "$domain" || return 0
+  resolve_type "$domain" || return 1
   if [[ "$type" == "apps/nodejs" ]]; then
     error "The embedded DB UI is not supported behind Node.js proxy vhosts."
-    return 0
+    return 1
   fi
   passfile="$(jq -r '.database.password_file // empty' "$registry")"
   [[ -f "$passfile" ]] || {
     error "Primary DB password file is missing."
-    return 0
+    return 1
   }
-  install_adminer || return 0
-  db_write_adminer_wrapper "$domain" || return 0
-  registry_update "$domain" '.database.ui_enabled = true' || return 0
+  install_adminer || return 1
+  db_write_adminer_wrapper "$domain" || return 1
+  registry_update "$domain" --arg version "6.3.4" '.database.ui_enabled = true | .database.adminer_version = $version' || return 1
   success "$domain DB UI has been enabled"
 }
 registry_disable_db_ui() {
@@ -9677,9 +10325,12 @@ registry_disable_db_ui() {
   registry="${sitectl_dir}/${domain}.json"
   [[ -f "$registry" ]] || {
     error "Registry missing."
-    return 0
+    return 1
   }
-  registry_update "$domain" '.database.ui_enabled = false' || return 0
+  registry_update "$domain" --arg epoch "$(db_generate_token)" '.database.ui_enabled = false | .database.ui_epoch = $epoch' || return 1
+  if [[ -d $db_manager_dir/runtime/tokens/$domain && ! -L $db_manager_dir/runtime/tokens/$domain ]]; then
+    find "$db_manager_dir/runtime/tokens/$domain" -maxdepth 1 -type f -name '*.json' -delete || return 1
+  fi
   for token_file in "${db_manager_dir}/runtime/tokens/"*.json; do
     [[ -f "$token_file" ]] || continue
     if [[ "$(jq -r '.domain // empty' "$token_file" 2>/dev/null)" == "$domain" ]]; then
@@ -9689,8 +10340,8 @@ registry_disable_db_ui() {
   warn "$domain DB UI has been disabled"
 }
 install_adminer() {
-  local adminer_version="6.1.1"
-  local adminer_sha256="cd5d65d3e85c9e1233126625232150e2de405f3d56c76fdc171f4133a401e8d2"
+  local adminer_version="6.3.4"
+  local adminer_sha256="0fd12b339bae50659dd4f98f2da8ebe79126d2e6684ff72a48a98f435d1b6cc7"
   local adminer_url="https://github.com/vrana/adminer/releases/download/v${adminer_version}/adminer-${adminer_version}-mysql-en.php"
   local site_root="/etc/one-click/${type}/${domain}"
   local private_dir="${site_root}/private"
@@ -9701,10 +10352,13 @@ install_adminer() {
     error "Site metadata missing for $domain."
     return 1
   }
-  mkdir -p "$private_dir"
-  chmod 0755 "$private_dir"
-  tmp="$(mktemp)"
-  if ! curl -fL --retry 3 --retry-delay 2 "$adminer_url" -o "$tmp"; then
+  [[ $(realpath -m "$private_dir") == "$private_dir" ]] || return 1
+  install -d -o root -g root -m 0755 "$private_dir" || return 1
+  if [[ -f "$target" && ! -L "$target" ]] && printf '%s  %s\n' "$adminer_sha256" "$target" | sha256sum -c - >/dev/null 2>&1; then
+    tmp=""
+  else
+    tmp=$(mktemp "$private_dir/.adminer.XXXXXXXX") || return 1
+  if ! curl -fL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 90 --retry 3 --retry-delay 2 "$adminer_url" -o "$tmp"; then
     rm -f "$tmp"
     error "Failed to download Adminer ${adminer_version}."
     return 1
@@ -9721,8 +10375,11 @@ install_adminer() {
     error "Downloaded Adminer ${adminer_version} failed PHP syntax validation."
     return 1
   fi
-  install -o root -g root -m 0644 "$tmp" "$target"
-  rm -f "$tmp"
+    if ! chmod 0644 "$tmp" || ! mv -fT "$tmp" "$target"; then
+      rm -f -- "$tmp"
+      return 1
+    fi
+  fi
   rm -f \
     "${site_root}/www/db/adminer.php" \
     "${site_root}/www/db/adminer-disabled.php" \
@@ -9930,27 +10587,36 @@ db_write_adminer_wrapper() {
     return 1
   }
   read_site_metadata "$meta" || return 1
-  adminer_path="${ADMINER_FILE:-${root}/private/adminer.php}"
+  adminer_path="$root/private/adminer.php"
   [[ -f "$adminer_path" ]] || {
     error "Private Adminer runtime missing for $domain."
     return 1
   }
-  mkdir -p "${webroot}/db"
-  cat > "$wrapper" <<EOF
+  [[ $(realpath -m "$webroot/db") == "$webroot/db" ]] || return 1
+  install -d -o root -g root -m 0755 "$webroot/db" || return 1
+  local wrapper_stage
+  wrapper_stage=$(mktemp "$webroot/db/.wrapper.XXXXXXXX") || return 1
+  cat > "$wrapper_stage" <<EOF
 <?php
 ini_set('display_errors', '0');
 error_reporting(E_ALL);
+header('Referrer-Policy: no-referrer');
+header('Cache-Control: private, no-store');
 
 \$secureCookie = !empty(\$_SERVER['HTTPS']) && \$_SERVER['HTTPS'] !== 'off';
 if (session_status() === PHP_SESSION_NONE) {
+    session_name('oneclick_db_sid');
     session_set_cookie_params([
         'lifetime' => 0,
-        'path' => '/',
+        'path' => '/db/',
         'secure' => \$secureCookie,
         'httponly' => true,
         'samesite' => 'Strict'
     ]);
-    session_start();
+    if (!session_start()) {
+        http_response_code(500);
+        exit('Session unavailable');
+    }
 }
 
 \$currentDomain = ${domain@Q};
@@ -9987,13 +10653,13 @@ if (\$dbUser === '' || \$dbName === '' || \$passwordFile === '' || !is_file(\$pa
 if (isset(\$_GET['token'])) {
     \$token = (string)\$_GET['token'];
 
-    if (!preg_match('/^[a-f0-9]{64}$/', \$token)) {
+    if (!preg_match('/^[a-f0-9]{64}\$/', \$token)) {
         http_response_code(403);
         exit('Invalid token format');
     }
 
-    \$tokenFile = '/etc/one-click/db-manager/runtime/tokens/' . \$token . '.json';
-    if (!is_file(\$tokenFile)) {
+    \$tokenFile = '/etc/one-click/db-manager/runtime/tokens/' . \$currentDomain . '/' . \$token . '.json';
+    if (!is_file(\$tokenFile) || is_link(\$tokenFile) || fileowner(\$tokenFile) !== 0) {
         http_response_code(403);
         exit('Invalid token');
     }
@@ -10007,12 +10673,16 @@ if (isset(\$_GET['token'])) {
         exit('Token expired or invalid');
     }
 
+    if (!@unlink(\$tokenFile)) {
+        http_response_code(403);
+        exit('Token unavailable');
+    }
+    \$_SESSION['oneclick_db_epoch'] = (string)(\$registry['database']['ui_epoch'] ?? '');
     \$_SESSION['oneclick_db_auth'] = \$currentDomain;
     \$_SESSION['oneclick_db_ip'] = \$_SERVER['REMOTE_ADDR'] ?? '';
     \$_SESSION['oneclick_db_ua'] = \$_SERVER['HTTP_USER_AGENT'] ?? '';
     \$_SESSION['oneclick_db_last_activity'] = time();
     session_regenerate_id(true);
-    @unlink(\$tokenFile);
 
     unset(\$_GET['token']);
 }
@@ -10028,6 +10698,7 @@ if (\$last > 0 && (time() - \$last) > \$timeout) {
 
 \$authorized =
     (\$_SESSION['oneclick_db_auth'] ?? '') === \$currentDomain &&
+    (\$_SESSION['oneclick_db_epoch'] ?? null) === (string)(\$registry['database']['ui_epoch'] ?? '') &&
     (\$_SESSION['oneclick_db_ip'] ?? '') === (\$_SERVER['REMOTE_ADDR'] ?? '') &&
     (\$_SESSION['oneclick_db_ua'] ?? '') === (\$_SERVER['HTTP_USER_AGENT'] ?? '');
 
@@ -10038,9 +10709,28 @@ if (!\$authorized) {
 
 \$_SESSION['oneclick_db_last_activity'] = time();
 
-\$password = trim(file_get_contents(\$passwordFile));
+if (isset(\$_POST['logout'])) {
+    session_unset();
+    session_destroy();
+    header('Location: /db/', true, 303);
+    exit;
+}
+session_write_close();
+if (!isset(\$_GET['username']) && \$_SERVER['REQUEST_METHOD'] === 'GET') {
+    header('Location: /db/?' . http_build_query(['server' => 'localhost', 'username' => \$dbUser, 'db' => \$dbName]));
+    exit;
+}
+if (isset(\$_POST['auth']) || (\$_GET['username'] ?? '') !== \$dbUser || (\$_GET['server'] ?? '') !== 'localhost') {
+    http_response_code(403);
+    exit('Invalid database session');
+}
+\$oneClickPassword = trim(file_get_contents(\$passwordFile));
 
 function adminer_object() {
+    global \$dbUser;
+    if (!isset(\$_SESSION['pwds']['server']['localhost'][\$dbUser])) {
+        Adminer\set_password('server', 'localhost', \$dbUser, bin2hex(random_bytes(24)));
+    }
     class OneClickAdminer extends Adminer\Adminer {
         private \$registry;
 
@@ -10050,11 +10740,11 @@ function adminer_object() {
         }
 
         public function credentials() {
-            global \$password;
+            global \$oneClickPassword;
             return [
                 'localhost',
                 (string)\$this->registry['database']['primary']['user'],
-                \$password
+                \$oneClickPassword
             ];
         }
 
@@ -10078,23 +10768,6 @@ function adminer_object() {
     return new OneClickAdminer();
 }
 
-if (!isset(\$_GET['username']) && \$_SERVER['REQUEST_METHOD'] === 'GET') {
-    \$_GET['username'] = \$dbUser;
-    \$_GET['db'] = \$dbName;
-    \$_POST['auth'] = [
-        'driver' => 'server',
-        'server' => 'localhost',
-        'username' => \$dbUser,
-        'password' => \$password,
-        'db' => \$dbName,
-        'permanent' => 0
-    ];
-    if (!isset(\$_SESSION['token'])) {
-        \$_SESSION['token'] = random_int(100000, 999999999);
-    }
-    \$_POST['token'] = \$_SESSION['token'];
-}
-
 if (!is_file(\$adminerFile)) {
     http_response_code(500);
     exit('Adminer runtime missing');
@@ -10102,7 +10775,10 @@ if (!is_file(\$adminerFile)) {
 
 require \$adminerFile;
 EOF
-  chmod 0644 "$wrapper"
+  if ! chmod 0644 "$wrapper_stage" || ! mv -fT "$wrapper_stage" "$wrapper"; then
+    rm -f -- "$wrapper_stage"
+    return 1
+  fi
 }
 db_list_database_users() {
   local domain="$1"
@@ -10219,7 +10895,7 @@ db_generate_token() {
 }
 db_token_file() {
   local token="$1"
-  echo "/etc/one-click/db-manager/runtime/tokens/${token}.json"
+  printf '%s/%s/%s.json\n' "$db_manager_dir/runtime/tokens" "${2:-$domain}" "$token"
 }
 db_create_login_token() {
   local domain="$1"
@@ -10242,20 +10918,39 @@ db_create_login_token() {
     error "Unable to resolve the site runtime user."
     return 1
   }
-  token="$(db_generate_token)"
+  site_job_domain "$domain" || return 1
+  install_adminer || return 1
+  db_write_adminer_wrapper "$domain" || return 1
+  registry_update "$domain" '.database.adminer_version = "6.3.4"' || return 1
+  local token_dir="$db_manager_dir/runtime/tokens/$domain" gid unit dropin tmp
+  gid=$(id -g -- "$site_user") || return 1
+  [[ "$gid" != 0 && $(realpath -m "$token_dir") == "$token_dir" ]] || return 1
+  install -d -m 0730 -o root -g "$gid" "$token_dir" || return 1
+  unit="php-fpm@$domain.service"
+  if [[ -f /etc/systemd/system/$unit ]]; then
+    dropin="/etc/systemd/system/$unit.d/one-click-db.conf"
+    if [[ ! -s $dropin ]]; then
+      install -d -m 0755 "${dropin%/*}" || return 1
+      printf '[Service]\nReadWritePaths=%s\n' "$token_dir" > "$dropin" || return 1
+      if ! systemctl daemon-reload || ! systemctl try-restart "$unit"; then
+        rm -f "$dropin"
+        systemctl daemon-reload
+        systemctl start "$unit" || :
+        error "Could not initialise the site token directory."
+        return 1
+      fi
+    fi
+  fi
+  token="$(db_generate_token)" || return 1
+  [[ $token =~ ^[a-f0-9]{64}$ ]] || return 1
   expires=$(( $(date +%s) + 1800 ))
-  token_file="$(db_token_file "$token")"
-  mkdir -p "$(dirname "$token_file")"
-  chown root:root "$(dirname "$token_file")"
-  chmod 0711 "$(dirname "$token_file")"
-  cat > "$token_file" <<EOF
-{
-  "domain": "$domain",
-  "expires": $expires
-}
-EOF
-  chown "$site_user":root "$token_file"
-  chmod 0400 "$token_file"
+  token_file="$(db_token_file "$token" "$domain")"
+  tmp=$(mktemp "$db_manager_dir/runtime/.token.XXXXXXXX") || return 1
+  if ! jq -n --arg d "$domain" --argjson e "$expires" '{domain:$d,expires:$e}' > "$tmp" ||
+     ! chown "root:$gid" "$tmp" || ! chmod 0440 "$tmp" || ! mv -T -- "$tmp" "$token_file"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
   printf "${blue}╔══════════════════════════════════════════════════════════════════════╗${reset}\n"
   printf "${blue}║${reset}  ${yellow}ACCESS TOKEN GENERATED${reset} %-44s ${blue}║${reset}\n" ""
   printf "${blue}╠══════════════════════════════════════════════════════════════════════╣${reset}\n"
@@ -10604,6 +11299,7 @@ registry_menu() {
       "║ ${magenta}5${blue}  ║ ${green}List Registries${blue}                                       ║" \
       "║ ${magenta}6${blue}  ║ ${green}Add Alias${blue}                                             ║" \
       "║ ${magenta}7${blue}  ║ ${green}Set Site Status${blue}                                       ║" \
+      "║ ${magenta}8${blue}  ║ ${green}Set PHP Version${blue}                                       ║" \
       "║ ${magenta}0${blue}  ║ ${green}Back${blue}                                                  ║" \
       "╚════╩═══════════════════════════════════════════════════════╝${reset}"
     read -rp "${cyan}[USER]${reset} Select option: " choice
@@ -10677,7 +11373,8 @@ registry_menu() {
   done
 }
 db_entry() {
-  select_domain
+  select_domain || return 1
+  db_manager_init || return 1
   if [[ -d /etc/one-click/sites/${domain}/ && -d /etc/one-click/wordpress/${domain}/ ]]; then
     info "$domain was found in both wordpress and static site directories."
     echo "${cyan}[USER]${reset} Select site type:"
@@ -10769,70 +11466,41 @@ cleanup_failed_provision() {
   return "$exit_code"
 }
 
-if [[ "${1:-}" == "-remoteback" ]]; then
-  cron_domain="${2:-}"
-  cron_type="${3:-}"
-  case "$cron_type" in
-    wordpress)
-      config_dir="/etc/one-click/wordpress/config"
-      ;;
-    static|sites)
-      config_dir="/etc/one-click/sites/config"
-      cron_type="static"
-      ;;
-    *)
-      error "Unsupported scheduled remote backup type: ${cron_type:-unset}"
-      exit 1
-      ;;
+site_scheduled_job() {
+  local action="$1" domain="${2:-}" kind="${3:-}"
+  if ! declare -F info >/dev/null; then
+    info() { printf '[INFO] %s\n' "$@"; }
+    success() { printf '[SUCCESS] %s\n' "$@"; }
+    warn() { printf '[WARN] %s\n' "$@" >&2; }
+    error() { printf '[ERROR] %s\n' "$@" >&2; }
+  fi
+  if ! declare -F decrypt_password >/dev/null; then
+    decrypt_password() {
+      openssl enc -aes-256-cbc -a -d -pbkdf2 -iter 100000 \
+        -pass file:/etc/one-click/.backup_secret.key <<< "$1"
+    }
+  fi
+  if [[ $action != --monitor ]]; then site_job_domain "$domain" || return 1; fi
+  case "$action" in
+    -wpback) wp_backup "$domain" ;;
+    -wprotate) wp_backup_rotate "$domain" ;;
+    -staticback)
+      [[ -d "/etc/one-click/sites/$domain" ]] || { error "Static site not found."; return 1; }
+      static_backup "$domain" ;;
+    -staticrotate) static_backup_rotate "$domain" ;;
+    -remoteback)
+      site_profile_init "$kind" || { error "Invalid remote site type."; return 1; }
+      remote_backup "$domain" "$kind" ;;
+    --monitor)
+      mkdir -p "$guard_dir" || return 1
+      detect_env --monitor || return 1
+      monitor_web_logs "$domain" ;;
+    --monitor-site) monitor "$domain" ;;
+    --crawler) sitemap_robots "$domain" "$kind" ;;
   esac
-  profiles_file="$config_dir/remotes.conf"
-  map_file="$config_dir/domain_map.conf"
-  current_profile_file="$config_dir/current_profile"
-  mkdir -p "$config_dir"
-  touch "$profiles_file" "$map_file"
-  ensure_local_profile
-  remote_backup "$cron_domain" "$cron_type"
-  exit $?
-fi
-if [[ "${1:-}" == "-wpback" ]]; then
-  info() {
-    printf "$(tput setaf 4)[INFO]:$(tput sgr 0) %s\n"
-  }
-  success() {
-    printf "$(tput setaf 2)[SUCCESS]$(tput sgr 0) %s\n"
-  }
-  warn() {
-    printf "$(tput setaf 11)[WARN]:$(tput sgr 0) %s\n"
-  }
-  error() {
-    printf "$(tput setaf 1)[ERROR]:$(tput sgr 0)  %s\n"
-  }
-  wp_backup "${2:-}"
-fi
-if [[ "${1:-}" == "-wprotate" ]]; then
-  wp_backup_rotate "${2:-}"
-fi
-if [[ "${1:-}" == "-staticback" ]]; then
-  info() {
-    printf "$(tput setaf 4)[INFO]:$(tput sgr 0) %s\n"
-  }
-  success() {
-    printf "$(tput setaf 2)[SUCCESS]$(tput sgr 0) %s\n"
-  }
-  warn() {
-    printf "$(tput setaf 11)[WARN]:$(tput sgr 0) %s\n"
-  }
-  error() {
-    printf "$(tput setaf 1)[ERROR]:$(tput sgr 0)  %s\n"
-  }
-  static_backup "${2:-}"
-fi
-if [[ "${1:-}" == "-staticrotate" ]]; then
-  static_backup_rotate "${2:-}"
-fi
-if [[ "${1:-}" == "--monitor-site" ]]; then
-  get_monitor_stats "${2:-}"
-fi
-if [[ "${1:-}" == "--crawler" ]]; then
-  sitemap_robots "${2:-}" "${3:-}"
-fi
+}
+case "${1:-}" in
+  -wpback|-wprotate|-staticback|-staticrotate|-remoteback|--monitor|--monitor-site|--crawler)
+    site_scheduled_job "$@"
+    ;;
+esac
