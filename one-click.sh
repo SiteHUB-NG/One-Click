@@ -9,23 +9,17 @@
 # available fo DD where * ONE-CLICK MULTI TOOLBOX * reinstall by ~bin456789 to #
 # grub + initramfs need *************************** reinstall OS' over network #
 # reinitalization after a migration.| *https://github.com/bin456789/reinstall* #
-# ============================================================================ #
+# ======================= # ======================== # ======================= #
 # === Build: Jan 2026 === # === Updated: Dec 2026 == # == Version#: 1.0.0 ==== #
-# ====== One-Click ====== #
-# ==== Initialization ====
+# ====== One-Click ====== # ==== Initialization ==== # == Module Entry ======= #
 # ==== CONFIGURABLE CONFIGURATIONS ====
 # Enable the fleet VPS functionality of One-Click
 ENABLE_VPS=false # true or flase
-# ==== LOGICAL VOLUME POOL ALLOCATION ====
-VG_ALLOC=50 # 50% of disk space allocated to virtual machines
+ONECLICK_VPS_STORAGE_DIR="${ONECLICK_VPS_STORAGE_DIR:-}"
 # Minimum buffer space for Windows deployments. Default is 20G
 REQ_BUFFER=20
 # ==== NoVNC ephemeral Timeout Websocket
 VNC_WEB_TIMEOUT=600 # 10 minutes by default
-# RAM Threshold that LVM will operate with. Default is 5GB
-ALLOC_THRESHOLD=5120
-# The location where the .img loop file is generated
-IMG_STORAGE_PATH="/etc/one-click/virtualization/storage"
 # Firewall monitoring and mitigation
 AUTO_MITIGATION=0 # Flag: 0 = passive, 1 = auto mitigation
 # IPv4 over IPv6-Only functionality. Controller must be dual stacked
@@ -34,8 +28,16 @@ IPv6_ONLY_2_v4=false
 # Log viewer web UI session timeout in minutes. Default is 20 minutes
 LOG_VIEWER_SESSION=20
 # ============================================
-export TERM="${TERM:-xterm-256color}"
 set -euo pipefail
+version="1.3.1"
+if [[ "${1:-}" == --version ]]; then printf '%s\n' "$version"; exit 0; fi
+export PATH="${PATH:-/usr/bin:/bin}:/usr/local/bin:/usr/local/sbin:/usr/sbin:/sbin"
+export TERM="${TERM:-dumb}"
+if [[ $TERM == dumb || ! -t 1 ]]; then
+  tput() {
+    case "${1:-}" in cols) echo 80 ;; lines) echo 24 ;; *) return 0 ;; esac
+  }
+fi
 shopt -u globstar nullglob
 source /etc/os-release
 ids=()
@@ -57,7 +59,9 @@ if [[ "$#" -eq 0 || "${1:-}" == "-h" || "${1:-}" == "--help" || "${1:-}" == "hel
     "────────────────────────────────────────────────────────────────────────────" \
     "  backup                  Backup or restore system data using rsync + rclone." \
     "  bench <version>         Run automated system benchmarks (CPU, disk, network)." \
-    "  bench-sys               Run only geekbench/sysbench benchmark." \
+    "  bench --check-api V ID  Check lookup and authentication without publishing." \
+    "  bench --retry-publish   Retry the latest failed upload." \
+    "  bench-sys               Run only Geekbench or Sysbench."  \
     "  cron                    Create or modify scheduled cron jobs." \
     "  engine | rule-engine    Natural-language firewall interface for iptables." \
     "  help                    Display this help menu." \
@@ -322,10 +326,14 @@ if [[ "$#" -eq 0 || "${1:-}" == "-h" || "${1:-}" == "--help" || "${1:-}" == "hel
     "    view                    View active profiles" ""
 exit 0
 fi
-# ==== Does Path Exist? ====
-if [[ ":$PATH:" != *":/usr/local/bin:"* ]]; then
-  echo 'export PATH="/usr/local/bin:$PATH"' | sudo tee -a /etc/profile > /dev/null
-  export PATH="/usr/local/bin:$PATH"
+case "$1" in
+  --ssh|--console|--vnc|--permission-repair|site-export|--vps)
+    if [[ -z "${2:-}" || $2 == -* ]]; then echo "Missing argument for $1" >&2; exit 2; fi ;;
+  --fix-perms) [[ -n "${2:-}" ]] || exit 2; set -- --permission-repair "${@:2}" ;;
+esac
+if [[ $EUID != 0 && ! $1 =~ ^(-s|--sys-info|sys-info|system-info|system)$ ]]; then
+  echo "Run One-Click as root." >&2
+  exit 1
 fi
 # ==== Confirm Package Manager ====
 if command -v dnf >/dev/null 2>&1; then
@@ -351,6 +359,7 @@ if [[ -z "$nic" ]]; then
   nic=$(awk '{print $5}' <(ip -6 r s default))
 fi
 nic=$(echo "$nic" | tr -d '\r' | head -n 1 | xargs)
+nic=${nic:-lo}
 if ip link show br0 &> /dev/null; then
   if ! grep 'DOWN' <(ip link show br0) &> /dev/null; then
     nic=br0
@@ -358,7 +367,6 @@ if ip link show br0 &> /dev/null; then
 fi
 sys_ip=$(awk '$1 == "inet" {split($2,arr,"/"); print arr[1]}' <(ip a s "$nic"))
 updated="June 2026"
-version="1.3.0"
 priv1="-----END PRIVATE KEY-----"
 service_name="resumable-rsync-$(date +%s)"
 service_file="/etc/systemd/system/${service_name}.service"
@@ -434,25 +442,9 @@ install_dependancies() {
       debian)
         export DEBIAN_FRONTEND=noninteractive
         pkg_mgr="apt"
-        install_dep "rsync" "type rsync" "rsync" "$pkg_mgr" true
-        install_dep "tmux" "type tmux" "tmux" "$pkg_mgr" true
-        install_dep "sshpass" "type sshpass" "sshpass" "$pkg_mgr" true
-        install_dep "parted" "type parted" "parted" "$pkg_mgr" true
-        install_dep "rclone" "type rclone" "rclone" "$pkg_mgr" true
-        install_dep "sgdisk" "command -v sgdisk" "gdisk" "$pkg_mgr" true
-        install_dep "curl" "type curl" "curl" "$pkg_mgr"
-        install_dep "psutil" "python3 -c 'import psutil'" "python3-psutil" "$pkg_mgr"
-        install_dep "iostat" "type iostat" "sysstat" "$pkg_mgr"
-        install_dep "pv" "type pv" "pv" "$pkg_mgr"
-        install_dep "whois" "type whois" "whois" "$pkg_mgr"
-        install_dep "tree" "type tree" "tree" "$pkg_mgr"
-        install_dep "fzf" "type fzf" "fzf" "$pkg_mgr"
-        install_dep "jq" "type jq" "jq" "$pkg_mgr"
-		install_dep "tar" "type tar" "tar" "$pkg_mgr"
-		install_dep "gzip" "type gzip" "gzip" "$pkg_mgr"
-		install_dep "wget" "type wget" "wget" "$pkg_mgr"
-		install_dep "xz-utils" "type xz-utils" "xz-utils" "$pkg_mgr"
-		install_dep "auditd" "command -v auditctl" "auditd" "$pkg_mgr"
+        local -a required=(rsync tmux sshpass parted rclone gdisk curl python3-psutil sysstat pv
+          whois tree fzf jq tar gzip wget xz-utils auditd cron bash-completion man-db sudo bsdextrautils)
+        apt-get -y install "${required[@]}" || { apt-get update && apt-get -y install "${required[@]}"; }
         ;;
       rhel|centos|fedora)
         pkg_mgr="dnf"
@@ -484,54 +476,205 @@ install_dependancies() {
   done
 }
 # ==== Loader Body ====
-load_body() {
-  local url backup_url cache_dir cache_file ttl cache_age now
-  url=${1:-}
-  backup_url=${2:-}
-  cache_dir="${3:-}"
-  cache_file="${4:-}"
-  ttl=$((24 * 3600))
-  mkdir -p "$cache_dir"
-  now=$(date +%s)
-  if [[ -f "$cache_file" ]]; then
-    local file_time
-    file_time=$(date -r "$cache_file" +%s 2>/dev/null || echo 0)
-    cache_age=$((now - file_time))
+bundle_files=(functions.sh wordpress.sh cron.sh scanner.py oc-backup.sh net-recovery.sh sys-info.sh
+              boot-recovery.sh os_reinstall.sh ocb.sh rule_engine.sh one-click.1)
+bundle_url=https://raw.githubusercontent.com/SiteHUB-NG/One-Click/main
+module_valid() {
+  [[ -f "$2" && -s "$2" && ! -L "$2" ]]
+}
+fetch_module() {
+  local name=$1 dest=$2 local_dir=$3 action=${4:-setup}
+  if [[ -n "$local_dir" && -f "$local_dir/$name" ]]; then
+    cp -- "$local_dir/$name" "$dest" || return 1
+  elif [[ "$action" != update ]] && module_valid "$name" "$cache_dir/$name"; then
+    cp -- "$cache_dir/$name" "$dest" || return 1
   else
-    cache_age=$((ttl + 1))
+    curl -fsSL --connect-timeout 8 --max-time 90 "$bundle_url/$name" -o "$dest" || return 1
   fi
-  if [[ ! -f "$cache_file" || $cache_age -gt $ttl ]]; then
-    printf "$blue[INFO]:$reset %s\n" "Cache missing or expired. Checking mirrors for module updates."
-    # ==== Try and pull from Github ====
-    if curl -fsSL --connect-timeout 5 --max-time 10 \
-        "$url" -o "$cache_file.tmp" &> /dev/null; then
-      mv -f "$cache_file.tmp" "$cache_file"
-      chmod +x "$cache_file"
-      printf "$green[SUCCESS]:$reset %s\n" "Successfully fetched module from primary mirror."
-    # ==== Try alternate mirror if primary fails ====
-    elif [[ -n "$backup_url" ]] && \
-         curl -fsSL --connect-timeout 5 --max-time 10 \
-           "$backup_url" -o "$cache_file.tmp" &> /dev/null; then
-      printf "$yellow[WARN]:$reset %s\n" "Primary mirror failed; loaded from backup mirror."
-      mv -f "$cache_file.tmp" "$cache_file"
-      chmod +x "$cache_file"
-    else
-      if [[ ! -f "$cache_file" ]]; then
-        printf "$red[ERROR]:$reset  %s\n" "Failed to download module (primary + backup) and no cache available."
-      else
-        printf "$yellow[WARN]:$reset %s\n" "Network mirrors unavailable; falling back to existing cached module."
+  module_valid "$name" "$dest" || { echo "Missing or empty module: $name" >&2; return 1; }
+  if [[ $name == *.sh ]]; then bash -n "$dest" || return 1; fi
+  if [[ $name == scanner.py ]] && command -v python3 >/dev/null; then
+    python3 -I -c 'import sys; compile(open(sys.argv[1], "rb").read(), "scanner.py", "exec")' "$dest" || return 1
+  fi
+}
+install_bundle() (
+  set -e
+  umask 022
+  mkdir -p "$cache_dir" "$man_dir" /usr/local/bin "$base"
+  umask 077
+  exec 9>"$base/.install.lock"
+  flock -w 90 9
+  stage=$(mktemp -d "$base/.release.XXXXXXXX")
+  local_dir="" pending="" committed=0
+  changed=()
+  rollback_bundle() {
+    local rc=$? i target
+    trap - EXIT
+    set +e
+    [[ -z $pending ]] || rm -f -- "$pending"
+    if (( ! committed )); then
+      for ((i=${#changed[@]}-1; i>=0; i--)); do
+        target=${changed[i]}
+        if [[ -f "$stage/old$i" ]]; then
+          cp -p -- "$stage/old$i" "$target" || { echo "Recovery files retained in $stage" >&2; exit 1; }
+        else
+          rm -f -- "$target"
+        fi
+      done
+      echo "One-Click installation failed. No new release activated." >&2
+    fi
+    rm -rf -- "$stage"
+    exit "$rc"
+  }
+  trap rollback_bundle EXIT
+  trap 'exit 1' INT TERM HUP
+  if [[ $1 == update ]]; then
+    curl -fsSL --connect-timeout 8 --max-time 90 "$bundle_url/one-click.sh" -o "$stage/one-click"
+  else
+    cp "$path" "$stage/one-click"
+    if [[ $path != /usr/local/bin/one-click && -f ${path%/*}/functions.sh ]]; then local_dir=${path%/*}; fi
+  fi
+  bash -n "$stage/one-click"
+  next_version=$(sed -nE 's/^version="([0-9.]+)"$/\1/p' "$stage/one-click")
+  [[ -n $next_version ]] || { echo "Invalid launcher version" >&2; exit 1; }
+  if [[ $1 == update && $(printf '%s\n' "$version" "$next_version" | sort -V | head -n1) != "$version" ]]; then
+    echo "Refusing a downgrade to $next_version" >&2
+    exit 1
+  fi
+  for name in "${bundle_files[@]}"; do
+    fetch_module "$name" "$stage/$name" "$local_dir" "$1"
+  done
+  if [[ -f /usr/local/bin/one-click ]]; then
+    for setting in ENABLE_VPS REQ_BUFFER VNC_WEB_TIMEOUT AUTO_MITIGATION IPv6_ONLY_2_v4 LOG_VIEWER_SESSION; do
+      value=$(sed -nE "s/^${setting}=(true|false|[0-9]+)([[:space:]]+.*)?$/\1/p" /usr/local/bin/one-click)
+      if [[ $value =~ ^(true|false|[0-9]+)$ ]]; then
+        sed -i -E "s/^${setting}=[^[:space:]]+/${setting}=$value/" "$stage/one-click"
       fi
+    done
+  fi
+  sed -e "s/@VERSION@/$next_version/g;s/@DATE@/$(date +%Y-%m-%d)/g" "$stage/one-click.1" >"$stage/manual"
+  for name in "${bundle_files[@]}" manual one-click; do
+    mode=0755
+    case $name in
+      manual) target=$manpage; mode=0644 ;;
+      one-click) target=/usr/local/bin/one-click ;;
+      one-click.1) target="$cache_dir/$name"; mode=0644 ;;
+      *) target="$cache_dir/$name" ;;
+    esac
+    [[ ! -L "$target" && ( ! -e "$target" || -f "$target" ) ]] || exit 1
+    if [[ -f $target ]]; then cp -p -- "$target" "$stage/old${#changed[@]}"; fi
+    pending=$(mktemp "$target.new.XXXXXXXX")
+    install -m "$mode" "$stage/$name" "$pending"
+    changed+=("$target")
+    mv -fT -- "$pending" "$target"
+    pending=""
+  done
+  committed=1
+  echo "Installed One-Click $next_version."
+)
+load_body() {
+  local name=${1##*/} cache_file=$4 temp
+  if ! module_valid "$name" "$cache_file"; then
+    mkdir -p "$cache_dir"
+    temp=$(mktemp "$cache_dir/.module.XXXXXXXX")
+    if ! fetch_module "$name" "$temp" "" || ! chmod 755 "$temp" || ! mv -fT "$temp" "$cache_file"; then
+      rm -f "$temp"
+      echo "Cannot load $name." >&2
+      exit 1
     fi
   fi
-  if [[ ! -f "$cache_file" ]]; then
-    printf "$red[ERROR]:$reset  %s\n" "Backup module missing after load attempt."
-    return 1
-  fi
-  sed -Ei "13 {s/(Updated: )[^=]* /\1${updated:-} /;s/(Version#: )[^=]* /\1${version:-} /}" "$cache_file" 2>/dev/null || true
-  if [[ "${cache_file##*.}" != "py" ]]; then
+  if [[ "$name" == *.sh ]]; then
+    set --
     source "$cache_file"
   fi
 }
+case "$1" in
+  update-y|--update|update)
+    if [[ $1 != update-y ]]; then
+      read -rp "Update One-Click from the release repository? [y/N] " answer
+      [[ ${answer,,} =~ ^(y|yes)$ ]] || exit 0
+    fi
+    install_bundle update
+    exec /usr/local/bin/one-click setup
+    ;;
+  setup)
+    if [[ $path != /usr/local/bin/one-click ]]; then
+      install_bundle setup
+      exec /usr/local/bin/one-click setup
+    fi
+    mkdir -p "$base"
+    for name in "${bundle_files[@]}"; do
+      if ! module_valid "$name" "$cache_dir/$name" || [[ ! -s $manpage ]]; then
+        install_bundle setup
+        break
+      fi
+    done
+    ;;
+esac
+capture_service_inventory() {
+  local dest=$1 tmp attempt
+  tmp=$(mktemp "$dest.XXXXXXXX") || return 1
+  for attempt in 1 2 3; do
+    if systemctl list-unit-files > "$tmp" && [[ -s $tmp ]]; then
+      mv -f -- "$tmp" "$dest" && return 0
+      break
+    fi
+    sleep 2
+  done
+  rm -f -- "$tmp"
+  echo "Failed to record services" >&2
+  return 1
+}
+if [[ "$1" == setup && ! -f "$base/state/.complete" && ! -s "$base/state/packages.state" ]]; then
+  preinstall_state=$(mktemp -d "$base/.state.XXXXXXXX")
+  if [[ "$pkg_mgr" == "apt" ]]; then
+    dpkg-query -W > "$preinstall_state/packages.state"
+  else
+    rpm -qa > "$preinstall_state/packages.state"
+  fi
+  if [[ -d /etc/nginx ]]; then
+    find /etc/nginx -type f -print0 \
+      | sort -z \
+      | xargs -0 sha256sum \
+    > "$preinstall_state/nginx.state"
+  elif [[ -d /etc/apache2 ]]; then
+    find /etc/apache2 -type f -print0 \
+      | sort -z \
+      | xargs -0 sha256sum \
+    > "$preinstall_state/apache2.state"
+  elif [[ -d /etc/httpd ]]; then
+    find /etc/httpd -type f -print0 \
+      | sort -z \
+      | xargs -0 sha256sum \
+    > "$preinstall_state/httpd.state"
+  fi
+  capture_service_inventory "$preinstall_state/services.state" || { rm -rf -- "$preinstall_state"; exit 1; }
+  ls -1 /etc/systemd/system > "$preinstall_state/systemd_paths.state"
+  getent passwd > "$preinstall_state/users.state"
+  getent group > "$preinstall_state/groups.state"
+  command -v crontab >/dev/null && crontab -l > "$preinstall_state/cron.state" || true
+  if command -v iptables &> /dev/null; then
+    iptables-save > "$preinstall_state/iptables.state"
+  fi
+  if command -v nft &> /dev/null; then
+    nft list ruleset > "$preinstall_state/nft.state"
+  fi
+
+  mkdir -p "$base/state"
+  cp -a "$preinstall_state/." "$base/state/"
+  rm -rf -- "$preinstall_state"
+  touch "$base/state/.complete"
+elif [[ $1 == setup && ! -s $base/state/services.state ]]; then
+  echo "Recovering missing service inventory from current services." >&2
+  capture_service_inventory "$base/state/services.state" || exit 1
+  date -u +%FT%TZ > "$base/state/services.recovered"
+fi
+mkdir -p "$log_dir"
+if [[ $pkg_mgr == apt && ( ! -f $deps_ok || ( $1 == setup && ! -e $base/.core-deps-2 ) ) ]]; then
+  install_dependancies
+  mkdir -p "$base"
+  touch "$deps_ok" "$base/.core-deps-2"
+fi
 # ==== Load Without Calling ====
 # ==== Functions ====
 func_url="https://raw.githubusercontent.com/SiteHUB-NG/One-Click/main/functions.sh"
@@ -540,6 +683,66 @@ backup_func_url=""
 #backup_func_url="https://as214354.network/functions.sh"
 func_cache_file="${cache_dir:-}/functions.sh"
 load_body "$func_url" "$backup_func_url" "$cache_dir" "$func_cache_file"
+if [[ $(declare -f _ocb_start_worker 2>/dev/null || :) == *'expected_hash='* ]]; then
+  _ocb_start_worker() (
+    set -o pipefail
+    local gb_version=$1 id=$2 file ack log pid rc deadline
+    local dir=/etc/one-click/ocb/benchmarks launcher=/usr/local/bin/one-click cache=/var/cache/one-click
+    [[ "$id" =~ ^[a-f0-9]{32}$ && "$gb_version" =~ ^[567]$ ]] || return 2
+    if [[ ! -e "$launcher" && ! -L "$launcher" ]]; then
+      printf 'OCB_NOT_INSTALLED %s\n' "$id"
+      return 78
+    fi
+    _ocb_owned_path "$launcher" && [[ -x "$launcher" && -f "$launcher" ]] &&
+      _ocb_owned_path "$cache" ||
+      { echo "Check the One-Click launcher and cache permissions." >&2; return 1; }
+    for file in functions.sh wordpress.sh scanner.py cron.sh ocb.sh; do
+      [[ -f "$cache/$file" && -s "$cache/$file" ]] && _ocb_owned_path "$cache/$file" ||
+        { echo "Invalid $file. Repair the installed release before running a benchmark." >&2; return 1; }
+    done
+    umask 077
+    for file in /etc/one-click /etc/one-click/ocb "$dir" /var/log/one-click; do
+      [[ -d "$file" ]] || mkdir -- "$file" || return 1
+      _ocb_owned_path "$file" || { echo "Unsafe benchmark directory $file." >&2; return 1; }
+    done
+    for file in "$dir/dispatch.lock" "$dir/job.lock"; do
+      [[ ! -L "$file" && ( ! -e "$file" || -f "$file" ) ]] || return 1
+      if [[ -e "$file" ]]; then _ocb_owned_path "$file" || return 1; fi
+    done
+    exec 7>>"$dir/dispatch.lock" || return 1
+    flock -n 7 || return 75
+    flock -n "$dir/job.lock" true || return 75
+    ack="$dir/.ack-$id"
+    [[ ! -e "$ack" && ! -L "$ack" ]] || return 1
+    log=$(mktemp "/var/log/one-click/bench-$id.XXXXXXXX") || return 1
+    nohup env TERM=xterm-256color DEBIAN_FRONTEND=noninteractive OCB_DISPATCH_ID="$id" \
+      "$launcher" fl "$gb_version" 7>&- </dev/null >>"$log" 2>&1 &
+    pid=$!
+    deadline=$((SECONDS + 120))
+    while (( SECONDS < deadline )); do
+      if [[ -f "$ack" && ! -L "$ack" && "$(<"$ack")" == "$id" ]]; then
+        rm -f -- "$ack" || return 1
+        if [[ -f "$dir/job.state" && "$(<"$dir/job.state")" =~ ^(RUNNING|COMPLETE)$ ]]; then
+          printf 'OCB_ACCEPTED %s\n' "$id"
+          return 0
+        fi
+        echo "Benchmark failed at startup. See $log." >&2
+        return 1
+      fi
+      if ! kill -0 "$pid" 2>/dev/null; then
+        rc=0
+        wait "$pid" || rc=$?
+        echo "Worker exited before acknowledgement (status $rc). See $log." >&2
+        if (( rc == 75 )); then return 75; fi
+        return 1
+      fi
+      sleep 1
+    done
+    kill -TERM "$pid" 2>/dev/null || true
+    echo "Benchmark startup timed out. See $log." >&2
+    return 1
+  )
+fi
 # ==== Guard ====
 scanner_url="https://raw.githubusercontent.com/SiteHUB-NG/One-Click/main/wordpress.sh"
 backup_scanner_url=""
@@ -564,16 +767,13 @@ load_body "$cron_url" "$backup_cron_url" "$cache_dir" "$cron_cache_file"
 # ==== OCB ====
 if [[ ! -f "$pub2" ]]; then
   mkdir -p /etc/one-click/ocb
-  echo "$pub1
-$sysbench_geek
-$priv1 " > "$pub2"
-  chmod 600 "$pub2"
+  ( umask 077; set -C; printf '%s\n' "$pub1" "$sysbench_geek" "$priv1" > "$pub2" ) || [[ -s "$pub2" ]]
 fi
 check_for_updates() {
   local version_check current_version
   current_version="$version"
   version_check="https://raw.githubusercontent.com/SiteHUB-NG/One-Click/main/one-click.sh"
-  remote_version=$(sed -En '/\<version="([0-9.]+)"/s//\1/p' <(curl -sL --connect-timeout 2 "$version_check") | head -1)
+  remote_version=$(sed -En '/\<version="([0-9.]+)"/s//\1/p' <(curl -sL --connect-timeout 2 --max-time 4 "$version_check") | head -1)
   if [[ -z "$remote_version" ]]; then
     error "Could not detect master version"
     return
@@ -586,7 +786,7 @@ check_for_updates() {
       "                  ╚══════════════════════════════════════════════════════════════════╝" " "
   fi
 }
-check_for_updates
+if [[ -t 0 && -t 1 && $1 != setup ]]; then check_for_updates; fi
 if [[ ! -f "/etc/one-click/backup/guard/system_baseline.json" ]]; then
   printf "${yellow}%s${reset}\n" \
     "                  ╔══════════════════════════════════════════════════════════════════╗" \
@@ -602,8 +802,8 @@ fi
 # ==== End Of Dependancies ==== #
 # ==== Load Source Body ====
 warn() {
-  printf "$yellow[WARN]:$reset %s\n" "$@" >&2;
-  _log_write "$yellow[WARN]$reset $*" >&2;
+  printf "${yellow}[WARN]:$reset %s\n" "$@" >&2;
+  _log_write "${yellow}[WARN]$reset $*" >&2;
 }
 # ==== None Essential Modules ====
 # ==== Network Repair ====
@@ -613,7 +813,7 @@ load_net_repair() {
   # ==== Alt Mirror ====
   #local bacup_url="https://as214354.network/net-recovery.sh"
   local cache_file="${cache_dir}/net-recovery.sh"
-  collect_sysinfo
+  collect_sysinfo local-only
   load_body "$url" "$backup_url" "$cache_dir" "$cache_file"
 }
 # ==== System Information ====
@@ -642,7 +842,7 @@ load_recovery() {
   # ==== Alt Mirror ====
   #local bacup_url="https://as214354.network/boot-recovery.sh"
   local cache_file="${cache_dir}/boot-recovery.sh"
-  collect_sysinfo
+  collect_sysinfo local-only
   load_body "$url" "$backup_url" "$cache_dir" "$cache_file"
 }
 # ==== OS Reinstall ====
@@ -651,7 +851,7 @@ load_reinstall() {
   local backup_url=""
   # ==== Alt Mirror ====
   #local bacup_url="https://as214354.network/os_reinstall.sh"
-  local cache_file="${cache_dir}/reinstall.sh"
+  local cache_file="${cache_dir}/os_reinstall.sh"
   collect_sysinfo
   load_body "$url" "$backup_url" "$cache_dir" "$cache_file"
 }
@@ -662,7 +862,7 @@ load_backup() {
   # ==== Alt Mirror ====
   #local bacup_url="https://as214354.network/oc-backup.sh"
   local cache_file="${cache_dir}/oc-backup.sh"
-  collect_sysinfo
+  collect_sysinfo local-only
   load_body "$url" "$backup_url" "$cache_dir" "$cache_file"
 }
 # ==== One-Click Bench ====
@@ -682,7 +882,7 @@ load_rule_engine() {
   # ==== Alt Mirror ====
   #local bacup_url="https://as214354.network/rule_engine.sh"
   local cache_file="${cache_dir}/rule_engine.sh"
-  collect_sysinfo
+  collect_sysinfo local-only
   load_body "$url" "$backup_url" "$cache_dir" "$cache_file"
 }
 #-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#
@@ -692,6 +892,10 @@ if [[ "${1:-}" == "-s" || "${1:-}" == "--sys-info" || "${1:-}" == "sys-info" || 
   sys_info
   exit 0
 fi
+load_pv_drain() {
+  [[ ! -t 0 ]] || { echo "Pipe a stream to --pv-drain." >&2; return 2; }
+  pv >/dev/null
+}
 profile_arg=""
 for arg in "$@"; do
   case "$arg" in
@@ -701,14 +905,6 @@ for arg in "$@"; do
     --profile=*) profile_arg="${arg#*=}"     ;;
   esac
 done
-if [[ "${1:-}" == "--version" ]]; then
-  echo "$version"
-  exit 0
-fi
-# ==== Check root ====
-if [ "$EUID" -ne 0 ]; then
-  die "This script must be run as root."
-fi
 # ==== Firewall Rule Engine - Skip TMUX ====
 if [[ "${1:-}" == "rule-engine" || "${1:-}" == "engine" || "${1:-}" == "firewall" ]]; then
   if [[ -z "${2:-}" ]]; then
@@ -720,8 +916,8 @@ if [[ "${1:-}" == "rule-engine" || "${1:-}" == "engine" || "${1:-}" == "firewall
     exit 1
   fi
   load_rule_engine
-  rule_engine "$2" "${3:-}" "${4:-}"
-  exit 0
+  rule_engine "${@:2}"
+  exit $?
 fi
 # ==== MAIN MENU ====
 one_click_menu() {
@@ -981,8 +1177,8 @@ show_fleet_menu() {
     printf "${blue}├────┼────────────────────────────────┼───────────────────────────────────────────────┤${reset}\n"
     printf "${blue}│ %-12s │ %-40s │ %-55s │${reset}\n" \
       "${magenta}1${blue}"  "${blue}List Fleet Members${blue}"          "${blue}one-click fleet list${blue}" \
-      "${magenta}2${blue}"  "${blue}Basic Fleet Management${blue}"      "${blue}one-click fleet patch <all|node>${blue}" \
-      "${magenta}3${blue}"  "${blue}VPS Cluster Management${blue}"      "${blue}one-click fleet stop <target>${blue}" \
+      "${magenta}2${blue}"  "${blue}Basic Fleet Management${blue}"      "${blue}one-click --vps patch <all|node>${blue}" \
+      "${magenta}3${blue}"  "${blue}VPS Cluster Management${blue}"      "${blue}one-click --vps stop -n <target>${blue}" \
       "${magenta}0${blue}"  "${blue}Back to Main Menu${blue}"           "${blue}return${blue}"
     printf "${blue}└────┴────────────────────────────────┴───────────────────────────────────────────────┘${reset}\n"
     read -rp "${cyan}[USER]:${reset} Select cluster control utility: " sub_ch
@@ -996,7 +1192,7 @@ show_fleet_menu() {
   done
 }
 fleet_manager_menu() {
-  local target name proto src p_port action
+  local target name proto src p_port action peer_to_exclude exclude_peer gb_version
   while true; do
     printf "${blue}┌────┬────────────────────────────────────────┬───────────────────────────────────────────────┐${reset}\n"
     printf "${blue}│ %-12s │ %-48s │ %-55s │${reset}\n" "${magenta}#${blue}" "${yellow}FLEET REPLICATED CLUSTER PLANE${blue}" "${yellow}ORCHESTRATION HOOKS${blue}"
@@ -1012,7 +1208,8 @@ fleet_manager_menu() {
     read -rp "${cyan}[USER]:${reset} Select cluster control utility: " sub_ch
     case "$sub_ch" in
       1)
-	    read -rp "${cyan}[USER]${reset} Would you like to exclude a peer from the benchmark (y|n): " exclude_peer
+	    peer_to_exclude=""
+        read -rp "${cyan}[USER]${reset} Would you like to exclude a peer from the benchmark (y|n): " exclude_peer
 		if [[ "${exclude_peer,,}" =~ ^(y|yes)$ ]]; then
 		  read -rp "${cyan}[USER]${reset} Please enter the virtual machine name(s) to exclude seperated by a comma: " peer_to_exclude
 		fi
@@ -1221,49 +1418,57 @@ if [[ $1 == "menu" ]]; then
 fi
 # ==== Fix Permissions ====
 if [[ "$1" == "--permission-repair" ]]; then
-  fix_domain="$2"
-  [[ -z "$fix_domain" ]] && { error "Usage: repair_site_permissions <domain>"; exit 1; }
-  for type_fix in "wordpress" "sites" "nextcloud" "apps/nodejs"; do
-    if [[ -d "/etc/one-click/${type_fix}/${fix_domain}" ]]; then
+  fix_domain="${2:-}"
+  [[ "$fix_domain" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ && $fix_domain != *..* ]] || { error "Invalid site name."; exit 2; }
+  fix_type=""
+  for type_fix in wordpress sites nextcloud apps/nodejs; do
+    if [[ -f "/etc/one-click/$type_fix/$fix_domain/meta.conf" ]]; then
+      [[ -z "$fix_type" ]] || { error "Multiple sites match $fix_domain."; exit 1; }
       fix_type="$type_fix"
-      break
     fi
   done
-  if [[ -z "$fix_type" ]]; then
-    match=$(find /etc/one-click -type d -path "*/${fix_domain}" -print -quit 2>/dev/null)
-    if [[ -n "$match" ]]; then
-      fix_type=$(echo "$match" | sed -E 's|^/etc/one-click/([^/]+(/[^/]+)?)/'"$fix_domain"'$|\1|')
+  [[ -n "$fix_type" ]] || { error "No installed site found for $fix_domain."; exit 1; }
+  root="/etc/one-click/$fix_type/$fix_domain"
+  [[ $(realpath -e "$root/meta.conf") == "$root/meta.conf" ]] || { error "Invalid metadata location."; exit 1; }
+  load_wordpress
+  read_site_metadata "$root/meta.conf" || exit 1
+  expected_user="${SITE_USER:-}"
+  expected_group="${SITE_GROUP:-}"
+  [[ -n $expected_user && -n $expected_group && $(id -u -- "$expected_user") -gt 0 ]] && getent group "$expected_group" >/dev/null || {
+    error "Missing or invalid account for $fix_domain."; exit 1;
+  }
+  if [[ $fix_type == apps/nodejs ]]; then
+    app_fix_permissions "$fix_domain" || exit 1
+    site_dir="$root/app"
+  else
+    site_dir="${SITE_DIR:-$root/www}"
+    [[ $site_dir == "$root/"* && $(realpath -e "$site_dir") == "$site_dir" && -d $site_dir ]] || { error "Invalid site directory."; exit 1; }
+    for dir in "/run/one-click/$fix_domain" "/var/lib/one-click/$fix_domain" "/var/log/one-click/$fix_domain"; do
+      [[ $(realpath -m "$dir") == "$dir" ]] || { error "Invalid runtime directory."; exit 1; }
+    done
+    install -d -m 0770 -o "$expected_user" -g "$expected_group" "/run/one-click/$fix_domain"
+    install -d -m 0700 -o "$expected_user" -g "$expected_group" "/var/lib/one-click/$fix_domain"/{sessions,tmp}
+    chmod 0700 "/var/lib/one-click/$fix_domain"
+    chown "$expected_user:$expected_group" "/var/lib/one-click/$fix_domain"
+    mkdir -p "/var/log/one-click/$fix_domain"
+    find "$site_dir" -xdev \( -type f -o -type d \) -exec chown -h "$expected_user:$expected_group" {} +
+    if [[ -f $root/private/adminer.php && -d $site_dir/db && ! -L $site_dir/db && -f $site_dir/db/index.php && ! -L $site_dir/db/index.php ]]; then
+      chown root:root "$site_dir/db" "$site_dir/db/index.php"
+      chmod 0755 "$site_dir/db"
+      chmod 0644 "$site_dir/db/index.php"
     fi
   fi
-  [[ -z "$fix_type" ]] && { error "Could not determine installation type for $fix_domain"; exit 1; }
-  mode_ver="$fix_type"
-  meta_file="/etc/one-click/${fix_type}/${fix_domain}/meta.conf"
-  if [[ -f "$meta_file" ]]; then
-    source "$meta_file"
-  else
-    error "Meta file not found: $meta_file"
-    exit 1
+  find "$site_dir" -xdev \( -type f -o -type d \) -perm -0002 -exec chmod o-w {} +
+  registry_file="/etc/one-click/db-manager/sites/$fix_domain.json"
+  secret_file="/etc/one-click/db-manager/secrets/db/$fix_domain.pass"
+  if [[ -f $registry_file && ! -L $registry_file ]]; then
+    chown root:root "$registry_file"
+    chmod 0644 "$registry_file"
   fi
-  expected_user="${SITE_USER:-www-data}"
-  expected_group="${SITE_GROUP:-www-data}"
-  webserver_grp="www-data"
-  [[ -f /etc/redhat-release ]] && webserver_grp="apache"
-  if id "$expected_user" &>/dev/null; then
-    usermod -aG "$webserver_grp" "$expected_user" 2>/dev/null || true
+  if [[ -f $secret_file && ! -L $secret_file ]]; then
+    chown "$expected_user":root "$secret_file"
+    chmod 0400 "$secret_file"
   fi
-  site_dir="${SITE_DIR:-/etc/one-click/${fix_type}/${fix_domain}/www}"
-  registry_file="/etc/one-click/db-manager/sites/${fix_domain}.json"
-  secret_file="/etc/one-click/db-manager/secrets/db/${fix_domain}.pass"
-  mkdir -p "/run/one-click/${fix_domain}" "/var/lib/one-click/${fix_domain}/"{sessions,tmp} "/var/log/one-click/${fix_domain}"
-  chown -R "${expected_user}:${webserver_grp}" "/run/one-click/${fix_domain}"
-  chown -R "${expected_user}:${expected_group}" "/var/lib/one-click/${fix_domain}"
-  chmod 700 "/var/lib/one-click/${fix_domain}"
-  chmod 770 "/run/one-click/${fix_domain}"
-  if [[ -d "$site_dir" ]]; then
-    find "$site_dir" -exec chown "${expected_user}:${expected_group}" {} + 2>/dev/null || true
-  fi
-  [[ -f "$registry_file" ]] && chown "${expected_user}:${webserver_grp}" "$registry_file" 2>/dev/null || true
-  [[ -f "$secret_file" ]]   && chown "${expected_user}:${webserver_grp}" "$secret_file" 2>/dev/null || true
   success "Permissions repair completed for $fix_domain."
   exit 0
 fi
@@ -1323,35 +1528,14 @@ fi
 if [[ "$1" == "flbench" ]]; then
   build_vars
   load_ocb
-  flbench_launch
+  flbench_launch "${2:-}"
   exit 0
 fi
 if [[ "$1" == "fl" ]]; then
   build_vars
   load_ocb
-  swap_file="/etc/one-click/ocb/.gb_swap"
-  created_swap=false
-  if [[ $(free -m | awk '/Mem:/ {print $2}') -lt 3500 ]]; then
-    if [[ ! -f "$swap_file" ]]; then
-      fallocate -l 2G "$swap_file" || dd if=/dev/zero of="$swap_file" bs=1M count=2048
-      chmod 600 "$swap_file"
-      mkswap "$swap_file" &>/dev/null
-      if swapon "$swap_file" &>/dev/null; then
-        created_swap=true
-        trap '
-          swapoff "'"$swap_file"'" &>/dev/null || true;
-          rm -f "'"$swap_file"'";
-        ' EXIT
-      fi
-    fi
-  fi
-  cpu_sys "${2:-}" &
-  if [[ "$created_swap" = true ]]; then
-    trap - EXIT
-    swapoff "$swap_file" &>/dev/null &
-    rm -f "$swap_file"
-  fi
-  exit 0
+  cpu_sys "${2:-}"
+  exit $?
 fi
 # ==== DB Admin ====
 if [[ "$1" == "--db-admin" ]]; then
@@ -1362,11 +1546,11 @@ if [[ "$1" == "--db-admin" ]]; then
 fi
 # ==== Fleet Proxy ====
 if [[ "$1" == "--proxy" ]]; then
-  if [[ "$2" == "--list" || "$2" == "-l" ]]; then
+  if [[ "${2:-}" == "--list" || "${2:-}" == "-l" ]]; then
     fleet_proxy_list
 	exit 0
   fi
-  if [[ "$2" == "help" ]]; then
+  if [[ -z "${2:-}" || $2 == help || $2 == --help || $2 == -h ]]; then
     _fleet_proxy_manage_usage
 	exit 0
   fi
@@ -1383,31 +1567,34 @@ if [[ "$1" == "--proxy" ]]; then
   shift
   target_vm=""
   website=""
-  proto="http"
+  proto=""
   src_port=""
   dest_port=""
   while [[ $# -gt 0 ]]; do
+    [[ -n "${2:-}" && $2 != -* ]] || { error "Missing proxy option value for $1"; exit 2; }
     case "$1" in
-      -t|--target)    target_vm="$2"; shift ;;
-      -w|--website)   website="$2"; shift   ;;
-      -c|--proto)     proto="$2"; shift     ;;
-      -s|--source)    src_port="$2"; shift  ;;
-      -p|--port)      dest_port="$2"; shift ;;
-      *) shift ;;
+      -t|--target)  target_vm="$2" ;;
+      -w|--website) website="$2" ;;
+      -c|--proto)   proto="$2" ;;
+      -s|--source)  src_port="$2" ;;
+      -p|--port)    dest_port="$2" ;;
+      *) error "Unknown proxy option $1"; exit 2 ;;
     esac
+    shift 2
   done
   fleet_proxy_provision "$target_vm" "${website:-}" "${proto-}" "${src_port:-}" "${dest_port:-}"
-  exit 0
+  exit $?
 fi
 # ==== Fleet Hypervisor ====
 if [[ "$1" == "--vps" ]]; then
   if [[ "${ENABLE_VPS,,}" == "false" ]]; then
-    error "VPS creation is not enabled"
+    warn "VPS creation is not enabled"
 	read -rp "${cyan}[USER]${reset} Enable KVM VPS Virtualization now? " enable_virt
 	if [[ "$enable_virt" =~ ^(y|Y|Yes|yes|YES)$ ]]; then
 	  warn "Enabling Virtualization!"
 	  sed -Ei 's/(ENABLE_VPS=)false/\1true/' /usr/local/bin/one-click
-	  success "Virtuaization is now enabled. Enjoy!!"
+      ENABLE_VPS=true
+	  success "Virtualization enabled."
 	else
 	  warn "Auto enable cancelled!" "Enable manually in /usr/local/bin/one-click"
 	  exit 1
@@ -1424,9 +1611,9 @@ if [[ "$1" == "--vps" ]]; then
   fi
   action="${2:-}"
   if [[ "$action" == "patch" ]]; then
-    if [[ -z "${3:-}" ]]; then
+    if [[ -z "${3:-}" || $# -gt 4 || ( $# -eq 4 && "$4" != -f ) ]]; then
       error "Usage: one-click --vps patch <all | host_name> [-f]"
-      return 1
+      exit 1
     fi
     if [[ "$3" != "all" ]]; then
       found=0
@@ -1455,30 +1642,10 @@ if [[ "$1" == "--vps" ]]; then
     exit 0
   fi
   if [[ "$action" == "info" ]]; then
+    if [[ "${3:-}" == -n || "${3:-}" == --name ]]; then set -- "$1" "$2" "${4:-}"; fi
     if [[ -z "${3:-}" ]]; then
       error "Usage: one-click --vps info <vps_name>"
-      return 1
-    fi
-	if [[ "$3" != "all" ]]; then
-      found=0
-      shopt -s nullglob
-      state_files=("/etc/one-click/fleet/state"/*.conf)
-      shopt -u nullglob
-      for file in "${state_files[@]}"; do
-        filename="${file##*/}"
-        peer_name="${filename%.conf}"
-        if [[ "$3" == "$peer_name" ]]; then
-          success "$3 found in inventory"
-          found=1
-        fi
-      done
-      if [[ "$found" -eq 0 ]]; then
-        error "$3 not found in inventory"
-        warn "Please use a valid fleet peer"
-        exit 1
-      fi
-    else
-      warn "Executing commands on all fleet members"
+      exit 1
     fi
     fleet_vps_info "$3"
 	exit 0
@@ -1526,8 +1693,9 @@ if [[ "$1" == "--vps" ]]; then
   network_mode="nat"
   base_image_name=""
   disk_size=""
-  vps_ram="2048"
-  vps_cpu="2"
+  vps_ram=""
+  vps_cpu=""
+  if [[ $action == create ]]; then vps_ram=2048; vps_cpu=2; fi
   public_ip=""
   raw_password=""
   language=""
@@ -1535,16 +1703,10 @@ if [[ "$1" == "--vps" ]]; then
   import_state=""
   snap_action=""
   while [[ $# -gt 0 ]]; do
-    if [[ "$action" == "snapshot" ]]; then
-      case "${1:-}" in
-        --action|-n|--name|-t|--target)
-          if [[ $# -lt 2 || -z "${2:-}" || "${2:-}" == -* ]]; then
-            error "Missing value for snapshot option: $1"
-            exit 1
-          fi
-          ;;
-      esac
-    fi
+    case "$1" in
+      -n|--name|-t|--target|-m|--mode|-i|--image|-d|--disk|-w|--password|-r|--ram|-c|--cpu|-p|--ip|-l|--language|-v|--virt|--import-state|--action)
+        [[ -n "${2:-}" && $2 != -* ]] || { error "Missing value for $1"; exit 2; } ;;
+    esac
     case "${1:-}" in
       -n|--name)     vps_name="$2"        ; shift 2 ;;
       -t|--target)   target_host="$2"     ; shift 2 ;;
@@ -1576,7 +1738,7 @@ if [[ "$1" == "--vps" ]]; then
         fi
         snap_action="$1"
         shift 1 ;;
-      -f|--full)     force_flag="$2"      ; shift 2 ;;
+      -f|--full) force_flag=1; shift ;;
       *) error "Unknown CLI argument parameter passed: $1"; exit 1 ;;
     esac
   done
@@ -1634,7 +1796,7 @@ if [[ "$1" == "--vps" ]]; then
         exit 1
       fi
 	  ###===END_WIN_BUILD===###
-      fleet_vps_reinstall "$vps_name" "$base_image_name" "$raw_password" "${language:-"en-GB"}" "$reinstall_ip" "$is_windows"
+      fleet_vps_reinstall "$vps_name" "$base_image_name" "$raw_password" "${language:-"en-GB"}" "$reinstall_ip" "$is_windows" "${reinstall_port:-22}"
       exit 0
       ;;
     backup)
@@ -1660,6 +1822,7 @@ if [[ "$1" == "--vps" ]]; then
         warn "Executing commands on all fleet members"
       fi
       fleet_vps_backup "$snap_action" "$target_host" "$vps_name"
+      exit $?
       ;;
     snapshot)
       case "$snap_action" in
@@ -1731,10 +1894,16 @@ if [[ "$1" == "--vps" ]]; then
         echo "Usage: one-click --vps create -n <name> -t <target> -i <image> -d <disk_size> [-m nat|public] [-r ram_mb] [-c cpus] --password <password>"
         exit 1
       fi
+      if [[ $target_host == localhost ]]; then target_host=$(hostname -s); fi
+      [[ "$network_mode" == nat || "$network_mode" == public ]] || die "Use nat or public networking."
+      [[ $vps_name =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$ && $target_host =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || die "Invalid guest or host name."
+      [[ $vps_cpu =~ ^[1-9][0-9]{0,3}$ && $vps_ram =~ ^[1-9][0-9]{0,7}[MmGg]?$ && $disk_size =~ ^[1-9][0-9]{0,6}[Gg]$ ]] || die "Invalid CPU, RAM or disk size."
+      disk_size="${disk_size^^}"
+      [[ -z $virt_mac || $virt_mac =~ ^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$ ]] || die "Invalid MAC address."
 	  if [[ "$base_image_name" =~ (win\b|windows) && "$vps_cpu" -lt 2 ]]; then
 	    die "Windows installations require a minimum of 2 Cores"
 	  fi
-	  if [[ "$base_image_name" =~ (win\b|windows) && "$vps_ram" -lt 2047 ]]; then
+	  if [[ "$base_image_name" =~ (win\b|windows) && "$(normalize_memory "$vps_ram")" -lt 2047 ]]; then
 	    die "Windows installations require a minimum of 2GB RAM"
 	  fi
 	  if [[ "$base_image_name" =~ (win\b|windows) && "${disk_size/G}" -lt 12 ]]; then
@@ -1744,13 +1913,11 @@ if [[ "$1" == "--vps" ]]; then
         error "Public network bridge mode requested, but no valid manual external --ip argument was specified."
         exit 1
       fi
-      init_check_cmd="[ -d '/etc/one-click/virtualization/images' ]"
       target_url=""
       resolved_filename=""
       case "${base_image_name,,}" in
 	    http://*|https://*)
           target_url="$base_image_name"
-          local clean_basename
           clean_basename=$(basename "${base_image_name%%\?*}")
           if [[ -z "$clean_basename" ]]; then
             resolved_filename="custom_input_source.img"
@@ -1874,12 +2041,13 @@ if [[ "$1" == "--vps" ]]; then
           resolved_filename="$base_image_name"
           ;;
       esac
+      [[ $resolved_filename =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || die "Invalid image filename."
       master_image_source="/etc/one-click/virtualization/images/${resolved_filename}"
       # ==== TMUX Call ====
       session="one-click-$vps_name"
       flag="seen"
       path="$(realpath "$0")"
-      if [[ -z "${!flag:-}" ]]; then
+      if [[ -t 0 && -t 1 && -z "${!flag:-}" ]]; then
         if tmux has-session -t "$session" 2>/dev/null; then
           echo "One-Click is already running."
           echo "${cyan}Attach with: tmux attach -t ${session}${reset}"
@@ -1900,11 +2068,13 @@ if [[ "$1" == "--vps" ]]; then
             error "Migration state VPS name does not match create target '$vps_name'."
             exit 1
           }
-          printf -v import_state_q '%q' "$import_state"
-          tmux_cmd="env $flag=1 bash /usr/local/bin/one-click --vps create --name '$vps_name' --target '$target_host' --mode '$network_mode' -i '$base_image_name' -d '$disk_size' --password '$raw_password' -r '$vps_ram' -c '$vps_cpu' -p '$public_ip' -v '${virt_mac:-}' --import-state $import_state_q"
-        else
-          tmux_cmd="env $flag=1 bash /usr/local/bin/one-click --vps create --name '$vps_name' --target '$target_host' --mode '$network_mode' -i '$base_image_name' -d '$disk_size' --password '$raw_password' -r '$vps_ram' -c '$vps_cpu' -p '$public_ip' -v '${virt_mac:-}'; exec bash"
         fi
+        worker=(env seen=1 bash "$path" --vps create --name "$vps_name" --target "$target_host" --mode "$network_mode" -i "$base_image_name" -d "$disk_size" -r "$vps_ram" -c "$vps_cpu")
+        [[ -z $raw_password ]] || worker+=(--password "$raw_password")
+        [[ -z $import_state ]] || worker+=(--import-state "$import_state")
+        [[ -z $public_ip ]] || worker+=(-p "$public_ip")
+        [[ -z $virt_mac ]] || worker+=(-v "$virt_mac")
+        printf -v tmux_cmd '%q ' "${worker[@]}"
         printf '%s\n' \
           "                                                ${cyan}━━━━━━━━━━━━━━━━━━━━━━━━━━" \
           "${bold}${blue}One-Click is opening inside TMUX. Attach with: ${red}▶ ${yellow}tmux attach -t $session${red} ◀" \
@@ -1924,12 +2094,6 @@ if [[ "$1" == "--vps" ]]; then
         tmux new-session -s "$session" "$tmux_cmd"
         exit 0
       fi
-      tmux set -g mouse on || true
-      tmux set -g mode-keys vi || true
-      tmux set -g allow-rename off || true
-      tmux set -g automatic-rename off || true
-      tmux set -g default-terminal "tmux-256color" || true
-      tmux set -g terminal-overrides ',xterm-256color:Tc' || true
       migration_create_guard=0
       if [[ -n "$import_state" ]]; then
         [[ -f "$import_state" ]] && jq empty "$import_state" >/dev/null 2>&1 || {
@@ -1975,11 +2139,11 @@ if [[ "$1" == "--vps" ]]; then
       fi
 	  if [[ ! -f "$master_image_source" ]]; then
 	    if [[ "${base_image_name,,}" =~ win|windows ]]; then
-		  fleet_vps_image_fetch "$target_url" "$resolved_filename" 1 "$target_host" "$raw_password"
+		  fleet_vps_image_fetch "$target_url" "$resolved_filename" 1 "$target_host" "$raw_password" || exit 1
 		  base_image_name="$resolved_filename"
         elif [[ -n "$target_url" ]]; then
           info "Shorthand image profile alias detected. Auto-fetching target base cloud image."
-          fleet_vps_image_fetch "$target_url" "$resolved_filename" 0 "$target_host"
+          fleet_vps_image_fetch "$target_url" "$resolved_filename" 0 "$target_host" || exit 1
           base_image_name="$resolved_filename"
         else
           warn "Image asset '$base_image_name' not cached and no cloud download URL exists."
@@ -1991,15 +2155,6 @@ if [[ "$1" == "--vps" ]]; then
       else
         base_image_name="$resolved_filename"
       fi
-	  vps_state=$(one-click fleet verify | sed -Eun "s/${vps_name}\b[^O]*(.*)/\1/p" || true) &> /dev/null
-	  if [[ "$vps_state" =~ OFFLINE ]]; then
-	    warn "$vps_name is offline."
-		read -rp "${cyan}[USER]${reset} Start $vps_name (y|n): " start_vm
-		start_vm="${start_vm,,}"
-		if [[ "$start_vm" =~ ^(y|yes)$ ]]; then
-          one-click --vps start -n "$vps_name"
-		fi
-	  fi
 	  if [[ -n "$public_ip" ]]; then
         read -rp "${cyan}[USER]${reset} Please provide the subnet mask prefix/CIDR for ${public_ip} (default: 24): " cidr
         cidr="${cidr#/}"
@@ -2010,17 +2165,6 @@ if [[ "$1" == "--vps" ]]; then
         v_mac="${v_mac,,}"
         if [[ "${v_mac:-}" =~ ^(yes|y)$ ]]; then
           read -rp "$(tput setaf 67)[VMAC]${reset} Enter the Virtual MAC provided by ${ip_upstream:-upstream}: " virt_mac
-        fi
-      fi
-	  if [[ "$target_host" == "$(hostname -s)" ]]; then
-        if ! eval "$init_check_cmd" &>/dev/null; then
-          info "Local environment uninitialized. Triggering virtualization engine setup."
-          fleet_vps_init || exit 1
-        fi
-      else
-        if ! ansible "$target_host" -i /etc/one-click/fleet/inventory.yml -u oneclick --become -m shell -a "$init_check_cmd" &>/dev/null; then
-          info "Target node [$target_host] is uninitialized. Running remote cluster hypervisor orchestration."
-          fleet_vps_init || exit 1
         fi
       fi
 	  cat << 'EOF'
@@ -2038,7 +2182,7 @@ __     ___      _        _____             _
                                      |___/
 EOF
       if [[ -n "$import_state" ]]; then
-        if ( fleet_vps_provision "$vps_name" "$target_host" "$network_mode" "$base_image_name" "$disk_size" "$raw_password" "$vps_ram" "$vps_cpu" "$public_ip" ); then
+        if ( fleet_vps_provision "$vps_name" "$target_host" "$network_mode" "$base_image_name" "$disk_size" "$raw_password" "$vps_ram" "$vps_cpu" "$public_ip" "$virt_mac" ); then
           :
         else
           provision_rc=$?
@@ -2084,7 +2228,7 @@ EOF
         ( sleep 0.5 && tmux kill-session -t "$session" 2>/dev/null || true ) &
         exit 0
       fi
-      if ! fleet_vps_provision "$vps_name" "$target_host" "$network_mode" "$base_image_name" "$disk_size" "$raw_password" "$vps_ram" "$vps_cpu" "$public_ip"; then
+      if ! fleet_vps_provision "$vps_name" "$target_host" "$network_mode" "$base_image_name" "$disk_size" "$raw_password" "$vps_ram" "$vps_cpu" "$public_ip" "$virt_mac"; then
         error "VPS provisioning failed."
         exit 1
       fi
@@ -2105,17 +2249,13 @@ EOF
         echo "Usage: one-click --vps edit -n <vps_name> -t <target_host> [-r new_ram] [-c new_cpus] [-d expand_disk]"
         exit 1
       fi
-      if [[ -n "$vps_ram" ]]; then
-        mod_flags="${mod_flags:-} -r $vps_ram"
-      fi
-      if [[ -n "$vps_cpu" ]]; then
-        mod_flags="${mod_flags:-} -c $vps_cpu"
-      fi
-      if [[ -n "$disk_size" ]]; then
-        mod_flags="${mod_flags:-} -d $disk_size"
-      fi
-      fleet_vps_modify "$vps_name" "$target_host" $mod_flags
-      exit 0
+      mod_flags=()
+      [[ -z $vps_ram ]] || mod_flags+=(-r "$vps_ram")
+      [[ -z $vps_cpu ]] || mod_flags+=(-c "$vps_cpu")
+      [[ -z $disk_size ]] || mod_flags+=(-d "$disk_size")
+      (( ${#mod_flags[@]} )) || die "Specify a change to RAM, CPU or disk."
+      fleet_vps_modify "$vps_name" "$target_host" "${mod_flags[@]}"
+      exit $?
       ;;
     start)
       if [[ -z "$vps_name" ]]; then
@@ -2152,13 +2292,13 @@ EOF
       . "/etc/one-click/fleet/controller.env"
       if [[ "${sys_ip:-}" != "${CONTROLLER_IP:-}" ]]; then
         error "Security Violation: Patch operations can only be executed directly from the Controller."
-        return 1
+        exit 1
       fi
       if [[ -z "$target_host" ]]; then
         error "Usage: one-click --vps patch <all | host_name> [-f]"
-        return 1
+        exit 1
       fi
-      local ansible_target=""
+      ansible_target=""
       if [[ "$target_host" == "all" ]]; then
         ansible_target="all"
         info "Preparing fleet-wide maintenance patch across all active clusters."
@@ -2166,7 +2306,7 @@ EOF
         ansible_target="$target_host"
         info "Patch will be carried out for [$ansible_target]."
       fi
-      local patch_cmd=""
+      patch_cmd=""
       if [[ "$force_flag" == "-f" ]]; then
         warn "FULL PATCH: This will patch the entire system."
         patch_cmd="
@@ -2200,7 +2340,7 @@ EOF
         success "Maintenance pipeline complete. Target scope [$target_scope] updated successfully."
       else
         error "Patch execution pipeline completed with unhandled host runtime exceptions."
-        return 1
+        exit 1
       fi
       exit 0
       ;;
@@ -2227,8 +2367,9 @@ if [[ "${1:-}" == "--wireguard" ]]; then
   exit 0
 fi
 # ==== Site Migrations ====
+if [[ "${1:-}" == fleet && "${2:-}" =~ ^(mv|clone-site|restore-site|site-export)$ ]]; then shift; fi
 if [[ "${1:-}" == "clone-site" ]]; then
-  if [[ -z "$2" || -z "${3:-}" ]]; then
+  if [[ -z "${2:-}" || -z "${3:-}" ]]; then
     printf '%s\n' \
     "${red}╔════════════════════════════════════════════════════════╗${reset}" \
     "${red}║${reset} ${cyan}Usage:${reset} one-click clone-site website peer               ${red}║${reset}" \
@@ -2270,7 +2411,7 @@ if [[ "$1" == "site-export" ]]; then
 fi
 # ==== Site Restores ====
 if [[ "$1" == "restore-site" ]]; then
-  if [[ -z "$2" || -z "${3:-}" ]]; then
+  if [[ -z "${2:-}" || -z "${3:-}" ]]; then
     printf '%s\n' \
     "${red}╔════════════════════════════════════════════════════════╗${reset}" \
     "${red}║${reset} ${cyan}Usage:${reset} one-click restore-site website peer             ${red}║${reset}" \
@@ -2392,7 +2533,7 @@ if [[ "$1" == "fleet" ]]; then
     fleet_migrate_controller "$3"
 	exit 0
   fi
-  if [[ "$2" == "--init" ]]; then
+  if [[ "$2" == "--init" || "$2" == init ]]; then
     if [[ -f "$fleet_root/.initialized" ]]; then
       error "Init has already been run!"
       exit 1
@@ -2431,6 +2572,7 @@ if [[ "$1" == "fleet" ]]; then
     else
       warn "Executing commands on all fleet members"
     fi
+    [[ $# == 4 ]] || die 'Quote the complete Fleet rule as one argument.'
     fleet_rule_engine "$3" "$4"
     exit 0
   fi
@@ -2717,8 +2859,8 @@ if [[ "$1" == "fleet" ]]; then
       warn "Executing commands on all fleet members"
     fi
     rm -f /tmp/fleet_raw_token
-    fleet_raw "$3" "$4"
-    exit 0
+    fleet_raw "$3" "${*:4}"
+    exit $?
   fi
   if [[ -n "$2" ]]; then
      printf '%s\n' \
@@ -2733,50 +2875,6 @@ if [[ "$1" == "fleet" ]]; then
   fi
   exit
 fi
-# ==== Auto Update ====
-if [[ "$1" == "update-y" ]]; then
-  if command -v one-click >/dev/null 2>&1; then
-    mkdir -p /etc/one-click/upgrade-staging/modules
-    warn "This will update one-click to the latest version $remote_version"
-    update_version=y
-    if [[ "$update_version" == "y" || "$update_version" == "yes" ]]; then
-      mv -f /usr/local/bin/one-click /etc/one-click/upgrade-staging/one-click
-      mv -f "$manpage" /etc/one-click/upgrade-staging$(basename "$manpage")
-      cp -R "$cache_dir/"* /etc/one-click/upgrade-staging/modules/ 2>/dev/null
-      rm -rf "$cache_dir"
-      if curl -fsSL https://raw.githubusercontent.com/SiteHUB-NG/One-Click/main/one-click.sh -o /usr/local/bin/one-click ; then
-        if [[ ! -s "$manpage" ]]; then
-          wget -P "$man_dir" "$one_click_1" &> /dev/null
-		  if ! mandb > /dev/null; then
-		    $pkg_mgr -y install man-db
-		  fi
-          mandb -q &> /dev/null
-        fi
-        if [[ ! -f /usr/local/bin/one-click ]]; then
-          error "Upgrade failed"
-          warn "Reverting old version"
-          mkdir -p "$cache_dir/"
-          mv -f /etc/one-click/upgrade-staging/modules/ "$cache_dir/" 2>/dev/null
-          mv -f /usr/local/bin/one-click/one-click /etc/one-click/upgrade-staging/
-          mv -f /etc/one-click/upgrade-staging$(basename "$manpage") "$manpage"
-          exit 1
-        fi
-        success "Successfully updated to $remote_version"
-        chmod +x /usr/local/bin/one-click
-        rm -rf /etc/one-click/upgrade-staging/
-        exit 0
-      else
-        error "Upgrade Failed. Reverting changes"
-        mv -f /etc/one-click/upgrade-staging/one-click /usr/local/bin/one-click
-        cp -R /etc/one-click/upgrade-staging/var/ /var
-        mv -f /etc/one-click/upgrade-staging/$(basename "$manpage") "$manpage"
-        success "Revert successful"
-      fi
-    else
-      warn "Version update has been cancelled." "Please update at your nearest opportunity"
-    fi
-  fi
-fi
 if [[ "$1" == "--dns" ]]; then
   load_wordpress
   build_vars
@@ -2784,10 +2882,11 @@ if [[ "$1" == "--dns" ]]; then
   exit 0
 fi
 # ==== [INFORMATIONAL]: AUTOMATION CALLS. FIRES FROM HERE ==== ###############################
-if [[ "${flag:-}" == "-z" ]] && (( ${non_interactive:-} )) && [[ -n "$profile_arg" ]]; then ##
-  export non_interactive=1                                                                  ##
-  export backup_dest="$backup_dest"                                                         ##
-  export config="${profiles}/${profile_arg}.conf"                                           ##
+if [[ "${flag:-}" == "-z" ]] && (( ${non_interactive:-0} )); then
+  [[ "$profile_arg" =~ ^[A-Za-z0-9_-][A-Za-z0-9_.-]*$ ]] || die "A valid backup profile is required."
+  export non_interactive=1 profile_name="$profile_arg" backup_dest="${backup_dest:-}"
+  export config="${profiles%/}/$profile_name.conf"
+  [[ -f $config && ! -L $config ]] || die "Backup profile not found."
   load_backup                                                                               ##
   backup                                                                                    ##
   exit 0                                                                                    ##
@@ -2850,7 +2949,7 @@ _one_click() {
   cmds["--nodejs-admin"]=""
   cmds["--dns"]=""
   cmds["--vps"]="'create' 'edit' 'delete' 'reinstall' 'snapshot' 'backup' 'view' 'migrate' 'import' 'export' 'patch' 'info' 'list' 'menu' 'start' 'stop' 'restart' 'pause' 'resume' 'clone' 'console'"
-  cmds["--wireguard"]="'add' 'delete' 'add-user' 'delete-user' 'view'"
+  cmds["--wireguard"]="'add-user' 'add-device' 'add-profile' 'delete-user' 'del-user' 'remove-user' 'rm-user' 'view'"
   cmds["--nextcloud-create"]=""
   cmds["--nextcloud-admin"]=""
   cmds["--proxy"]=""
@@ -3013,7 +3112,7 @@ _one_click() {
   cmds["--vps"]="'create' 'edit' 'delete' 'reinstall' 'snapshot' 'backup' 'view' 'migrate' 'import' 'export' 'patch' 'info' 'list' 'menu' 'start' 'stop' 'restart' 'pause' 'resume' 'clone' 'console'"
   cmds["--nextcloud-create"]=""
   cmds["--nextcloud-admin"]=""
-  cmds["--wireguard"]="'add' 'delete' 'add-user' 'delete-user' 'view'"
+  cmds["--wireguard"]="'add-user' 'add-device' 'add-profile' 'delete-user' 'del-user' 'remove-user' 'rm-user' 'view'"
   cmds["--proxy"]=""
   cmds["--ssh"]=""
   cmds["--console"]=""
@@ -3140,11 +3239,11 @@ map_one_click() {
       bench)              echo "--bench"       ;;
       bench-sys)          echo "-bench-cpu"    ;;
       engine)             echo "$i"            ;;
-      net-repair)         echo "--repair"      ;;
+      net-repair|repair)         echo "--repair"      ;;
       net)                echo "--net"         ;;
       net-info)           echo "--net"         ;;
       reinstall)          echo "--reinstall"   ;;
-      recovery)           echo "--recovery"    ;;
+      recovery|boot-recovery)           echo "--recovery"    ;;
       rule-engine)        echo "$i"            ;;
       cron)               echo "--cron"        ;;
       logs)               echo "--log"         ;;
@@ -3154,7 +3253,7 @@ map_one_click() {
       --wp-admin)         echo "-wm"           ;;
       --wp-create)        echo "-wp"           ;;
       --web-create)       echo "-st"           ;;
-      --web-admin)        echo "-st-backup"    ;;
+      --web-admin|--web-backup)        echo "-st-backup"    ;;
       --php)              echo "-php"          ;;
       --nodejs-create)    echo "-nodejs"       ;;
       --nodejs-admin)     echo "-njs-admin"    ;;
@@ -3162,23 +3261,15 @@ map_one_click() {
       --nextcloud-create) echo "-nextcloud"    ;;
       --nextcloud-admin)  echo "-next-admin"   ;;
       --ssl)              echo "-ssl"          ;;
-      --wp)               echo "-backup"       ;;
+      --wp|--wp-backup)               echo "-backup"       ;;
       *)                  echo "$i"            ;;
     esac
   done
 }
-# ==== Pull manpage ====
-if [[ ! -s "$manpage" ]]; then
+if [[ ! -s $manpage ]]; then
   mkdir -p "$man_dir"
-  wget -P "$man_dir" "$one_click_1"
-  sed -Ei "s/@VERSION@/$version/g;s/@DATE@/$(date +%Y-%m-%d)/g" "$manpage"
-  if mandb -q; then
-    info "1 man subdirectory contained newer manual pages." \
-      "1 manual page was added." "0 stray cats were added." \
-      "0 old database entries were purged."
-  else
-    error "Failed to add man page."
-  fi
+  fetch_module one-click.1 "$manpage" ""
+  sed -i "s/@VERSION@/$version/g;s/@DATE@/$(date +%Y-%m-%d)/g" "$manpage"
 fi
 # ==== Install ====
 if ! command -v 'one-click' >/dev/null 2>&1; then
@@ -3187,7 +3278,7 @@ if ! command -v 'one-click' >/dev/null 2>&1; then
     exec '/usr/local/bin/one-click' "$@"
   fi
 fi
-set -- $(map_one_click "$@")
+set -- "$(map_one_click "$1")" "${@:2}"
 if [[ -d "/usr/share/bash-completion/bash_completion.d" ]]; then
   source "$tab_complete"
 elif [[ -d "/usr/share/bash-completion/completions/" ]]; then
@@ -3205,7 +3296,7 @@ init_secret_key
 session="one-click"
 arg="$*"
 flag="seen"
-if [[ -z "${!flag:-}" ]]; then
+if [[ $1 != setup && -t 0 && -t 1 && -z "${!flag:-}" ]]; then
   # ==== If session already exists, don't relaunch ====
   if tmux has-session -t "$session" 2>/dev/null; then
     echo "One-Click is already running."
@@ -3218,19 +3309,8 @@ if [[ -z "${!flag:-}" ]]; then
   printf '%s' "Launching a TMUX session for One-Click"
   for i in {1..13}; do printf '.'; sleep 0.3; done
   echo
-  tmux new-session -s "$session" "env $flag=1 bash '${path}' '$1' '${2:-}'; exec bash"
-  printf '%s\n' \
-    "                                                ${cyan}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━" \
-    "${bold}${blue}One-Click is opening inside TMUX. Attach with: ${red}▶ ${yellow}tmux attach -t $session${red} ◀" \
-    "                                                ${cyan}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${reset}"
-  # ==== Enable TMUX features ====
-  tmux set -g mouse on
-  tmux set -g mode-keys vi
-  tmux set -g allow-rename off
-  tmux set -g automatic-rename off
-  tmux set -g default-terminal "tmux-256color"
-  tmux set -g terminal-overrides ',xterm-256color:Tc'
-  exit 0
+  printf -v menu_cmd '%q ' env seen=1 bash "$path" "$@"
+  exec tmux new-session -s "$session" "$menu_cmd"
 fi
 #################################*******************#################################
 #################################* RUN MAIN SCRIPT *#################################
@@ -3244,65 +3324,20 @@ if [[ $# -gt 0 ]]; then
       ;;
     -c|--bench)
       load_ocb
-      swap_file="/etc/one-click/ocb/.gb_swap"
-      created_swap=false
-      if [[ $(free -m | awk '/Mem:/ {print $2}') -lt 3500 ]]; then
-        if [[ ! -f "$swap_file" ]]; then
-          fallocate -l 2G "$swap_file" || dd if=/dev/zero of="$swap_file" bs=1M count=2048
-          chmod 600 "$swap_file"
-          mkswap "$swap_file" &>/dev/null
-          if swapon "$swap_file" &>/dev/null; then
-            created_swap=true
-            trap '
-              swapoff "'"$swap_file"'" &>/dev/null || true;
-              rm -f "'"$swap_file"'";
-            ' EXIT
-          fi
-        fi
-      fi
-	  run_ocb_pipe "${2:-}"
-      shift
-      if [[ "$created_swap" = true ]]; then
-        trap - EXIT
-        swapoff "$swap_file" &>/dev/null || true
-        rm -f "$swap_file"
+      if [[ "${2:-}" == --check-api ]]; then
+        ocb_check_api "${@:3}"
+      elif [[ "${2:-}" == --retry-publish ]]; then
+        ocb_retry_publish
+      else
+        run_ocb_pipe "${2:-}"
       fi
       ;;
     -bench-cpu)
       load_ocb
-	  swap_file="/etc/one-click/ocb/.gb_swap"
-      created_swap=false
-      if [[ $(free -m | awk '/Mem:/ {print $2}') -lt 3500 ]]; then
-        if [[ ! -f "$swap_file" ]]; then
-          fallocate -l 2G "$swap_file" || dd if=/dev/zero of="$swap_file" bs=1M count=2048
-          chmod 600 "$swap_file"
-          mkswap "$swap_file" &>/dev/null
-          if swapon "$swap_file" &>/dev/null; then
-            created_swap=true
-            trap '
-              swapoff "'"$swap_file"'" &>/dev/null || true;
-              rm -f "'"$swap_file"'";
-            ' EXIT
-          fi
-        fi
-      fi
-      if [[ "$created_swap" = true ]]; then
-        trap - EXIT
-        swapoff "$swap_file" &>/dev/null || true
-        rm -f "$swap_file"
-      fi
       cpu_sys "${2:-}"
-      shift
-      if [[ "$created_swap" = true ]]; then
-        trap - EXIT
-        swapoff "$swap_file" &>/dev/null || true
-        rm -f "$swap_file"
-      fi
       ;;
     -d|--pv-drain)
       load_pv_drain
-      load_pv_drain
-      shift
       ;;
     -e|--engine)
       load_rule_engine
@@ -3330,48 +3365,6 @@ if [[ $# -gt 0 ]]; then
       ;;
     --log)  log_browser_menu ;;
     --cron) cron_menu        ;;
-    -r|--update)
-      if command -v one-click >/dev/null 2>&1; then
-        mkdir -p /etc/one-click/upgrade-staging/modules
-        warn "This will update one-click to the latest version $remote_version"
-        read -rp "${cyan}[USER]${reset} Please confirm you are happy to proceed? (y|n): " update_version
-        update_version="${update_version,,}"
-        rm -f /tmp/skip_prompt
-        if [[ "$update_version" == "y" || "$update_version" == "yes" ]]; then
-          mv -f /usr/local/bin/one-click /etc/one-click/upgrade-staging/one-click
-          mv -f "$manpage" /etc/one-click/upgrade-staging$(basename "$manpage")
-          cp -R "$cache_dir/"* /etc/one-click/upgrade-staging/modules/ 2>/dev/null
-          rm -rf "$cache_dir"
-          if curl -fsSL https://raw.githubusercontent.com/SiteHUB-NG/One-Click/main/one-click.sh -o /usr/local/bin/one-click ; then
-            if [[ ! -s "$manpage" ]]; then
-              wget -P "$man_dir" "$one_click_1" &> /dev/null
-              mandb -q &> /dev/null
-            fi
-            if [[ ! -f /usr/local/bin/one-click ]]; then
-              error "Upgrade failed"
-              warn "Reverting old version"
-              mkdir -p /var/cache/one-click/
-              mv -f /etc/one-click/upgrade-staging/modules/ /var/cache/one-click/ 2>/dev/null
-              mv -f /usr/local/bin/one-click /etc/one-click/upgrade-staging/
-              mv -f /etc/one-click/upgrade-staging$(basename "$manpage") "$manpage"
-              exit 1
-            fi
-            success "Successfully updated to $remote_version"
-            chmod +x /usr/local/bin/one-click
-            rm -rf /etc/one-click/upgrade-staging/
-            exit 0
-          else
-            error "Upgrade Failed. Reverting changes"
-            mv -f /etc/one-click/upgrade-staging/one-click /usr/local/bin/one-click
-            cp -R /etc/one-click/upgrade-staging/var/ /var
-            mv -f /etc/one-click/upgrade-staging/$(basename "$manpage") "$manpage"
-            success "Revert successful"
-          fi
-        else
-          warn "Version update has been cancelled." "Please update at your nearest opportunity"
-        fi
-      fi
-      ;;
     -u|--uninstall)
       if command -v one-click >/dev/null 2>&1; then
         warn "This will completely remove One-Click and all related files."
@@ -3450,20 +3443,25 @@ if [[ $# -gt 0 ]]; then
             protected_parent["$file"]=1
           done
         done
-        owned=("$base" "$manpage" "$cache_dir" "$(command -v one-click)")
-        if [[ -d /usr/share/bash-completion/bash_completion.d ]]; then
-          owned+=("$tab_complete")
-        elif [[ -d /usr/share/bash-completion/completions/ ]]; then
-          owned+=("$tab_complete2" /etc/nginx/one-click)
+        ledger="$base/virtualization/inventory.json"
+        if [[ -e "$ledger" ]] && ! jq -e 'type == "array" and length == 0' "$ledger" >/dev/null; then
+          die "VPS records exist or inventory is unreadable. Preserve the guests before uninstalling."
         fi
-        scan_paths=()
-        for root in /etc /var /run /opt /srv; do
-          [[ ! -d "$root" ]] || scan_paths+=("$root")
+        for vps_data in "$base/virtualization/storage" "$base/virtualization/backups"; do
+          [[ -d "$vps_data" ]] || continue
+          vps_entry=$(find "$vps_data" -mindepth 1 -print -quit) || die "Cannot check $vps_data for guest data."
+          [[ -z $vps_entry ]] || die "Preserve the guest data in $vps_data before uninstalling."
         done
-        find "${scan_paths[@]}" \( -path /var/www -o -path "$base" -o -path "$cache_dir" \) -prune -o \
-          \( -iname '*one-click*' -o -path '/etc/nginx/sites-enabled/*' -o \
-             -path '/etc/nginx/conf.d/*' -o -path '/etc/apache2/sites-enabled/*' -o \
-             -path '/etc/httpd/conf.d/*' \) -print0 > "$work_dir/candidates"
+        owned=("$base" "$manpage" "$cache_dir" /usr/local/bin/one-click "$log_dir" "$tab_complete" "$tab_complete2")
+        for file in /etc/cron.d/db-manager /etc/cron.d/one-click-{wp-backups*,static-backups*,remote-backup-*,uptime-monitor*,sitemap_robots,letsencrypt} /etc/cron.d/one-click_{wp,static}-web-monitor_*; do
+          [[ -f $file && ! -L $file ]] || continue
+          grep -Eq '/(etc|var/cache|usr/local/bin)/one-click(/|[[:space:]]|$)' "$file" && owned+=("$file")
+        done
+        : >"$work_dir/candidates"
+        for root in /etc/nginx/sites-enabled /etc/nginx/conf.d /etc/apache2/sites-enabled /etc/httpd/conf.d; do
+          [[ -d $root ]] || continue
+          find "$root" -maxdepth 1 \( -type f -o -type l \) -print0 >>"$work_dir/candidates"
+        done
         while IFS= read -r -d '' file; do
           resolved=$(realpath -m -- "$file")
           [[ ! ${protected["$file"]+yes} && ! ${protected["$resolved"]+yes} &&
@@ -3503,7 +3501,7 @@ if [[ $# -gt 0 ]]; then
           fi
         fi
         for file in "${wg_files[@]}"; do mv -- "$file" "${file}_uninstalled"; done
-        python3 /var/cache/one-click/scanner.py --uninstall
+        python3 /var/cache/one-click/scanner.py --uninstall --yes
         while IFS= read -r -d '' target; do
           rm -rf --one-file-system -- "$target"
         done < "$work_dir/removals"
@@ -3584,47 +3582,19 @@ if [[ $# -gt 0 ]]; then
       exit 0
       ;;
     # ==== [INFORMATIONAL]: AUTOMATION CALLS. DOES NOT FIRE FROM HERE ##
-    -x) backup_all_configs ;; ### ### ###  ### #   # ### # #          ##
-    -y) recovery_backup    ;; # # # # ###  #   #   # #   ##           ##
-    -z) backup             ;; ### # # ###  ### ### # ### # #          ##
-    # ==== [INFORMATIONAL]: AUTOMATION CALLS. DOES NOT FIRE FROM HERE ##
+    -x) load_net_repair && backup_all_configs ;; ### ### ###  ### #   # ### # #          ##
+    -y) load_recovery && recovery_backup ;; # # # # ###  #   #   # #   ##           ##
+    -z)
+      load_backup
+      profile_name="${profile_arg:-$(current_profile)}"
+      [[ "$profile_name" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] || die "A valid backup profile is required."
+      config="$profiles_dir/$profile_name.conf"
+      [[ -s "$config" && ! -L "$config" ]] || die "Configure the selected backup profile with one-click backup."
+      backup
+      ;;
     *)
       if [[ "$1" == "setup" ]]; then
         exit_code=0
-        preinstall_state="$base/state"
-        mkdir -p "$preinstall_state"
-        if [[ "$pkg_mgr" == "apt" ]]; then
-          dpkg-query -W > "$preinstall_state/packages.state"
-        else
-          rpm -qa > "$preinstall_state/packages.state"
-        fi
-        if [[ -d /etc/nginx ]]; then
-          find /etc/nginx -type f -print0 \
-            | sort -z \
-            | xargs -0 sha256sum \
-          > "$preinstall_state/nginx.state"
-        elif [[ -d /etc/apache2 ]]; then
-          find /etc/apache2 -type f -print0 \
-            | sort -z \
-            | xargs -0 sha256sum \
-          > "$preinstall_state/apache2.state"
-        elif [[ -d /etc/httpd ]]; then
-          find /etc/httpd -type f -print0 \
-            | sort -z \
-            | xargs -0 sha256sum \
-          > "$preinstall_state/httpd.state"
-        fi
-        systemctl list-unit-files > "$preinstall_state/services.state"
-        ls -1 /etc/systemd/system > "$preinstall_state/systemd_paths.state"
-        getent passwd > "$preinstall_state/users.state"
-        getent group > "$preinstall_state/groups.state"
-        crontab -l > "$preinstall_state/cron.state" || true
-        if command -v iptables &> /dev/null; then
-          iptables-save > "$preinstall_state/iptables.state"
-        fi
-        if command -v nft &> /dev/null; then
-          nft list ruleset > "$preinstall_state/nft.state"
-        fi
         printf '%s\n' \
 "  ___                 ____ _ _      _
  / _ \ _ __   ___    / ___| (_) ___| | __
@@ -3637,16 +3607,43 @@ if [[ $# -gt 0 ]]; then
  | || '_ \\/ __| __/ _\` | | |/ _ \\/ _\` |
  | || | | \\__ \\ || (_| | | |  __/ (_| |
 |___|_| |_|___/\\__\\__,_|_|_|\\___|\\__,_|"
+        ledger="$base/virtualization/inventory.json"
+        if [[ -f $ledger && ! -L $ledger ]]; then
+          chmod 600 "$ledger"
+          if jq -e 'type == "array" and any(.[]; has("password"))' "$ledger" >/dev/null; then
+            tmp_ledger=$(mktemp "$ledger.XXXXXXXX")
+            jq 'map(del(.password))' "$ledger" > "$tmp_ledger" && mv -f "$tmp_ledger" "$ledger" ||
+              { rm -f "$tmp_ledger"; die "Could not remove old password fields from the VPS inventory."; }
+          fi
+        fi
+        if [[ -f "$fleet_root/.initialized" && -f "$fleet_root/controller.env" ]]; then
+          chmod 700 "$fleet_root/state"
+          find "$fleet_root/state" -type f -name '*.conf' -exec chmod 600 {} +
+          fleet_write_inventory
+          bash -n "$base/write_inventory.sh"
+          bash "$base/write_inventory.sh"
+          fleet_write_playbooks
+        fi
+        migrate_site_cron_jobs || warn "Some legacy site schedules require review. See the warnings above."
+        guard_unit=/etc/systemd/system/one-click-guard.service
+        if [[ -f $guard_unit && ! -L $guard_unit ]] &&
+           grep -Fxq 'ExecStart=/bin/bash /var/cache/one-click/wordpress.sh --monitor' "$guard_unit" &&
+           systemctl is-active --quiet one-click-guard.service; then
+          if grep -Fxq 'After=network.target nls.target' "$guard_unit" && ! grep -q '^Environment=TERM=' "$guard_unit"; then
+            web_guard_init || die "Could not update the running web guard."
+          else
+            systemctl try-restart one-click-guard.service || die "Could not refresh the running web guard."
+          fi
+        fi
         success "Setup Completed Successfully"
-        sleep 10
-        ( sleep 0.5 && tmux kill-session -t "one-click" ) & exit 0
+        exit 0
       elif [[ "${1:-}" == "peer" ]]; then
         success "Import of backup successful to $sys_ip"
         sleep 5
         ( sleep 0.5 && tmux kill-session -t "one-click" ) & exit 0
       else
-        exit_code=1
         error "Unknown option: $1"
+        exit 2
       fi
       printf '%s\n' \
         "$(tput smul)Usage:$(tput rmul) $(tput setaf 11)one-click$(tput sgr 0) $(tput setaf 4)[ARG]$(tput sgr 0)" \
@@ -3654,7 +3651,9 @@ if [[ $# -gt 0 ]]; then
         "  reinstall               OS reinstallation" \
         "  backup                  Backup with rsync + rclone" \
         "  bench                   Benchmarking tool automates the execution of tests" \
-        "  bench-sys               Run only geekbench/sysbench benchmark." \
+        "  bench --check-api V ID  Check lookup and authentication without publishing." \
+        "  bench --retry-publish   Retry a failed upload of the latest saved result." \
+      "  bench-sys               Run only geekbench/sysbench benchmark." \
         "  (engine|rule-engine)    Converts natural language into iptables commands" \
         "  menu                    Central menu with direct access to most tools." \
         "  recovery                Boot partition backup + recovery tool (BIOS, UEFI, GRUB)" \
