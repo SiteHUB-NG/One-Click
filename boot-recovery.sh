@@ -9,7 +9,7 @@
 # grub + initramfs need *************************** reinstall OS' over network #
 # reinitalization after a migration.| *https://github.com/bin456789/reinstall* #
 # ============================================================================ #
-# === Build: Jan 2026 === # === Updated: Oct 2026 == # === Version#: 1.0.0 === #
+# === Build: Jan 2026 === # === Updated: Dec 2026 == # === Version#: 1.3.1 === #
 # ====== One-Click ====== #
 # ===== Detect boot/root disks =====
 non_interactive="${non_interactive:-0}"
@@ -601,10 +601,10 @@ recovery_restore() (
   etc_dest=$(_recovery_target_path etc) || return 1
   [[ -d "$etc_dest/default" && ! -L "$etc_dest/default" && ! -L "$etc_dest/default/grub" && ! -L "$etc_dest/grub.d" ]] || return 1
   # Exclude the already-mounted ESP from the /boot --delete traversal.
-  rsync -aHAX --numeric-ids --exclude='/efi/***' --delete -- "$snap_path/boot/" "$boot_dest/" || return 1
-  if [[ "$boot_type" == UEFI ]];then rsync -rlt --delete -- "$snap_path/esp/" "$efi_dest/" || return 1;fi
+  rsync -aHAX --checksum --numeric-ids --exclude='/efi/***' --delete -- "$snap_path/boot/" "$boot_dest/" || return 1
+  if [[ "$boot_type" == UEFI ]];then rsync -rlt --checksum --delete -- "$snap_path/esp/" "$efi_dest/" || return 1;fi
   if [[ -f "$snap_path/grub/etc/grub" ]];then cp -a -- "$snap_path/grub/etc/grub" "$etc_dest/default/grub" || return 1;fi
-  if [[ -d "$snap_path/grub/etc/grub.d" ]];then rsync -aHAX --numeric-ids --delete -- "$snap_path/grub/etc/grub.d/" "$etc_dest/grub.d/" || return 1;fi
+  if [[ -d "$snap_path/grub/etc/grub.d" ]];then rsync -aHAX --checksum --numeric-ids --delete -- "$snap_path/grub/etc/grub.d/" "$etc_dest/grub.d/" || return 1;fi
   # GRUB installation recreates bootcode; never write the legacy 446-byte blob.
   reinstall_grub || return 1
   sync || return 1
