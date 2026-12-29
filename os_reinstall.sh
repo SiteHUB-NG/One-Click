@@ -10,7 +10,7 @@
 # grub + initramfs need *************************** reinstall OS' over network #
 # reinitalization after a migration.| *https://github.com/bin456789/reinstall* #
 # ========================== #================================================ #
-# === Build: Jan 2026 === # === Updated: Dec 2026 == # === Version#: 1.0.0 === #
+# === Build: Jan 2026 === # === Updated: Dec 2026 == # === Version#: 1.3.1 === #
 # ====== One-Click ====== #
 # ==== reinstall OS selection ====
 trap 'on_error $?' ERR
@@ -166,12 +166,11 @@ set_password() {
     case "$req" in
       password|pass)
         req_key=n
-        read -s -rp "Please enter your password: " password
+        read -s -rp "Please enter your password: " password || return 1
         echo
-        password_strength "$password"
-        read -s -rp "Please re-enter your password: " password2
+        password_strength "$password" || continue
+        read -s -rp "Please re-enter your password: " password2 || return 1
         echo
-        password_strength "$password2"
         if [[ "$password" == "$password2" ]]; then
           break 
         else
@@ -197,11 +196,15 @@ set_password() {
   done
   # ==== Windows ====
   if [[ "$os" == "windows" ]]; then
-    read -rp "${cyan}[USER]${reset} Please enter the RDP port (will default to 3389 if empty): " rdp
-    if [ -z "$rdp" ]; then
-        rdp=3389
-    fi
-    echo "$(tput setaf 132)[FILLER]$(tput sgr 0)"
+    while true; do
+      read -rp "${cyan}[USER]${reset} Please enter the RDP port [3389]: " rdp || return 1
+      rdp="${rdp:-3389}"
+      if [[ "$rdp" =~ ^[0-9]{1,5}$ ]] && (( 10#$rdp >= 1 && 10#$rdp <= 65535 )); then
+        rdp=$((10#$rdp))
+        break
+      fi
+      error "Enter a port between 1 and 65535."
+    done
     printf "${yellow}[${green}ONE-CLICK${yellow}]${reset} %s\n" \
     "Select Windows installation language:" \
     "1) English (United States)" \
