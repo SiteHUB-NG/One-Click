@@ -10,7 +10,7 @@
 # grub + initramfs need *************************** reinstall OS' over network #
 # reinitalization after a migration.| *https://github.com/bin456789/reinstall* #
 # ========================== #================================================ #
-# === Build: Jan 2026 === # === Updated: Dec 2026 == # === Version#: 1.0.0 === #
+# === Build: Jan 2026 === # === Updated: Dec 2026 == # === Version#: 1.3.1 === #
 # ====== One-Click ====== #
 # ==== Cron logic ====
 if command -v apt &> /dev/null; then
@@ -128,6 +128,10 @@ list_cron_jobs() {
       local pattern="/cron-clock[[:space:]]match[[:space:]]'([^']+)'[[:space:]]'([^']+)'"
       if [[ "$line" =~ $pattern ]]; then
         schedule=${BASH_REMATCH[1]}; zone=${BASH_REMATCH[2]}
+        cmd=${line#*"&& TZ='$zone' "}
+        if [[ "$cmd" == *' # '* ]]; then
+          cmd="[${cmd##*' # '}] ${cmd%' # '*}"
+        fi
       fi
       if [[ "$schedule" == @reboot ]]; then next="On Next Boot"; else next=$(get_next_run "$schedule" "$zone") || next="Unsupported"; fi
       i=$((i+1))
@@ -135,7 +139,6 @@ list_cron_jobs() {
       draw_table_row "$i" "$schedule" "[$file] $cmd" "$next"
     done <<< "$tab"
   done
-  (( i > 0 ))
   echo -e "${blue}└─────┴────────────────────┴────────────────────────────────────────────────────────────────────────┴─────────────────────┘${reset}"
 }
 validate_cron_field() {
@@ -152,15 +155,16 @@ select_timezone() {
   local check=${1:-0}
   local search_dir="/usr/share/zoneinfo"
   if [[ "$check" -eq 1 ]]; then
-    read -rp "${cyan}[USER]${reset} Enter an alias for this job (e.g., backup-db): " id
+    read -rp "${cyan}[USER]${reset} Enter an alias for this job (e.g., backup-db): " id || return 1
   fi
   while true; do
-    read -rp "${cyan}[USER]${reset} Enter Timezone (e.g., 'UTC', 'Lagos', 'London', 'Warsaw' or 'list'): " tz_input
+    read -rp "${cyan}[USER]${reset} Enter Timezone (e.g., 'UTC', 'Lagos', 'London', 'Warsaw' or 'list'): " tz_input || return 1
     if [[ "$tz_input" == "list" ]]; then
       find "$search_dir" -type f | sed "s|$search_dir/||g" | grep -vE 'Etc/|posix/|right/' | column
       continue
     fi
-    local matches=($(find "$search_dir" -type f | grep -i "$tz_input" | sed -E "s,$search_dir/,,g;/posix|right/d"))
+    local -a matches=()
+    mapfile -t matches < <(find "$search_dir" -type f -printf '%P\n' | grep -ivE '^(posix|right)/' | grep -iF -- "$tz_input")
     if [[ ${#matches[@]} -eq 1 ]]; then
       user_tz="${matches[0]}"
       break
@@ -174,81 +178,65 @@ select_timezone() {
   success "Timezone set to: $user_tz"
 }
 detect_cron_clashes() {
-  local schedule="${1:-$final_cron_schedule}"
-  local m h dom mon dow
-  read -r m h dom mon dow <<< "$schedule"
-  get_ordinal_suffix() {
-    local day="$1"
-    if [[ ! "$day" =~ ^[0-9]+$ ]]; then
-      return
-    fi
-    day=$((10#$day))
-    if [[ "$day" -ge 11 && "$day" -le 13 ]]; then
-      echo "${day}th"
-      return
-    fi
-    replace_dom="$dom"
-    case $((day % 10)) in
-      1) dom="${day}st" ;;
-      2) dom="${day}nd" ;;
-      3) dom="${day}rd" ;;
-      *) dom="${day}th" ;;
-    esac
-  }
-  get_ordinal_suffix "$dom"
-  if [[ "$dom" != "*" && "$dow" != "*" ]]; then
-    info "${yellow} LOGIC CLASH: 'COMPUTER' vs 'HUMAN' THINKING${reset}" \
-      "${grey}----------------------------------------------------------------------${reset}" \
-      "You set: ${cyan}Date $dom${reset} AND ${cyan}Weekday $(convert_cron_to_dow "$dow")${reset}." \
-      "${bold}The Technical Conflict:${reset}" \
-      "Linux Cron treats these as $(tput setaf 197)OR${reset}. It will run on the ${dom}" \
-      "$(tput setaf 197)OR${reset} every $(convert_cron_to_dow "$dow") of the month." \
-      "${bold}The Predicted Result:${reset}" \
-      "Next run: $(get_next_run "$schedule")" \
-      "${grey}----------------------------------------------------------------------${reset}" \
-      "${yellow}How would you like to proceed?${reset}"
-    printf "${yellow}[${green}ONE-CLICK${yellow}]${reset} %s\n" \
-      "[1]. ${green}Leave as 'OR' logic${reset} (Runs on the ${dom} AND every $(convert_cron_to_dow "$dow"))" \
-      "[2]. ${green}Run ONLY on the ${dom}${reset} (System will ignore the weekday)" \
-      "[3]. ${green}Run ONLY on $(convert_cron_to_dow "${dow//[0-9]*}")s${reset} (System will ignore the date)" \
-      "[4]. ${red}Cancel and re-enter schedule${reset}"
-    read -rp "${cyan}[USER]${reset} Select (1-4): " clash_choice
+  local schedule="${1:-$final_cron_schedule}" m h dom mon dow weekday clash_choice
+  while true; do
+    read -r m h dom mon dow <<< "$schedule"
+    final_cron_schedule="$schedule"
+    [[ "$dom" != \** && "$dow" != \** ]] || return 0
+    weekday=$(convert_cron_to_dow "$dow")
+    info "Cron runs on day $dom of the month OR on $weekday." \
+      "Next run: $(get_next_run "$schedule" "${user_tz:-}")"
+    printf '%s\n' \
+      "[1]. Keep both conditions (OR)" \
+      "[2]. Run ONLY on day $dom" \
+      "[3]. Run ONLY on $weekday" \
+      "[4]. Re-enter schedule"
+    read -rp "${cyan}[USER]${reset} Select (1-4): " clash_choice || return 1
     case "$clash_choice" in
-      1)
-        final_cron_schedule="$schedule"
-        ;;
-      2)
-        final_cron_schedule="$m $h $replace_dom $mon *"
-        success "Schedule adjusted to: $final_cron_schedule (Date Only)"
-        ;;
-      3)
-        final_cron_schedule="$m $h * $mon $dow"
-        success "Schedule adjusted to: $final_cron_schedule (Weekday Only)"
-        ;;
-      4)
-        warn "Restarting schedule input..."
-        input_cron_schedule
-        detect_cron_clashes
-        ;;
+      1) return 0 ;;
+      2) final_cron_schedule="$m $h $dom $mon *" ;;
+      3) final_cron_schedule="$m $h * $mon $dow" ;;
+      4) input_cron_schedule || return 1; schedule="$final_cron_schedule"; continue ;;
+      *) warn "Invalid selection"; continue ;;
     esac
-  fi
+    success "Schedule adjusted to: $final_cron_schedule"
+    return 0
+  done
 }
 convert_cron_to_dow() {
   local days=(Sunday Monday Tuesday Wednesday Thursday Friday Saturday Sunday)
-  echo "${days[$1]}"
+  if [[ "$1" =~ ^[0-7]$ ]]; then
+    printf '%s\n' "${days[$1]}"
+  else
+    printf '%s\n' "$1"
+  fi
 }
 convert_human_to_cron() {
-  local input=${1,,}
-  case "$input" in
-    sun*) echo 0 ;; mon*) echo 1  ;; tue*) echo 2  ;; wed*) echo 3  ;;
-    thu*) echo 4 ;; fri*) echo 5  ;; sat*) echo 6  ;;
-    jan*) echo 1 ;; feb*) echo 2  ;; mar*) echo 3  ;; apr*) echo 4  ;;
-    may*) echo 5 ;; jun*) echo 6  ;; jul*) echo 7  ;; aug*) echo 8  ;;
-    sep*) echo 9 ;; oct*) echo 10 ;; nov*) echo 11 ;; dec*) echo 12 ;;
-    *) echo "$1" ;;
-  esac
+  local input=${1,,} field=${2:-} word number i
+  local -a days=(sunday monday tuesday wednesday thursday friday saturday) months=(january february march april may june july august september october november december)
+  while [[ "$input" =~ [[:alpha:]]+ ]]; do
+    word=${BASH_REMATCH[0]}
+    (( ${#word} >= 3 )) || return 1
+    number=""
+    if [[ -z "$field" || "$field" == Day ]]; then
+      for i in "${!days[@]}"; do
+        if [[ "${days[i]}" == "$word"* ]]; then number=$i; break; fi
+      done
+      if [[ "$number" == 0 && "${input%%"$word"*}" == *- ]]; then number=7; fi
+    fi
+    if [[ -z "$field" || "$field" == Month ]]; then
+      for i in "${!months[@]}"; do
+        if [[ "${months[i]}" == "$word"* ]]; then number=$((i+1)); break; fi
+      done
+    fi
+    [[ -n "$number" ]] || return 1
+    input=${input/"$word"/$number}
+  done
+  printf '%s\n' "$input"
 }
 input_cron_schedule() {
+  local field name max default range user_input
+  local -a fields cron_parts
   info "${yellow}Cron Syntax Guide:${reset}" \
     "  ${cyan}*${reset}      : Every unit (every minute/hour)" \
     "  ${cyan}*/10${reset}   : Every 10th unit (e.g., every 10 mins)" \
@@ -260,7 +248,7 @@ input_cron_schedule() {
     "Hour|23|*|0-23"
     "DOM|31|*|1-31"
     "Month|12|*|1-12"
-    "Day|6|*|0-6"
+    "Day|7|*|0-7"
   )
   cron_parts=()
   for field in "${fields[@]}"; do
@@ -269,9 +257,9 @@ input_cron_schedule() {
       default="*"
     fi
     while true; do
-      read -rp "$(tput setaf 205)[CRON]${reset} $name ($range|$default): " user_input
+      read -rp "$(tput setaf 205)[CRON]${reset} $name ($range|$default): " user_input || return 1
       user_input=${user_input:-$default}
-      user_input=$(convert_human_to_cron "$user_input")
+      user_input=$(convert_human_to_cron "$user_input" "$name") || { error "Invalid name in $name field."; continue; }
       if validate_cron_field "$user_input" "$max" "$name"; then
         cron_parts+=("$user_input")
         break
@@ -316,50 +304,43 @@ add_cron_job() (
   sleep 2
 )
 install_cron() {
-  local set_flag set_menu profile
-  set_flag="$1"
-  base_comment="$2"
-  set_menu="$3"
-  profile="${4:-}"
-  backup_dest="${5:-l}"
-  int=1
-  select_timezone 0
-  input_cron_schedule
-  if [[ "$set_menu" == "y" ]]; then
-    local cmd="$0 $set_flag --profile=${profile} --backup-dest=${backup_dest} --non-interactive "
-  else
-    local cmd="$0 $set_flag --non-interactive"
+  local set_flag="$1" base_comment="$2" set_menu="$3" profile="${4:-}" backup_dest="${5:-l}"
+  local cmd="/usr/local/bin/one-click $set_flag" comment="${profile}:${base_comment}"
+  local user_tz final_cron_schedule
+  if [[ "$set_menu" == y ]]; then
+    [[ "$profile" =~ ^[A-Za-z0-9_-][A-Za-z0-9._-]*$ && "$backup_dest" =~ ^[lrc]+$ ]] || {
+      error "Invalid profile name or backup destination."
+      return 1
+    }
+    cmd+=" --profile=${profile} --backup-dest=${backup_dest}"
   fi
-  local comment="${profile}:${base_comment}"
-  local logfile="/var/log/oneclick-cron.log"
-  detect_cron_clashes "$final_cron_schedule"
-  add_cron_job "$final_cron_schedule" "$user_tz" "$cmd" "$comment" "$logfile"
-  return
+  cmd+=" --non-interactive"
+  select_timezone 0 || return 1
+  input_cron_schedule || return 1
+  detect_cron_clashes "$final_cron_schedule" || return 1
+  add_cron_job "$final_cron_schedule" "$user_tz" "$cmd" "$comment" /var/log/oneclick-cron.log
 }
 install_wp_cron() {
-  local set_flag set_menu profile
-  set_flag="$1"
-  base_comment="$2"
-  domain="$3"
-  profile="${4:-}"
-  backup_dest="${5:-l}"
-  int=1
-  select_timezone 0
-  input_cron_schedule
-  local cmd="bash /var/cache/one-click/wordpress.sh $set_flag ${domain}"
-  local comment="${profile}:${base_comment}"
-  local logfile="/var/log/oneclick-cron.log"
-  detect_cron_clashes "$final_cron_schedule"
-  add_cron_job "$final_cron_schedule" "$user_tz" "$cmd" "$comment" "$logfile"
-  return
+  local set_flag="$1" base_comment="$2" domain="$3" profile="${4:-}"
+  local user_tz final_cron_schedule
+  [[ "$domain" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ && "$set_flag" =~ ^-(wp|static)back$ ]] || {
+    error "Invalid site or backup type."
+    return 1
+  }
+  local cmd="bash /var/cache/one-click/wordpress.sh $set_flag $domain"
+  local comment="${profile}:${base_comment}:${domain}"
+  select_timezone 0 || return 1
+  input_cron_schedule || return 1
+  detect_cron_clashes "$final_cron_schedule" || return 1
+  add_cron_job "$final_cron_schedule" "$user_tz" "$cmd" "$comment" /var/log/oneclick-cron.log
 }
 install_my_cron() {
   base_comment="$1"
   logfile="/var/log/oneclick-cron.log"
-  select_timezone 1
+  select_timezone 1 || return 1
   int=0
   while true; do
-    read -rp "${cyan}[USER]${reset} Enter full command or script path: " user_cmd
+    read -rp "${cyan}[USER]${reset} Enter full command or script path: " user_cmd || return 1
     [[ -n "$user_cmd" ]] && break
     warn "Command cannot be empty"
   done
@@ -369,9 +350,9 @@ install_my_cron() {
     ex_cmd="${ex_cmd,,}"
     [[ "$ex_cmd" == "y" || "$ex_cmd" == "yes" ]] && chmod +x "$user_cmd"
   fi
-  input_cron_schedule
+  input_cron_schedule || return 1
   local comment="${id}:${base_comment}"
-  detect_cron_clashes "$final_cron_schedule"
+  detect_cron_clashes "$final_cron_schedule" || return 1
   add_cron_job "$final_cron_schedule" "$user_tz" "$user_cmd" "$comment" "$logfile"
 }
 delete_cron_job() (
@@ -381,6 +362,7 @@ delete_cron_job() (
   local cron new_cron choice
   cron=$(cron_read_user) || return 1
   list_cron_jobs "$filter" user "$cron" || return 1
+  [[ -n ${cron_map[1]:-} ]] || { info "No matching user cron jobs."; return 0; }
   read -rp "Enter user job numbers to delete (Enter cancels): " choice || return 1
   [[ -n "$choice" ]] || return 0
   local idx line row=0
