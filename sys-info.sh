@@ -10,7 +10,7 @@
 # grub + initramfs need *************************** reinstall OS' over network #
 # reinitalization after a migration.| *https://github.com/bin456789/reinstall* #
 # ============================================================================ #
-# === Build: Jan 2026 === # === Updated: Dec 2026 == # == Version#: 1.0.0 ==== #
+# === Build: Jan 2026 === # === Updated: Dec 2026 == # == Version#: 1.3.1 ==== #
 # ====== One-Click ====== #
 # ==== System information widget ====
 build_vars
@@ -58,6 +58,10 @@ x_site_gwd="${x_site_gw:-}"
 x_site_ipd="${x_site_ip:-}"
 fleet_ipd="${fleet_ip:-}"
 fleet_gwd="${fleet_gw:-}"
+gw_count=0
+if [[ -n "$fleet_gw" && "$fleet_gw" != "N/A" ]]; then
+  gw_count=$(awk 'NF {n++} END {print n+0}' <<< "$fleet_gw")
+fi
 upstream_gwd="${upstream_gw:-}"
 st=$(date +%s)
 virt=$(systemd-detect-virt || true)
@@ -197,7 +201,13 @@ sys.exit(0 if ip.is_global and not ip.is_multicast else 1)' "$address" 2>/dev/nu
     fi
     if [[ -f /etc/wireguard/one-click.conf ]]; then
       print_row "One-Click Mesh IP" "$fleet_ip"
-      print_row "One-Click Mesh GW" "$fleet_gw"
+      if [[ "$gw_count" -gt 1 ]]; then
+        for gw in ${fleet_gw[*]}; do
+          print_row "One-Click GW Port" "$gw"
+        done
+      else
+        print_row "One-Click Mesh GW" "$fleet_gw"
+      fi
     fi
     if [[ "${is_nat:-}" == "true" ]]; then
       print_row "NAT Upstream IP" "$upstream_gw"
@@ -207,6 +217,7 @@ sys.exit(0 if ip.is_global and not ip.is_multicast else 1)' "$address" 2>/dev/nu
     print_row "Provider" "$ip_upstream"
     print_row "ASN Number" "$ip_asn"
     for n in "${ns[@]}"; do
+      if [[ "$hide_mode" == true ]]; then n=$(mask_address "$n"); fi
       print_row "Nameserver$((++i))" "$n"
     done
     print_row "Hostname" "$HOSTNAME"
