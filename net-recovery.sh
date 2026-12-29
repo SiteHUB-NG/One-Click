@@ -10,7 +10,7 @@
 # grub + initramfs need *************************** reinstall OS' over network #
 # reinitalization after a migration.| *https://github.com/bin456789/reinstall* #
 # ========================== #================================================ #
-# === Build: Jan 2026 === # === Updated: Dec 2026 == # === Version#: 1.0.0 === #
+# === Build: Jan 2026 === # === Updated: Dec 2026 == # === Version#: 1.3.1 === #
 # ====== One-Click ====== #
 # ==== Network Repair ====
 # One-Click Network Repair. This module is sourced by the existing parent script.
@@ -103,17 +103,26 @@ backup_file() {
   [[ -z "$verify" ]] || { net_fail "Verification differed: $original"; return 1; }
   printf 'etc\t%s\n' "$rel" >> "$root/manifest.tsv"
 }
+net_inventory() (
+  set -o pipefail
+  local link target
+  cd "$1/data" || return 1
+  case "$2" in
+    SHA256SUMS) find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum ;;
+    SYMLINKS)
+      find . -type l -print0 | LC_ALL=C sort -z | while IFS= read -r -d '' link; do
+        target=$(readlink -- "$link") || exit 1
+        printf '%q\t%q\n' "$link" "$target"
+      done ;;
+    DIRECTORIES) find . -type d -print0 | LC_ALL=C sort -z ;;
+    *) return 1 ;;
+  esac
+)
 net_hash_set() {
-  local set="$1"
-  ( cd "$set/data" || exit 1
-    find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum
-  ) > "$set/SHA256SUMS" || return 1
-  (cd "$set/data" || exit 1
-   find . -type l -print0 | LC_ALL=C sort -z | while IFS= read -r -d '' link; do
-     printf '%q	%q
-' "$link" "$(readlink -- "$link")"
-   done
-  ) > "$set/SYMLINKS" || return 1
+  local set="$1" list
+  for list in SHA256SUMS SYMLINKS DIRECTORIES; do
+    net_inventory "$set" "$list" > "$set/$list" || return 1
+  done
   [[ -s "$set/manifest.tsv" && ( -s "$set/SHA256SUMS" || -s "$set/SYMLINKS" ) ]] || return 1
 }
 net_validate_set() {
@@ -126,16 +135,14 @@ net_validate_set() {
     count=$((count+1))
   done < "$set/manifest.tsv"
   (( count > 0 )) || return 1
-  if [[ -s "$set/SHA256SUMS" ]]; then
-    (cd "$set/data" && sha256sum -c --status ../SHA256SUMS) || return 1
-  fi
-  cmp -s -- "$set/SYMLINKS" <(
-    cd "$set/data" || exit 1
-    find . -type l -print0 | LC_ALL=C sort -z | while IFS= read -r -d '' link; do
-      printf '%q	%q
-' "$link" "$(readlink -- "$link")"
-    done
-  ) || return 1
+  local list special
+  special=$(find "$set/data" ! -type d ! -type f ! -type l -print -quit) || return 1
+  [[ -z "$special" ]] || return 1
+  for list in SHA256SUMS SYMLINKS DIRECTORIES; do
+    [[ "$list" != DIRECTORIES || -e "$set/$list" ]] || continue
+    [[ -f "$set/$list" && ! -L "$set/$list" ]] || return 1
+    (set -o pipefail; net_inventory "$set" "$list" | cmp -s -- "$set/$list" -) || return 1
+  done
 }
 net_latest_set() {
   local root="$1" target
@@ -295,7 +302,7 @@ net_restore_copy_set() {
     mkdir -p -- "/$(dirname "$rel")" || { failed=1; continue; }
     if [[ -d "$saved" && ! -L "$saved" ]]; then
       mkdir -p -- "/$rel" || { failed=1; continue; }
-      rsync -aH -- "$saved/" "/$rel/" || failed=1
+      rsync -aH --checksum -- "$saved/" "/$rel/" || failed=1
     else
       cp -a --remove-destination -- "$saved" "/$rel" || failed=1
     fi
