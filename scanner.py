@@ -10,7 +10,7 @@
 # grub + initramfs need *************************** reinstall OS' over network #
 # reinitalization after a migration.| *https://github.com/bin456789/reinstall* #
 # ============================================================================ #
-# === Build: Jan 2026 === # === Updated: Oct 2026 == # === Version#: 1.5.0 === #
+# === Build: Jan 2026 === # === Updated: Dec 2026 == # === Version#: 1.3.1 === #
 # ===== IDS Scanner ===== #
 import argparse
 import fcntl
@@ -903,6 +903,8 @@ def scheduler_mode():
 def stats_data():
     ok, reason = _can_read_baseline_hash()
     baseline = load_baseline(verbose=False) if ok else None
+    if ok and baseline is None:
+        ok, reason = False, 'baseline schema or content invalid'
     last = _read_json(report_path())
     return {'version': VERSION, 'baseline_integrity': 'verified' if ok else 'untrusted',
             'baseline_detail': reason, 'baseline_created': baseline.get('created') if baseline else None,
@@ -971,7 +973,7 @@ def scan(deep=False):
     baseline = load_baseline()
     display('=== Scan Started (read-only, no remediation) ===', 'INFO')
     if scheduler_mode().startswith('UNSAFE'):
-        display('Legacy cron enables unattended remediation. Run --disable-schedule, then --schedule.', 'CRITICAL')
+        display('Legacy cron enables unattended remediation. Run --disable-cron, then --cron.', 'CRITICAL')
     check_path()
     rootkit_checks()
     check_cron_systemd()
