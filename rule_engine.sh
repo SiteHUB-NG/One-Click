@@ -10,10 +10,9 @@
 # grub + initramfs need *************************** reinstall OS' over network #
 # reinitalization after a migration.| *https://github.com/bin456789/reinstall* #
 # ============================================================================ #
-# === Build: Jan 2026 === # === Updated: Dec 2026 == # === Version#: 1.0.0 === #
+# === Build: Jan 2026 === # === Updated: Dec 2026 == # === Version#: 1.3.1 === #
 # ====== One-Click ====== #
 # ==== Firewall RuleEngine ==== 
-# ==== Helper: Ensure nftables IP Filter Base Chains Exist ====
 ensure_nftables_base_chains() {
   if command -v nft &>/dev/null; then
     nft add table ip filter &>/dev/null || true
@@ -41,7 +40,7 @@ expand_multiport_command() {
 _one_click_fw_direct_kind() {
   local text="${1:-}" kind=""
   case "$text" in
-    audit|audit\ *|ssh\ *|alias-*|sensitive:*|sensitive-remove:*|sensitive-list*|list|list\ *|show|show\ *|view|view\ *|display|display\ *|delete\ alias*|remove\ alias*|purge\ alias*|forget\ alias*)
+    audit|audit\ *|ssh\ *|alias-*|sensitive:*|sensitive\ *|sensitive-remove:*|sensitive-remove\ *|sensitive-list*|list|list\ *|show|show\ *|view|view\ *|display|display\ *|delete\ alias*|remove\ alias*|purge\ alias*|forget\ alias*)
       kind=parser ;;
     backup|backup\ *|save|save\ *|retain|retain\ *|copy\ firewall*|export\ firewall*|dump\ firewall*|snapshot\ firewall*)
       kind=backup ;;
@@ -57,14 +56,15 @@ _one_click_fw_direct_kind() {
 _one_click_fw_split_clauses() {
   local input="${1:-}" segment item candidate previous=""
   local action="" protocol="" keyword="" prefix="" suffix=""
-  local list re_ports re_bare re_single port
+  local list re_ports re_bare re_single port action_words
   local -a sections=() entries=() numbers=()
   rule_clauses=()
-  input=$(sed -E 's/[[:space:]]+and[[:space:]]+/|/g' <<< "$input") || return 1
+  action_words='allow|open|permit|accept|add|include|enable|disable|block|drop|deny|close|stop|exclude|reject|decline|bounce|remove|delete|flush|clear|reset|log|hide|mask|masquerade'
+  input=$(sed -E "s/,[[:space:]]*($action_words|tcp|udp|icmp|icmpv6)([[:space:]]|$)/|\\1\\2/g; s/[[:space:]]+and[[:space:]]+($action_words|tcp|udp|icmp|echo|icmpv6|chain|ports?|range)([[:space:]]|$)/|\\1\\2/g; s/[[:space:]]+and[[:space:]]+/,/g" <<< "$input") || return 1
   IFS='|' read -r -a sections <<< "$input"
   (( ${#sections[@]} > 0 )) || { error "Empty firewall request."; return 1; }
-  re_ports='^(.+[[:space:]])(ports?)[[:space:]]+(([0-9]+([-:][0-9]+)?)([[:space:]]*,[[:space:]]*[0-9]+([-:][0-9]+)?)+)([[:space:]].*)?$'
-  re_bare='^(.+[[:space:]])(([0-9]+([-:][0-9]+)?)([[:space:]]*,[[:space:]]*[0-9]+([-:][0-9]+)?)+)([[:space:]].*)?$'
+  re_ports='^(.+[[:space:]])(ports?)[[:space:]]+(([a-z][a-z0-9-]*|[0-9]+([-:][0-9]+)?)([[:space:]]*,[[:space:]]*([a-z][a-z0-9-]*|[0-9]+([-:][0-9]+)?))+)([[:space:]].*)?$'
+  re_bare='^(.+[[:space:]])(([a-z][a-z0-9-]*|[0-9]+([-:][0-9]+)?)([[:space:]]*,[[:space:]]*([a-z][a-z0-9-]*|[0-9]+([-:][0-9]+)?))+)([[:space:]].*)?$'
   re_single='^(.+[[:space:]]ports?[[:space:]]+)([0-9]+([-:][0-9]+)?)([[:space:]].*)?$'
   for segment in "${sections[@]}"; do
     segment="${segment#"${segment%%[![:space:]]*}"}"
@@ -78,11 +78,11 @@ _one_click_fw_split_clauses() {
     if [[ "$segment" =~ $re_ports ]]; then
       prefix="${BASH_REMATCH[1]}${BASH_REMATCH[2]} "
       list="${BASH_REMATCH[3]}"
-      suffix="${BASH_REMATCH[8]}"
+      suffix="${BASH_REMATCH[9]}"
     elif [[ "$segment" =~ $re_bare ]]; then
       prefix="${BASH_REMATCH[1]}"
       list="${BASH_REMATCH[2]}"
-      suffix="${BASH_REMATCH[7]}"
+      suffix="${BASH_REMATCH[8]}"
     fi
     if [[ -n "$list" ]]; then
       IFS=',' read -r -a numbers <<< "$list"
@@ -99,7 +99,7 @@ _one_click_fw_split_clauses() {
         item="${item%"${item##*[![:space:]]}"}"
         [[ -n "$item" ]] || { error "Empty firewall comma clause."; return 1; }
         candidate="$item"
-        if [[ "$item" =~ ^(allow|open|permit|accept|add|block|drop|deny|reject|remove|delete|flush|clear|reset|log)([[:space:]]|$) ]]; then
+        if [[ "$item" =~ ^($action_words)([[:space:]]|$) ]]; then
           : 
         elif [[ -z "$previous" ]]; then
           candidate="$item"
@@ -121,7 +121,7 @@ _one_click_fw_split_clauses() {
         fi
         rule_clauses+=("$candidate")
         previous="$candidate"
-        if [[ "$candidate" =~ ^(allow|open|permit|accept|add|block|drop|deny|reject|remove|delete|flush|clear|reset|log)([[:space:]]|$) ]]; then
+        if [[ "$candidate" =~ ^($action_words)([[:space:]]|$) ]]; then
           action="${BASH_REMATCH[1]}"
         fi
         if [[ "$candidate" =~ (^|[[:space:]])(tcp|udp|icmp|icmpv6)([[:space:]]|$) ]]; then
@@ -132,7 +132,7 @@ _one_click_fw_split_clauses() {
       done
     fi
     if [[ -n "$list" ]]; then
-      if [[ "$previous" =~ ^(allow|open|permit|accept|add|block|drop|deny|reject|remove|delete|flush|clear|reset|log)([[:space:]]|$) ]]; then
+      if [[ "$previous" =~ ^($action_words)([[:space:]]|$) ]]; then
         action="${BASH_REMATCH[1]}"
       fi
       if [[ "$previous" =~ (^|[[:space:]])(tcp|udp|icmp|icmpv6)([[:space:]]|$) ]]; then
@@ -190,29 +190,33 @@ _one_click_fw_rule_exists() {
 }
 rule_engine() (
   local tx_base="/run/one-click/rule-engine/transactions" engine_fd raw_cmd=""
-  if [[ "${ONE_CLICK_FW_TEST_MODE:-}" == 1 ]]; then tx_base=${ONE_CLICK_FW_TEST_BASE:?}; fi
+  if [[ "${ONE_CLICK_FW_TEST_MODE:-}" == 1 ]]; then
+    tx_base=${ONE_CLICK_FW_TEST_BASE:?}
+  fi
   declare -gA alerted_ports=()
   engine_dir="/etc/one-click/rule-engine/"
   alias_file=/etc/one-click/rule-engine/.alias.conf
   real_ssh=$(sed -En '/sshd/{/0.0:/{s/^[^:]*:([0-9]+).*/\1/p}}' <(ss -ltnp))
-  rule="$1"
-  flag="${2:-}"
-  y_int="${3:-}"
-  dry_run=0
-  duplicate_skipped=0
-  y_interactive=0
-  if [[ "$rule" == "--dry-run" ]]; then
-    if [[ "$flag" == "-y" || "$y_int" == "-y" ]]; then
-      y_interactive=1
-    fi
-    dry_run=1
-    rule="$flag"
-  fi
-  if [[ "$y_int" == "-y" || "$flag" == "-y" ]]; then
-    y_interactive=1
+  local arg rule="" rule_lower dry_run=0 duplicate_skipped=0 y_interactive=0
+  local -a generated_cmds=() unique_cmds=() rule_clauses=()
+  for arg in "$@"; do
+    [[ "$arg" != *$'\n'* && "$arg" != *$'\r'* && "$arg" != *'|'* ]] || {
+      error "Invalid separator in firewall request."
+      return 1
+    }
+    case "$arg" in
+      --dry-run) dry_run=1 ;;
+      -y) y_interactive=1 ;;
+      '') continue ;;
+      *) rule+="${rule:+ }$arg" ;;
+    esac
+  done
+  if [[ "$rule" =~ (^|[[:space:]])--dry-run([[:space:]]|$) ]]; then
+    error "Pass --dry-run as a separate argument."
+    return 1
   fi
   if [[ -z "$rule" ]]; then
-    die "Usage: one-click rule-engine [--dry-run] '<rule in human words wrapped in quotes>'"
+    die "Usage: one-click rule-engine [--dry-run] '<rule>'"
   fi
   # ==== Default Sensitive Ports ====
   declare -A default_sensitive_ports=(
@@ -229,7 +233,7 @@ rule_engine() (
   load_host_aliases() {
     [[ -f "$alias_file" ]] || return 0
     while IFS='=' read -r name ip; do
-      [[ -z "$name" || "$name" =~ ^# ]] && continue
+      [[ "$name" =~ ^[a-z0-9_-]+$ ]] || continue
       host_aliases[$name]=$ip
     done < "$alias_file"
   }
@@ -246,16 +250,24 @@ rule_engine() (
     fi
   fi
   rule_lower=${rule,,}
-  rule_lower=$(sed -E 's/^[[:space:]]*(please|can you|could you|help me|how to)[[:space:]]+//; s/^[[:space:]]+//; s/[[:space:]]+$//' <<< "$rule_lower")
+  rule_lower=$(sed -E 's/^[[:space:]]*(please|can you|could you|help me|how to)[[:space:]]+//; s/^[[:space:]]+//; s/[[:space:]]+$//; s/[[:space:]]+/ /g' <<< "$rule_lower")
   [[ -n "$rule_lower" ]] || { error "No firewall command provided."; return 1; }
   local direct_kind=""
   direct_kind=$(_one_click_fw_direct_kind "$rule_lower") || return 1
   if [[ -n "$direct_kind" ]]; then
+    if [[ "$rule_lower" == *" and "* || ( "$rule_lower" == *,* && "$rule_lower" != sensitive* ) ]]; then
+      error "Management commands must be issued separately."
+      return 1
+    fi
     if (( dry_run == 1 )); then
       error "[DRY-RUN] Direct management actions are not previewable; no changes made."
       return 1
     fi
     _one_click_fw_lock_engine || return 1
+    if [[ "$direct_kind" == parser ]]; then
+      mkdir -p "$engine_dir" "${engine_dir}guard/" || return 1
+      touch "$alias_file" || return 1
+    fi
     _one_click_fw_direct_dispatch "$direct_kind" "$rule"
     return $?
   fi
@@ -268,9 +280,6 @@ rule_engine() (
     mkdir -p "$engine_dir" "${engine_dir}guard/" || return 1
     touch "$alias_file" || return 1
   fi
-  last_action=""
-  last_proto=""
-  generated_cmds=()
   # ==== Stable Backend Environment ==== 
   if command -v iptables &>/dev/null && iptables -V 2>/dev/null | grep -qi nf_tables; then
     if (( dry_run == 1 )); then
@@ -290,8 +299,6 @@ rule_engine() (
         error "Management commands must be issued separately, not in a rule batch."
         return 1
       fi
-      last_action=""
-      last_proto=""
       parse_firewall_command "$sub" "" || {
         error "Rule parsing failed; no firewall commands applied."
         return 1
@@ -300,7 +307,7 @@ rule_engine() (
   fi
   # ==== Validate and safely deduplicate generated operations ====
   unique_cmds=()
-  local i addition is_dup kernel_view=1
+  local i addition is_dup kernel_view=$((1-dry_run))
   local -A queued=()
   for cmd in "${generated_cmds[@]}"; do
     _one_click_fw_command_argv "$cmd" || { error "Invalid firewall command: $cmd"; return 1; }
@@ -358,26 +365,15 @@ rule_engine() (
       printf "${cyan}[COMMAND]: %s${reset}\n" "$cmd"
     fi
   done
-  local sandbox_approved=0
   if (( dry_run == 1 )); then
-    if ! declare -F dry_run >/dev/null 2>&1; then
-      error "[DRY-RUN] Isolated namespace dry_run() function is unavailable; refusing to apply rules."
+    if ! declare -F dry_run >/dev/null || ! dry_run "${unique_cmds[@]}"; then
+      warn "[DRY-RUN] Isolated preview failed. No live firewall changes attempted."
       return 1
     fi
-    if ! dry_run "${unique_cmds[@]}"; then
-      warn "[DRY-RUN] Sandbox failed or application was declined; no live firewall changes attempted."
-      return 1
-    fi
-    _one_click_fw_lock_engine || return 1
-    sandbox_approved=1
-    _one_click_fw_require_prerequisites "${firewall_backend:-none}" || return 1
-    mkdir -p "$engine_dir" "${engine_dir}guard/" || return 1
-    touch "$alias_file" || return 1
-    dry_run=0
+    return 0
   fi
-  # ==== Transactional Firewall Apply (Fix 02) ====
   confirm=n
-  if (( sandbox_approved == 1 || y_interactive == 1 )); then
+  if (( y_interactive == 1 )); then
     confirm=y
   else
     read -rp "${cyan}[USER]:${reset} Apply ALL rules? (y|n): " confirm || confirm=n
